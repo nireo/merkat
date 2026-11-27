@@ -71,6 +71,10 @@ struct CountArgs {
     /// bytes each
     #[arg(long)]
     sorted: bool,
+    /// Write only k-mers seen at least this many times
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: u64,
     /// Print counting, merge, and output wall times on stderr
     #[arg(long)]
     timings: bool,
@@ -238,6 +242,7 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
         memory,
         temp_dir,
         sorted,
+        min_count,
         timings,
         format,
         output,
@@ -268,7 +273,8 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
         let bins = counter
             .finish()?
             .with_threads(threads + readers.min(inputs.len()))
-            .sorted(sorted);
+            .sorted(sorted)
+            .min_count(min_count);
         let splitting = started.elapsed();
         let (kmers, temporary) = (bins.kmers(), bins.temporary_bytes());
         let distinct = match format {
@@ -310,6 +316,11 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
         }
         return Ok(());
     }
+    if min_count > 1 && sorted {
+        return Err(io::Error::other(
+            "--min-count with --sorted is supported only with --memory",
+        ));
+    }
     let (counter, InputStats { records, bases }, counting_time, merge_time) = if threads == 1 {
         let mut counter = Counter::with_capacity(k, strand, capacity).map_err(io::Error::other)?;
         let mut stream = input::Stream::serial(&mut counter);
@@ -338,7 +349,14 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
     }
     let output_started = Instant::now();
     let mut writer = output_writer(&output)?;
+    let filter = kbolt::CountFilter::at_least(min_count);
     match (format, sorted) {
+        (OutputFormat::Tsv, false) if min_count > 1 => {
+            counter.write_tsv_filtered(filter, &mut writer)?
+        }
+        (OutputFormat::Binary, false) if min_count > 1 => {
+            counter.write_binary_filtered(filter, &mut writer)?
+        }
         (OutputFormat::Tsv, false) => counter.write_tsv(&mut writer)?,
         (OutputFormat::Tsv, true) => counter.write_tsv_sorted(&mut writer)?,
         (OutputFormat::Binary, false) => counter.write_binary(&mut writer)?,

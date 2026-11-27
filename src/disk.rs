@@ -582,6 +582,8 @@ struct Updates {
     /// A group's updates once sorted, and the bucket counts for sorting.
     sorted: Buckets<u64>,
     buckets: Vec<u32>,
+    /// Keys with fewer occurrences are left out by `drain`.
+    min_count: u64,
 }
 
 /// Groups of updates of one bin; a power of two.
@@ -606,6 +608,7 @@ impl Updates {
             weight_bits: 64 - low_bits,
             sorted: Buckets::new(),
             buckets: Vec::new(),
+            min_count: 1,
         }
     }
 
@@ -647,11 +650,13 @@ impl Updates {
         }
     }
 
-    /// Visit every distinct k-mer with its count, in ascending order of the
-    /// mixed key, and empty the bin. Returns the number visited.
+    /// Visit every distinct k-mer seen at least `min_count` times with its
+    /// count, in ascending order of the mixed key, and empty the bin.
+    /// Returns the number visited.
     fn drain(&mut self, mut visit: impl FnMut(u64, u64) -> io::Result<()>) -> io::Result<u64> {
         let (low_bits, weight_bits) = (self.low_bits, self.weight_bits);
         let weight_mask = u64::MAX >> low_bits;
+        let min_count = self.min_count;
         let mut distinct = 0;
         for group in 0..self.filled.len() {
             let start = group * self.room;
@@ -676,8 +681,10 @@ impl Updates {
                     count += list[at] & weight_mask;
                     at += 1;
                 }
-                visit(base | key, count)?;
-                distinct += 1;
+                if count >= min_count {
+                    visit(base | key, count)?;
+                    distinct += 1;
+                }
             }
         }
         self.clear();
@@ -1076,6 +1083,7 @@ impl DiskCounter {
                 memory: self.memory,
                 directory: self.directory,
                 sorted: false,
+                min_count: 1,
                 spill: bins.spill,
                 bins: bins.bins,
             }),
@@ -1099,6 +1107,8 @@ pub struct DiskCounts {
     directory: PathBuf,
     /// Whether to write k-mers in their own order; see `crate::sorted`.
     sorted: bool,
+    /// K-mers seen fewer times are not written.
+    min_count: u64,
     spill: Spill,
     /// Each bin is taken, leaving it empty, by the thread that counts it.
     bins: Vec<Mutex<Bin>>,
@@ -1117,6 +1127,14 @@ impl DiskCounts {
     /// k-mer, and one more pass over them.
     pub fn sorted(mut self, sorted: bool) -> Self {
         self.sorted = sorted;
+        self
+    }
+
+    /// Write only k-mers seen at least `min_count` times. Those seen fewer
+    /// times are still counted, exactly, but left out of the output and of
+    /// the returned number of distinct k-mers.
+    pub fn min_count(mut self, min_count: u64) -> Self {
+        self.min_count = min_count.max(1);
         self
     }
 
@@ -1443,6 +1461,7 @@ impl DiskCounts {
                     sender,
                     recycled,
                 };
+                updates.min_count = self.min_count;
                 let distinct = encode(updates, &mut sink)?;
                 sink.finish()?;
                 progress.distinct.fetch_add(distinct, Ordering::Relaxed);
@@ -1796,6 +1815,45 @@ mod tests {
         assert_eq!(distinct, expected.len() as u64);
         let loaded = Counter::read_binary(database.get_ref().as_slice()).unwrap();
         assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+    }
+
+    #[test]
+    fn min_count_leaves_out_rarer_kmers_in_every_output() {
+        let records: Vec<_> = (0..40)
+            .map(|seed| sequence(50 + 37 * seed, 3 + seed as u64))
+            .collect();
+        let all = serial(&records, 21, StrandMode::Canonical);
+        for min_count in [2, 3] {
+            let expected: BTreeMap<_, _> = all
+                .iter()
+                .filter(|&(_, &count)| count >= min_count)
+                .map(|(key, &count)| (key.clone(), count))
+                .collect();
+            assert!(!expected.is_empty() && expected.len() < all.len());
+            // A limit below any bin counts bins in several passes.
+            for memory in [1 << 30, 4096] {
+                for sorted in [false, true] {
+                    let counts = || {
+                        on_disk(&records, 21, StrandMode::Canonical, memory)
+                            .sorted(sorted)
+                            .min_count(min_count)
+                    };
+                    let mut tsv = Vec::new();
+                    let distinct = counts().write_tsv(&mut tsv).unwrap();
+                    assert_eq!(distinct, expected.len() as u64);
+                    assert!(
+                        rows(&tsv) == expected,
+                        "min={min_count} memory={memory} sorted={sorted}"
+                    );
+
+                    let mut database = io::Cursor::new(Vec::new());
+                    let distinct = counts().write_binary(&mut database).unwrap();
+                    assert_eq!(distinct, expected.len() as u64);
+                    let loaded = Counter::read_binary(database.get_ref().as_slice()).unwrap();
+                    assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+                }
+            }
+        }
     }
 
     #[test]
