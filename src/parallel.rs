@@ -56,6 +56,32 @@ struct Shard<T>(Mutex<T>);
 /// to sit in a core's cache while a burst of updates is applied to it.
 /// Partition bits also leave count bits in each slot (see `crate::table`).
 const PARALLEL_PARTITION_BITS: u32 = 13;
+
+/// The partition bits in use: `PARALLEL_PARTITION_BITS`, unless the
+/// environment variable `KBOLT_TABLE_BITS` gives another value from 10 to 16.
+///
+/// 13 bits suit the 16 MiB L2 of Apple silicon. Server cores have far less
+/// cache per core (1 MiB of L2 on Skylake-SP and Cascade Lake, 512 KiB on
+/// Zen 3), and the best table count there is to be measured, so it can be
+/// changed without rebuilding. The binary rejects an invalid value at start;
+/// the library falls back to the default.
+#[doc(hidden)]
+pub fn table_bits() -> Result<u32, String> {
+    match std::env::var("KBOLT_TABLE_BITS") {
+        Err(std::env::VarError::NotPresent) => Ok(PARALLEL_PARTITION_BITS),
+        Ok(value) => value
+            .trim()
+            .parse()
+            .ok()
+            .filter(|bits| (10..=16).contains(bits))
+            .ok_or_else(|| format!("KBOLT_TABLE_BITS must be from 10 to 16, not {value:?}")),
+        Err(error) => Err(format!("KBOLT_TABLE_BITS: {error}")),
+    }
+}
+
+fn partition_bits() -> u32 {
+    table_bits().unwrap_or(PARALLEL_PARTITION_BITS)
+}
 /// Of the partition bits, how many select a group. A group is the unit of
 /// buffering and locking: workers scatter updates into one local buffer per
 /// group, and one worker at a time applies a group's queued updates.
@@ -346,8 +372,7 @@ fn pending_threshold(tables: &[CompactTable]) -> usize {
 
 impl PackedShared {
     fn new(k: usize, capacity: usize) -> Result<Self, Error> {
-        let counts =
-            PackedCounts::with_capacity(k, PARALLEL_PARTITION_BITS, capacity, Load::Dense)?;
+        let counts = PackedCounts::with_capacity(k, partition_bits(), capacity, Load::Dense)?;
         let (mixer, layout) = (counts.mixer(), counts.layout());
         let partition_bits = table::key_bits(k) - layout.remainder_bits;
         let group_bits = GROUP_BITS.min(partition_bits);
@@ -490,8 +515,7 @@ fn pending_threshold_wide<H: HighKey>(tables: &[CompactTableWide<H>]) -> usize {
 
 impl<H: HighKey> PackedWideShared<H> {
     fn new(capacity: usize) -> Result<Self, Error> {
-        let counts =
-            PackedCountsWide::<H>::with_capacity(PARALLEL_PARTITION_BITS, capacity, Load::Dense)?;
+        let counts = PackedCountsWide::<H>::with_capacity(partition_bits(), capacity, Load::Dense)?;
         let layout = counts.layout();
         let partition_bits = layout.partition_bits;
         let group_bits = GROUP_BITS.min(partition_bits);

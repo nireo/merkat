@@ -16,6 +16,8 @@ mod table_wide;
 
 pub use disk::{DiskCounter, DiskCounts};
 pub use input::InputStats;
+#[doc(hidden)]
+pub use parallel::table_bits;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
 use table::PackedCounts;

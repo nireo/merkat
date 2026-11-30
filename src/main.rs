@@ -376,7 +376,78 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
     Ok(())
 }
 
+/// Print the instruction-set extensions this binary was compiled to use that
+/// the processor running it lacks, and return whether there were any.
+///
+/// A build with `-C target-cpu=native` on one cluster node type uses
+/// instructions another may not have (AVX-512 on Intel nodes, none on AMD
+/// Zen 3), and would otherwise die with an illegal instruction. The processor
+/// is asked with CPUID directly: `is_x86_feature_detected!` answers `true`
+/// at compile time for every feature the build enables. Nothing here should
+/// be vectorized, since it runs before it is known which vectors exist.
+///
+/// Linux only: Rosetta 2 on macOS executes AVX2 but does not report it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[inline(never)]
+fn report_missing_cpu_features() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+    // Leaves beyond the processor's maximum are not asked; their features
+    // read as absent.
+    let max = __cpuid_count(0, 0).eax;
+    let max_extended = __cpuid_count(0x8000_0000, 0).eax;
+    let leaf1 = __cpuid_count(1, 0).ecx;
+    let leaf7 = if max >= 7 { __cpuid_count(7, 0).ebx } else { 0 };
+    let extended = if max_extended >= 0x8000_0001 {
+        __cpuid_count(0x8000_0001, 0).ecx
+    } else {
+        0
+    };
+    let features: [(&str, bool, bool); 16] = [
+        ("sse3", cfg!(target_feature = "sse3"), leaf1 & 1 != 0),
+        ("ssse3", cfg!(target_feature = "ssse3"), leaf1 >> 9 & 1 != 0),
+        ("fma", cfg!(target_feature = "fma"), leaf1 >> 12 & 1 != 0),
+        ("sse4.1", cfg!(target_feature = "sse4.1"), leaf1 >> 19 & 1 != 0),
+        ("sse4.2", cfg!(target_feature = "sse4.2"), leaf1 >> 20 & 1 != 0),
+        ("movbe", cfg!(target_feature = "movbe"), leaf1 >> 22 & 1 != 0),
+        ("popcnt", cfg!(target_feature = "popcnt"), leaf1 >> 23 & 1 != 0),
+        ("avx", cfg!(target_feature = "avx"), leaf1 >> 28 & 1 != 0),
+        ("lzcnt", cfg!(target_feature = "lzcnt"), extended >> 5 & 1 != 0),
+        ("bmi1", cfg!(target_feature = "bmi1"), leaf7 >> 3 & 1 != 0),
+        ("avx2", cfg!(target_feature = "avx2"), leaf7 >> 5 & 1 != 0),
+        ("bmi2", cfg!(target_feature = "bmi2"), leaf7 >> 8 & 1 != 0),
+        ("avx512f", cfg!(target_feature = "avx512f"), leaf7 >> 16 & 1 != 0),
+        ("avx512dq", cfg!(target_feature = "avx512dq"), leaf7 >> 17 & 1 != 0),
+        ("avx512bw", cfg!(target_feature = "avx512bw"), leaf7 >> 30 & 1 != 0),
+        ("avx512vl", cfg!(target_feature = "avx512vl"), leaf7 >> 31 & 1 != 0),
+    ];
+    let mut any = false;
+    for (name, used, present) in features {
+        if used && !present {
+            if !any {
+                eprint!("kbolt: this build uses instructions this processor lacks:");
+            }
+            eprint!(" {name}");
+            any = true;
+        }
+    }
+    if any {
+        eprintln!(
+            "\nkbolt: rebuild on this machine with RUSTFLAGS=\"-C target-cpu=native\" \
+             (or for a lower level, such as x86-64-v3)"
+        );
+    }
+    any
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if report_missing_cpu_features() {
+        return ExitCode::FAILURE;
+    }
+    if let Err(message) = kbolt::table_bits() {
+        eprintln!("kbolt: {message}");
+        return ExitCode::FAILURE;
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,

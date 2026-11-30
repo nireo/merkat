@@ -163,12 +163,35 @@ impl<T> Buckets<T> {
     ///
     /// Callers must ensure an all-zero bit pattern is valid for `T`.
     pub(crate) fn zeroed(len: usize) -> Result<Self, Error> {
+        Self::zeroed_with(len, false)
+    }
+
+    /// Allocate `len` zero-initialized buckets for a hash table, whose every
+    /// page is touched soon after it is mapped. On Linux, such an allocation
+    /// of 2 MiB or more is placed on a huge-page boundary and the kernel is
+    /// asked to back it with transparent huge pages (see `huge_pages`).
+    ///
+    /// Callers must ensure an all-zero bit pattern is valid for `T`.
+    pub(crate) fn zeroed_table(len: usize) -> Result<Self, Error> {
+        Self::zeroed_with(len, true)
+    }
+
+    fn zeroed_with(len: usize, huge: bool) -> Result<Self, Error> {
         if len == 0 {
             return Ok(Self::new());
         }
         let layout = std::alloc::Layout::array::<T>(len).map_err(|_| Error::ReserveFailed)?;
         #[cfg(unix)]
         if Self::mapped(len) {
+            #[cfg(target_os = "linux")]
+            if huge && layout.size() >= HUGE_PAGE && huge_pages() {
+                let pointer = map_huge(layout.size())?;
+                return Ok(Self {
+                    pointer: pointer.cast(),
+                    len,
+                });
+            }
+            let _ = huge;
             // SAFETY: an anonymous private mapping of nonzero size; the result
             // is checked. Mappings are page aligned, which satisfies `T`.
             let pointer = unsafe {
@@ -187,12 +210,97 @@ impl<T> Buckets<T> {
             let pointer = std::ptr::NonNull::new(pointer.cast()).ok_or(Error::ReserveFailed)?;
             return Ok(Self { pointer, len });
         }
+        let _ = huge;
         // SAFETY: the layout has nonzero size, and callers ensure all-zero `T`
         // is valid (and empty).
         let pointer = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<T>();
         let pointer = std::ptr::NonNull::new(pointer).ok_or(Error::ReserveFailed)?;
         Ok(Self { pointer, len })
     }
+}
+
+/// Size of an x86-64 transparent huge page (also the usual one on aarch64
+/// Linux with 4 KiB base pages).
+#[cfg(target_os = "linux")]
+const HUGE_PAGE: usize = 2 << 20;
+
+/// Whether table mappings request transparent huge pages. On by default;
+/// `KBOLT_HUGE_PAGES=0` turns it off, for measuring what it is worth.
+///
+/// Tables are probed at random, so with 4 KiB pages a table larger than the
+/// second-level TLB reach (6 MiB on Skylake-SP, 8 MiB on Zen 3) misses the
+/// TLB on nearly every update, and every page of every regrown table costs
+/// a fault. macOS on Apple silicon uses 16 KiB pages and has no equivalent.
+#[cfg(target_os = "linux")]
+fn huge_pages() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("KBOLT_HUGE_PAGES").is_none_or(|value| value != "0"))
+}
+
+/// Map `size` zeroed bytes starting on a huge-page boundary and advise the
+/// kernel to back them with huge pages.
+///
+/// Older kernels (before 6.7, which includes RHEL 8 and 9) do not align
+/// anonymous mappings to huge pages, and a misaligned mapping loses up to
+/// one huge page at each end. So `size + HUGE_PAGE` is mapped and the
+/// unaligned head and the tail beyond `size` are unmapped again; the result
+/// is an ordinary mapping of exactly `size` bytes (rounded up to pages), so
+/// `munmap(pointer, size)` releases all of it. The advice is only a hint and
+/// its failure (a kernel without transparent huge pages) is ignored.
+///
+/// Each whole huge page is then written once. A table's first access to a
+/// bucket is a read, and a read fault maps the kernel's shared huge zero
+/// page; the write that follows splits that mapping into 4 KiB pages (Linux
+/// 5.8 and later), so without this the advice would have no effect. Every
+/// page of a table is touched soon after it is mapped anyway, so faulting
+/// them in here adds little memory.
+#[cfg(target_os = "linux")]
+fn map_huge(size: usize) -> Result<std::ptr::NonNull<u8>, Error> {
+    // SAFETY: sysconf has no preconditions.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|page| page.is_power_of_two())
+        .unwrap_or(4096);
+    let size = size
+        .checked_next_multiple_of(page)
+        .ok_or(Error::ReserveFailed)?;
+    let span = size.checked_add(HUGE_PAGE).ok_or(Error::ReserveFailed)?;
+    // SAFETY: an anonymous private mapping of nonzero size; the result is checked.
+    let start = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            span,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if start == libc::MAP_FAILED {
+        return Err(Error::ReserveFailed);
+    }
+    let head = (start as usize).next_multiple_of(HUGE_PAGE) - start as usize;
+    let tail = span - head - size;
+    // SAFETY: `start` is page aligned and so is `HUGE_PAGE`, so `head` and
+    // `tail` are page multiples; both ranges lie inside the new mapping and
+    // nothing else refers to them. The writes are inside the remaining
+    // `size >= HUGE_PAGE` bytes and store the zero already there.
+    let aligned = unsafe {
+        if head > 0 {
+            libc::munmap(start, head);
+        }
+        let aligned = start.cast::<u8>().add(head);
+        if tail > 0 {
+            libc::munmap(aligned.add(size).cast(), tail);
+        }
+        if libc::madvise(aligned.cast(), size, libc::MADV_HUGEPAGE) == 0 {
+            for offset in (0..=size - HUGE_PAGE).step_by(HUGE_PAGE) {
+                aligned.add(offset).write_volatile(0);
+            }
+        }
+        aligned
+    };
+    std::ptr::NonNull::new(aligned).ok_or(Error::ReserveFailed)
 }
 
 impl<T> Drop for Buckets<T> {
@@ -277,6 +385,14 @@ pub(crate) const MASK_BITS: u32 = 8;
 /// `-C target-cpu=native` (or `x86-64-v3`, `x86-64-v4`) to select the wider
 /// ones; the choice is made at compile time so that the comparison stays
 /// inlined in every update loop.
+///
+/// On Skylake-SP and Cascade Lake, any 512-bit instruction lowers the core's
+/// clock for the following milliseconds, and this compare runs on every
+/// update, so the scalar hashing around it may run slower too. Comparing
+/// with 256-bit halves does not avoid that: LLVM merges two AVX-512VL
+/// compares of adjacent halves back into one 512-bit compare. Whether the
+/// AVX-512 build beats an `x86-64-v3` (AVX2) build on those processors has
+/// to be measured.
 #[inline(always)]
 pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (u64, u64) {
     #[cfg(target_arch = "aarch64")]
@@ -391,10 +507,15 @@ pub(crate) fn prefetch<T>(pointer: *const T) {
             options(nostack, readonly, preserves_flags)
         );
     }
+    // A prefetch with intent to write, as on aarch64: a group's tables move
+    // between workers, so a bucket's line is often modified in another core's
+    // cache, and a read prefetch would fetch it shared only for the update to
+    // request ownership a second time. LLVM emits PREFETCHW for target CPUs
+    // that have it (Broadwell and later, all Zen) and PREFETCHT0 otherwise.
     #[cfg(target_arch = "x86_64")]
     // SAFETY: as above; SSE is part of the x86_64 baseline.
     unsafe {
-        core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+        core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_ET0);
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = pointer;
@@ -531,7 +652,7 @@ impl CompactTable {
             .try_reserve_exact(buckets)
             .map_err(|_| Error::ReserveFailed)?;
         filled.resize(buckets, 0_u8);
-        let old = std::mem::replace(&mut self.buckets, Buckets::zeroed(buckets)?);
+        let old = std::mem::replace(&mut self.buckets, Buckets::zeroed_table(buckets)?);
         self.grow_at = buckets * SLOTS / 16 * self.load.sixteenths();
         // Old buckets are visited in order, so their new homes are nearly
         // sequential; buckets fill left to right, so stop at the first empty.
