@@ -25,7 +25,7 @@ with 24 GB of memory:
 | FastK | 317.3 s | 1430 s | 5.9 GiB |
 
 kbolt is 2.1× faster than KMC and 4.2× faster than FastK, and stays furthest
-below the limit. Its first pass, about 27 s, waits on inflating the two gzip
+below the limit. Its first pass, about 32 s, waits on inflating the two gzip
 files, one thread per file.
 
 On a read set whose k-mers fit in memory (C. elegans SRR065390: two gzipped
@@ -213,9 +213,9 @@ them to one of 2048 bins; every copy of a k-mer lands in the same bin. Bins
 stay in memory while the limit allows and go to a temporary file after that.
 The second pass counts one bin at a time with the same tables and writes its
 k-mers out before the next, so memory follows the bins being counted, not the
-input. Each bin gets as many tables as its distinct k-mers need to stay in
-cache, and bins still in memory are moved to the file when the tables need
-the room. Reads overlap, so most super-k-mers of a read set occur many times;
+input. A bin is counted by sorting its k-mers rather than in hash tables,
+which also puts them in the order the output wants, and bins still in
+memory are moved to the file when the counting needs the room. Reads overlap, so most super-k-mers of a read set occur many times;
 equal ones are merged first and their k-mers counted once, with the number of
 copies.
 
