@@ -655,12 +655,13 @@ impl<R: BufRead> Lines<R> {
     /// parser handles it and reports any error with the same line number.
     fn fastq_records(&mut self, counting: &mut Stream<'_, '_>) -> io::Result<()> {
         let buffer = self.reader.fill_buf()?;
+        let mut newlines = Newlines::new(buffer);
         let mut consumed = 0;
         let mut records = 0;
         let mut result = Ok(());
-        while let Some((record, sequence)) = split_fastq_record(&buffer[consumed..]) {
+        while let Some(record) = split_fastq_record(buffer, consumed, &mut newlines) {
             counting.start_record()?;
-            if let Err(error) = counting.sequence(sequence) {
+            if let Err(error) = counting.sequence(record.sequence) {
                 // Prefix the sequence line's number, as `Lines::line` does.
                 let line = self.number + 4 * records + 2;
                 result = Err(io::Error::new(
@@ -669,11 +670,45 @@ impl<R: BufRead> Lines<R> {
                 ));
                 break;
             }
-            consumed += record;
+            consumed = record.end;
             records += 1;
         }
         self.reader.consume(consumed);
         self.number += 4 * records;
+        result
+    }
+
+    /// Count consecutive complete FASTA lines held in the current buffer,
+    /// stopping before any that the general parser would not accept, or that
+    /// goes on after the buffer. The same parser reads that one.
+    fn fasta_lines(&mut self, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+        let buffer = self.reader.fill_buf()?;
+        let mut newlines = Newlines::new(buffer);
+        let mut consumed = 0;
+        let mut lines = 0;
+        let mut result = Ok(());
+        while let Some(end) = newlines.next() {
+            let line = without_cr(&buffer[consumed..end]);
+            if let Some((b'>', name)) = line.split_first() {
+                if name.iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+                counting.start_record()?;
+            } else if !valid_sequence(line) {
+                break;
+            } else if let Err(error) = counting.sequence(line) {
+                let line = self.number + lines + 1;
+                result = Err(io::Error::new(
+                    error.kind(),
+                    format!("line {line}: {error}"),
+                ));
+                break;
+            }
+            consumed = end + 1;
+            lines += 1;
+        }
+        self.reader.consume(consumed);
+        self.number += lines;
         result
     }
 }
@@ -703,34 +738,136 @@ fn without_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-/// Split one complete four-line FASTQ record from the start of `bytes`,
-/// returning its length including the final newline and its sequence.
-/// Returns `None` for anything the fast path does not handle.
+/// The positions of the newlines in some bytes, found 64 bytes at a time.
+/// Lines of reads are short: searching for the end of each on its own takes
+/// longer than everything else the parser does.
+struct Newlines<'a> {
+    bytes: &'a [u8],
+    /// The block being looked at, and its newlines not yet returned.
+    base: usize,
+    mask: u64,
+}
+
+impl<'a> Newlines<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        let mut newlines = Self {
+            bytes,
+            base: 0,
+            mask: 0,
+        };
+        newlines.look();
+        newlines
+    }
+
+    #[inline(always)]
+    fn look(&mut self) {
+        self.mask = match self.bytes[self.base..].first_chunk() {
+            Some(block) => newline_mask(block),
+            None => {
+                let rest = &self.bytes[self.base..];
+                let mut block = [0; 64];
+                block[..rest.len()].copy_from_slice(rest);
+                newline_mask(&block)
+            }
+        };
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        while self.mask == 0 {
+            if self.bytes.len() - self.base <= 64 {
+                return None;
+            }
+            self.base += 64;
+            self.look();
+        }
+        let position = self.base + self.mask.trailing_zeros() as usize;
+        self.mask &= self.mask - 1;
+        Some(position)
+    }
+}
+
+/// A bit for each byte that is a newline, the first in the lowest bit.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn newline_mask(block: &[u8; 64]) -> u64 {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is part of the baseline, and 64 bytes are loaded.
+    unsafe {
+        let bytes = vld1q_u8_x4(block.as_ptr());
+        let newline = vdupq_n_u8(b'\n');
+        let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        let found = |bytes| vandq_u8(vceqq_u8(bytes, newline), bits);
+        let low = vpaddq_u8(found(bytes.0), found(bytes.1));
+        let high = vpaddq_u8(found(bytes.2), found(bytes.3));
+        let sums = vpaddq_u8(low, high);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sums, sums)))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn newline_mask(block: &[u8; 64]) -> u64 {
+    use core::arch::x86_64::*;
+    // SAFETY: SSE2 is part of the baseline, and 64 bytes are loaded.
+    unsafe {
+        let newline = _mm_set1_epi8(b'\n' as i8);
+        let found = |index: usize| {
+            let bytes = _mm_loadu_si128(block.as_ptr().add(16 * index).cast());
+            u64::from(_mm_movemask_epi8(_mm_cmpeq_epi8(bytes, newline)) as u32) << (16 * index)
+        };
+        found(0) | found(1) | found(2) | found(3)
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline(always)]
+fn newline_mask(block: &[u8; 64]) -> u64 {
+    block.iter().enumerate().fold(0, |mask, (index, &byte)| {
+        mask | u64::from(byte == b'\n') << index
+    })
+}
+
+/// A complete four-line FASTQ record.
+struct FastqRecord<'a> {
+    sequence: &'a [u8],
+    /// Where the next record starts.
+    end: usize,
+}
+
+/// Split one complete four-line FASTQ record, the one that starts at `start`,
+/// from `bytes`, given the newlines from there on. Returns `None` for anything
+/// the fast path does not handle.
 #[inline]
-fn split_fastq_record(bytes: &[u8]) -> Option<(usize, &[u8])> {
-    if bytes.first() != Some(&b'@') {
+fn split_fastq_record<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    newlines: &mut Newlines<'_>,
+) -> Option<FastqRecord<'a>> {
+    if bytes.get(start) != Some(&b'@') {
         return None;
     }
-    let header_end = memchr::memchr(b'\n', bytes)?;
-    let sequence_start = header_end + 1;
-    let sequence_end = sequence_start + memchr::memchr(b'\n', &bytes[sequence_start..])?;
-    let separator_start = sequence_end + 1;
+    let header_end = newlines.next()?;
+    let sequence_end = newlines.next()?;
     // Anything other than '+' here is a wrapped sequence (or an error).
-    if bytes.get(separator_start) != Some(&b'+') {
+    if bytes.get(sequence_end + 1) != Some(&b'+') {
         return None;
     }
-    let quality_start = separator_start + memchr::memchr(b'\n', &bytes[separator_start..])? + 1;
-    let quality_end = quality_start + memchr::memchr(b'\n', &bytes[quality_start..])?;
-    let header = without_cr(&bytes[1..header_end]);
-    let sequence = without_cr(&bytes[sequence_start..sequence_end]);
-    let quality = without_cr(&bytes[quality_start..quality_end]);
+    let separator_end = newlines.next()?;
+    let quality_end = newlines.next()?;
+    let header = without_cr(&bytes[start + 1..header_end]);
+    let sequence = without_cr(&bytes[header_end + 1..sequence_end]);
+    let quality = without_cr(&bytes[separator_end + 1..quality_end]);
     // `valid_sequence` rejects a leading '+', which the general parser would
     // read as the separator of an empty record.
     let accepted = sequence.len() == quality.len()
         && header.iter().any(|byte| !byte.is_ascii_whitespace())
         && valid_sequence(sequence)
         && valid_quality(quality);
-    accepted.then_some((quality_end + 1, sequence))
+    accepted.then_some(FastqRecord {
+        sequence,
+        end: quality_end + 1,
+    })
 }
 
 fn count<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()> {
@@ -746,7 +883,11 @@ fn count<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()>
 }
 
 fn fasta<R: BufRead>(lines: &mut Lines<R>, counting: &mut Stream<'_, '_>) -> io::Result<()> {
-    while let Some(first) = lines.peek()? {
+    loop {
+        lines.fasta_lines(counting)?;
+        let Some(first) = lines.peek()? else {
+            return Ok(());
+        };
         if first == b'>' {
             lines.header()?;
             counting.start_record()?;
@@ -754,7 +895,6 @@ fn fasta<R: BufRead>(lines: &mut Lines<R>, counting: &mut Stream<'_, '_>) -> io:
             lines.sequence(counting)?;
         }
     }
-    Ok(())
 }
 
 fn fastq<R: BufRead>(lines: &mut Lines<R>, counting: &mut Stream<'_, '_>) -> io::Result<()> {
