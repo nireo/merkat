@@ -47,7 +47,7 @@ use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::sortcount::{Merger, RECORD_SLACK, Updates};
 use crate::sorted::{self, Sorter};
 use crate::superkmer::{BINS, Cutter, MAX_RECORD, RECORD_ROOM, Scratch, record_bytes};
-use crate::table::{Buckets, key_bits};
+use crate::table::{Buckets, PackedCounts, TableSlots, key_bits};
 use crate::{Error, StrandMode};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
@@ -360,6 +360,8 @@ type Failure = Arc<Mutex<Option<io::Error>>>;
 pub(crate) struct Bins {
     k: usize,
     cutter: Cutter,
+    /// Memory to count within, about.
+    memory: u64,
     /// Bytes in a full block.
     block: usize,
     /// Bytes of full blocks that may stay in memory, and how many do.
@@ -395,6 +397,50 @@ struct Locals {
 }
 
 impl Bins {
+    /// For `k` from 1 to 32, counted within about `memory` bytes, with a
+    /// temporary file in `directory` if that is too little.
+    pub(crate) fn new(
+        k: usize,
+        strand: StrandMode,
+        memory: u64,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        // Half the memory may hold bins; a quarter of that, their open blocks.
+        let blocks = usize::try_from(memory / 2).unwrap_or(usize::MAX);
+        let block = (blocks / BINS / 4).clamp(MIN_BLOCK, MAX_BLOCK);
+        Ok(Self {
+            k,
+            cutter: Cutter::new(k, strand == StrandMode::Canonical),
+            memory,
+            block,
+            limit: blocks.saturating_sub(BINS * block),
+            held: AtomicUsize::new(0),
+            spill: Spill::create(directory)?,
+            bins: (0..BINS).map(|_| Mutex::default()).collect(),
+            failure: Failure::default(),
+        })
+    }
+
+    pub(crate) fn memory(&self) -> u64 {
+        self.memory
+    }
+
+    /// The bins once all input has been split into them, to be counted on
+    /// `threads` threads.
+    pub(crate) fn into_counts(self, strand: StrandMode, threads: usize) -> DiskCounts {
+        DiskCounts {
+            k: self.k,
+            strand,
+            threads,
+            memory: self.memory,
+            sorted: false,
+            min_count: 1,
+            ordered: false,
+            spill: self.spill,
+            bins: self.bins,
+        }
+    }
+
     /// Bytes a worker collects for a bin before handing them over.
     fn local_bytes(&self) -> usize {
         LOCAL.min(self.block)
@@ -730,8 +776,6 @@ impl Drop for Lease<'_> {
 pub struct DiskCounter {
     parallel: ParallelCounter,
     failure: Failure,
-    memory: u64,
-    directory: PathBuf,
 }
 
 impl DiskCounter {
@@ -754,27 +798,11 @@ impl DiskCounter {
                 Error::InvalidK
             }));
         }
-        let failure = Failure::default();
-        // Half the memory may hold bins; a quarter of that, their open blocks.
-        let blocks = usize::try_from(memory / 2).unwrap_or(usize::MAX);
-        let block = (blocks / BINS / 4).clamp(MIN_BLOCK, MAX_BLOCK);
-        let bins = Bins {
-            k,
-            cutter: Cutter::new(k, strand == StrandMode::Canonical),
-            block,
-            limit: blocks.saturating_sub(BINS * block),
-            held: AtomicUsize::new(0),
-            spill: Spill::create(directory)?,
-            bins: (0..BINS).map(|_| Mutex::default()).collect(),
-            failure: Arc::clone(&failure),
-        };
-        Ok(Self {
-            parallel: ParallelCounter::with_bins(k, strand, threads, bins, memory)
-                .map_err(io::Error::other)?,
-            failure,
-            memory,
-            directory: directory.to_owned(),
-        })
+        let bins = Bins::new(k, strand, memory, directory)?;
+        let failure = Arc::clone(&bins.failure);
+        let parallel =
+            ParallelCounter::with_bins(k, strand, threads, bins).map_err(io::Error::other)?;
+        Ok(Self { parallel, failure })
     }
 
     /// Create an independent input producer; see [`ParallelCounter::input`].
@@ -814,20 +842,9 @@ impl DiskCounter {
 
     /// Wait for all submitted input to be split into bins.
     pub fn finish(self) -> io::Result<DiskCounts> {
-        let (k, strand, threads) = self.parallel.shape();
+        let (strand, threads) = self.parallel.shape();
         match self.parallel.into_bins() {
-            Ok(bins) => Ok(DiskCounts {
-                k,
-                strand,
-                threads,
-                memory: self.memory,
-                directory: self.directory,
-                sorted: false,
-                min_count: 1,
-                ordered: false,
-                spill: bins.spill,
-                bins: bins.bins,
-            }),
+            Ok(bins) => Ok(bins.into_counts(strand, threads)),
             Err(error) => Err(self
                 .failure
                 .lock()
@@ -844,8 +861,6 @@ pub struct DiskCounts {
     strand: StrandMode,
     threads: usize,
     memory: u64,
-    /// Where temporary files go.
-    directory: PathBuf,
     /// Whether to write k-mers in their own order; see `crate::sorted`.
     sorted: bool,
     /// K-mers seen fewer times are not written.
@@ -995,7 +1010,7 @@ impl DiskCounts {
                 kmers,
                 self.memory,
                 self.threads,
-                &self.directory,
+                &self.spill.directory,
             )?;
             (sorter, self.memory / 8)
         };
@@ -1060,6 +1075,67 @@ impl DiskCounts {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Count every bin into tables in memory, from which counts can be looked
+    /// up.
+    ///
+    /// A bin holds a few k-mers of every table, and adding them one bin at a
+    /// time would miss the cache with each. They are collected by table first,
+    /// as the slots they are going to be, and then each table is built at once.
+    pub(crate) fn into_packed(self) -> Result<PackedCounts, Error> {
+        let bits = crate::PACKED_PARTITION_BITS;
+        let (mixer, layout, partitions) = PackedCounts::shape(self.k, bits);
+        let slots: Vec<Mutex<TableSlots>> = (0..partitions).map(|_| Mutex::default()).collect();
+        let failed = || io::Error::other(Error::WorkerFailed);
+        let counted = self.count(&mut io::sink(), 0, |updates, _| {
+            updates.drain(1, |keys, counts| {
+                // Keys ascend, so those of a table follow each other.
+                let table_of = |key: u64| (key >> layout.remainder_bits) as usize;
+                let mut rest = 0;
+                while let Some(&first) = keys.get(rest) {
+                    let table = table_of(first);
+                    let end = rest + keys[rest..].partition_point(|&key| table_of(key) == table);
+                    let mut slots = slots[table].lock().map_err(|_| failed())?;
+                    slots
+                        .extend(layout, &keys[rest..end], &counts[rest..end])
+                        .map_err(io::Error::other)?;
+                    rest = end;
+                }
+                Ok(())
+            })
+        });
+        counted.map_err(|error| {
+            let inner = error.get_ref().and_then(|error| error.downcast_ref());
+            inner.copied().unwrap_or(Error::TemporaryFile)
+        })?;
+        // Every thread builds each `threads`-th table.
+        let threads = self.threads.min(partitions);
+        let mut built = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|first| {
+                    let slots = &slots;
+                    scope.spawn(move || {
+                        (first..partitions)
+                            .step_by(threads)
+                            .map(|table| {
+                                let mut slots =
+                                    slots[table].lock().map_err(|_| Error::WorkerFailed)?;
+                                std::mem::take(&mut *slots).build(layout, table, partitions)
+                            })
+                            .collect::<Result<Vec<_>, Error>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| Ok(worker.join().map_err(|_| Error::WorkerFailed)??.into_iter()))
+                .collect::<Result<Vec<_>, Error>>()
+        })?;
+        let tables = (0..partitions)
+            .map(|table| built[table % threads].next().ok_or(Error::WorkerFailed))
+            .collect::<Result<_, _>>()?;
+        Ok(PackedCounts::from_tables(mixer, layout, tables))
     }
 
     /// Bytes currently held in RAM by one bin's in-memory blocks.

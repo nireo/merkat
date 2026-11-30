@@ -139,6 +139,7 @@ pub(crate) struct Buckets<T> {
 
 /// Allocations from this size up are mapped directly (16 KiB). With
 /// thousands of tables, even outgrown tables of a few pages add up.
+#[cfg(unix)]
 const MAPPED_BYTES: usize = 16 * 1024;
 
 // SAFETY: `Buckets<T>` owns its allocation exclusively, like a `Vec<T>`.
@@ -169,7 +170,10 @@ impl<T> Buckets<T> {
     /// Allocate `len` zero-initialized buckets for a hash table, whose every
     /// page is touched soon after it is mapped. On Linux, such an allocation
     /// of 2 MiB or more is placed on a huge-page boundary and the kernel is
-    /// asked to back it with transparent huge pages (see `huge_pages`).
+    /// asked to back it with transparent huge pages: tables are probed at
+    /// random, so with 4 KiB pages one larger than the second-level TLB reaches
+    /// (6 MiB on Skylake-SP, 8 MiB on Zen 3) misses the TLB on nearly every
+    /// probe.
     ///
     /// Callers must ensure an all-zero bit pattern is valid for `T`.
     pub(crate) fn zeroed_table(len: usize) -> Result<Self, Error> {
@@ -184,7 +188,7 @@ impl<T> Buckets<T> {
         #[cfg(unix)]
         if Self::mapped(len) {
             #[cfg(target_os = "linux")]
-            if huge && layout.size() >= HUGE_PAGE && huge_pages() {
+            if huge && layout.size() >= HUGE_PAGE {
                 let pointer = map_huge(layout.size())?;
                 return Ok(Self {
                     pointer: pointer.cast(),
@@ -223,19 +227,6 @@ impl<T> Buckets<T> {
 /// Linux with 4 KiB base pages).
 #[cfg(target_os = "linux")]
 const HUGE_PAGE: usize = 2 << 20;
-
-/// Whether table mappings request transparent huge pages. On by default;
-/// `KBOLT_HUGE_PAGES=0` turns it off, for measuring what it is worth.
-///
-/// Tables are probed at random, so with 4 KiB pages a table larger than the
-/// second-level TLB reach (6 MiB on Skylake-SP, 8 MiB on Zen 3) misses the
-/// TLB on nearly every update, and every page of every regrown table costs
-/// a fault. macOS on Apple silicon uses 16 KiB pages and has no equivalent.
-#[cfg(target_os = "linux")]
-fn huge_pages() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("KBOLT_HUGE_PAGES").is_none_or(|value| value != "0"))
-}
 
 /// Map `size` zeroed bytes starting on a huge-page boundary and advise the
 /// kernel to back them with huge pages.
@@ -542,14 +533,74 @@ pub(crate) struct CompactTable {
     // sizes they would all grow at once and all be mostly empty together;
     // spread out, their total stays near the average at every moment.
     stagger: u16,
-    load: Load,
     // Exact counts for slots whose small count holds the marker.
     overflow: HashMap<u64, u64, foldhash::fast::RandomState>,
 }
 
+/// The slots of a table to be built, in no order.
+#[derive(Default)]
+pub(crate) struct TableSlots {
+    /// Blocks of the same size, so that adding slots never moves any.
+    blocks: Vec<Vec<u64>>,
+    len: usize,
+    /// Counts that do not fit in a slot, by remainder.
+    overflow: Vec<(u64, u64)>,
+}
+
+impl TableSlots {
+    const BLOCK: usize = 8 * 1024;
+
+    /// Add keys that have not been added yet, whose remainders are the low
+    /// bits of `keys`, with their counts.
+    pub(crate) fn extend(
+        &mut self,
+        layout: Layout,
+        mut keys: &[u64],
+        mut counts: &[u64],
+    ) -> Result<(), Error> {
+        let (marker, mask) = (layout.count_marker(), layout.remainder_mask());
+        self.len += keys.len();
+        while !keys.is_empty() {
+            if self.blocks.last().is_none_or(|block| block.len() == Self::BLOCK) {
+                let mut block = Vec::new();
+                block
+                    .try_reserve_exact(Self::BLOCK)
+                    .map_err(|_| Error::ReserveFailed)?;
+                self.blocks.push(block);
+            }
+            let block = self.blocks.last_mut().expect("one was just added");
+            let taken = keys.len().min(Self::BLOCK - block.len());
+            let (some_keys, some_counts) = (&keys[..taken], &counts[..taken]);
+            let pairs = || some_keys.iter().map(|&key| key & mask).zip(some_counts);
+            let slot = |(remainder, &count)| (remainder << layout.count_bits) | marker.min(count);
+            block.extend(pairs().map(slot));
+            let large = pairs().filter(|&(_, &count)| count >= marker);
+            self.overflow.extend(large.map(|(remainder, &count)| (remainder, count)));
+            (keys, counts) = (&keys[taken..], &counts[taken..]);
+        }
+        Ok(())
+    }
+
+    /// The table for partition `index` of `partitions` that holds them.
+    pub(crate) fn build(
+        self,
+        layout: Layout,
+        index: usize,
+        partitions: usize,
+    ) -> Result<CompactTable, Error> {
+        let mut table = CompactTable::staggered(layout, index, partitions);
+        table.try_reserve(self.len)?;
+        let filled = CompactTable::filled(table.buckets.len())?;
+        table.place(self.blocks.into_iter().flatten(), filled);
+        table.len = self.len;
+        table.overflow.extend(self.overflow);
+        Ok(table)
+    }
+}
+
 impl CompactTable {
     /// An empty table for partition `index` of `partitions`.
-    pub(crate) fn staggered(layout: Layout, load: Load, index: usize, partitions: usize) -> Self {
+    pub(crate) fn staggered(layout: Layout, index: usize, partitions: usize) -> Self {
         debug_assert!(index < partitions);
         Self {
             buckets: Buckets::new(),
@@ -557,7 +608,6 @@ impl CompactTable {
             grow_at: 0,
             layout,
             stagger: ((index as u128 * 65536) / partitions as u128) as u16,
-            load,
             overflow: HashMap::default(),
         }
     }
@@ -576,31 +626,6 @@ impl CompactTable {
     fn home(&self, remainder: u64) -> usize {
         let aligned = remainder << self.layout.count_bits;
         ((u128::from(aligned) * self.buckets.len() as u128) >> 64) as usize
-    }
-
-    /// Number of 64-byte buckets.
-    pub(crate) fn buckets(&self) -> usize {
-        self.buckets.len()
-    }
-
-    /// Read the table into cache in address order ahead of `updates` updates,
-    /// when it is large enough to have left the cache since its last visit
-    /// and the updates will touch most of it anyway. A sequential read is
-    /// several times cheaper per line than the scattered misses it replaces.
-    pub(crate) fn warm(&self, updates: usize) {
-        const WARM_BUCKETS: usize = 512;
-        if self.buckets.len() >= WARM_BUCKETS && updates >= self.buckets.len() / 4 {
-            self.read();
-        }
-    }
-
-    /// Read every bucket into cache, in address order.
-    fn read(&self) {
-        let touched = self
-            .buckets
-            .iter()
-            .fold(0_u64, |sum, bucket| sum.wrapping_add(bucket.0[0]));
-        std::hint::black_box(touched);
     }
 
     /// Prefetch the home bucket of `remainder`, if the table is allocated.
@@ -623,7 +648,7 @@ impl CompactTable {
         let slots = needed
             .checked_mul(16)
             .ok_or(Error::ReserveFailed)?
-            .div_ceil(self.load.sixteenths());
+            .div_ceil(Load::Sparse.sixteenths());
         self.resize(slots.div_ceil(SLOTS).max(2))
     }
 
@@ -647,31 +672,43 @@ impl CompactTable {
     fn resize(&mut self, buckets: usize) -> Result<(), Error> {
         // Allocate everything before replacing the old buckets, so a failed
         // allocation leaves the table unchanged.
+        let new = Buckets::zeroed_table(buckets)?;
+        let filled = Self::filled(buckets)?;
+        let old = std::mem::replace(&mut self.buckets, new);
+        self.grow_at = buckets * SLOTS / 16 * Load::Sparse.sixteenths();
+        // Old buckets are visited in order, so their new homes are nearly
+        // sequential; buckets fill left to right, so stop at the first empty.
+        let slots = old
+            .iter()
+            .flat_map(|bucket| bucket.0.iter().copied().take_while(|&slot| slot != 0));
+        self.place(slots, filled);
+        Ok(())
+    }
+
+    fn filled(buckets: usize) -> Result<Vec<u8>, Error> {
         let mut filled = Vec::new();
         filled
             .try_reserve_exact(buckets)
             .map_err(|_| Error::ReserveFailed)?;
-        filled.resize(buckets, 0_u8);
-        let old = std::mem::replace(&mut self.buckets, Buckets::zeroed_table(buckets)?);
-        self.grow_at = buckets * SLOTS / 16 * self.load.sixteenths();
-        // Old buckets are visited in order, so their new homes are nearly
-        // sequential; buckets fill left to right, so stop at the first empty.
-        // Keys are distinct, so each needs only the next free slot at or after
-        // its home, tracked per bucket (in `filled`) instead of searched for.
-        for bucket in old.iter() {
-            for &slot in bucket.0.iter().take_while(|&&slot| slot != 0) {
-                let mut index = self.home(slot >> self.layout.count_bits);
-                while filled[index] == SLOTS as u8 {
-                    index += 1;
-                    if index == buckets {
-                        index = 0;
-                    }
+        filled.resize(buckets, 0);
+        Ok(filled)
+    }
+
+    /// Put `slots` into empty buckets with room for them. Their keys are
+    /// distinct, so each needs only the next free slot at or after its home,
+    /// tracked per bucket (in `filled`) instead of searched for.
+    fn place(&mut self, slots: impl Iterator<Item = u64>, mut filled: Vec<u8>) {
+        for slot in slots {
+            let mut index = self.home(slot >> self.layout.count_bits);
+            while filled[index] == SLOTS as u8 {
+                index += 1;
+                if index == filled.len() {
+                    index = 0;
                 }
-                self.buckets[index].0[usize::from(filled[index])] = slot;
-                filled[index] += 1;
             }
+            self.buckets[index].0[usize::from(filled[index])] = slot;
+            filled[index] += 1;
         }
-        Ok(())
     }
 
     /// Locate `remainder`: `(true, slot)` if present, otherwise
@@ -749,91 +786,6 @@ impl CompactTable {
             return Ok(());
         }
         self.add_large(remainder, index, found, delta, overflow)
-    }
-
-    /// Add `entry >> delta_shift` (at least 1) to the count of the remainder
-    /// in the low bits of each entry, in order, leaving a count unchanged
-    /// (and stopping) on overflow.
-    ///
-    /// This is `add` for a run of updates to a table that is in cache. The
-    /// table's fields stay in registers across the run, each key's bucket is
-    /// prefetched a few updates ahead, and finding a key and adding one take
-    /// the same instructions, so that a mix of the two does not mislead the
-    /// branch predictor.
-    #[inline(always)]
-    pub(crate) fn add_entries(&mut self, entries: &[u64], delta_shift: u32) -> Result<(), Error> {
-        let layout = self.layout;
-        let marker = layout.count_marker();
-        let (key_mask, remainder_mask) = (!marker, layout.remainder_mask());
-        let mut index = 0;
-        'run: while index < entries.len() {
-            if self.len >= self.grow_at {
-                self.grow()?;
-            }
-            // New keys the table takes before it must grow, and how many of
-            // them this run has added.
-            let room = self.grow_at - self.len;
-            let mut added = 0;
-            let (buckets, count) = (self.buckets.as_mut_ptr(), self.buckets.len());
-            let home = |key: u64| ((u128::from(key) * count as u128) >> 64) as usize;
-            while index < entries.len() && added < room {
-                if let Some(&ahead) = entries.get(index + AHEAD) {
-                    prefetch(
-                        buckets.wrapping_add(home((ahead & remainder_mask) << layout.count_bits)),
-                    );
-                }
-                let entry = entries[index];
-                index += 1;
-                let key = (entry & remainder_mask) << layout.count_bits;
-                let delta = entry >> delta_shift;
-                let mut bucket = home(key);
-                loop {
-                    // SAFETY: `home` is below the bucket count, and the wrap
-                    // below keeps `bucket` in bounds; the load factor
-                    // guarantees an empty slot.
-                    let slots = unsafe { &mut *buckets.add(bucket) };
-                    let (matches, empty) = bucket_masks_8(&slots.0, key, key_mask);
-                    let matches = matches & !empty;
-                    // One test covers both ways a search ends, at the key or
-                    // at the first empty slot. Which of the two it was is
-                    // data here, not a branch: in a burst, whether a key is
-                    // new is as hard to predict as the input.
-                    let found = matches != 0;
-                    let ends = if found { matches } else { empty };
-                    if ends != 0 {
-                        let at = (ends.trailing_zeros() / MASK_BITS) as usize;
-                        // SAFETY: a mask has bits for eight slots only.
-                        let slot = unsafe { slots.0.get_unchecked_mut(at) };
-                        // An empty slot is zero, so one update serves a new
-                        // key and a present one: the key bits are set
-                        // (again) and the small count grows. A count at the
-                        // marker leaves no room for any delta.
-                        if delta < marker - (*slot & marker) {
-                            *slot = (*slot | key) + delta;
-                            added += usize::from(!found);
-                            break;
-                        }
-                        // A large count: the general path takes over, and
-                        // the run starts again after it.
-                        self.len += added;
-                        self.add_large(
-                            entry & remainder_mask,
-                            bucket * SLOTS + at,
-                            found,
-                            delta,
-                            Overflow::Reject,
-                        )?;
-                        continue 'run;
-                    }
-                    bucket += 1;
-                    if bucket == count {
-                        bucket = 0;
-                    }
-                }
-            }
-            self.len += added;
-        }
-        Ok(())
     }
 
     // Counts at or above the small-count marker live in the overflow map.
@@ -1117,14 +1069,9 @@ pub(crate) struct PackedCounts {
 }
 
 impl PackedCounts {
-    /// Create `2^partition_bits(..)` empty tables with room for `capacity`
-    /// distinct keys in total.
-    pub(crate) fn with_capacity(
-        k: usize,
-        desired_partition_bits: u32,
-        capacity: usize,
-        load: Load,
-    ) -> Result<Self, Error> {
+    /// How keys are mixed and split between a table and its slots, and the
+    /// number of tables.
+    pub(crate) fn shape(k: usize, desired_partition_bits: u32) -> (Mixer, Layout, usize) {
         let bits = key_bits(k);
         let partition_bits = partition_bits(bits, desired_partition_bits);
         let remainder_bits = bits - partition_bits;
@@ -1132,19 +1079,29 @@ impl PackedCounts {
             remainder_bits,
             count_bits: 64 - remainder_bits,
         };
-        let partitions = 1_usize << partition_bits;
+        (Mixer::new(bits, SEED), layout, 1 << partition_bits)
+    }
+
+    /// Create `2^partition_bits(..)` empty tables with room for `capacity`
+    /// distinct keys in total.
+    pub(crate) fn with_capacity(
+        k: usize,
+        desired_partition_bits: u32,
+        capacity: usize,
+    ) -> Result<Self, Error> {
+        let (mixer, layout, partitions) = Self::shape(k, desired_partition_bits);
         let mut tables = Vec::new();
         tables
             .try_reserve_exact(partitions)
             .map_err(|_| Error::ReserveFailed)?;
         for index in 0..partitions {
-            let mut table = CompactTable::staggered(layout, load, index, partitions);
+            let mut table = CompactTable::staggered(layout, index, partitions);
             let share = capacity / partitions + usize::from(index < capacity % partitions);
             table.try_reserve(share)?;
             tables.push(table);
         }
         Ok(Self {
-            mixer: Mixer::new(bits, SEED),
+            mixer,
             layout,
             tables,
             scratch: Vec::new(),
@@ -1359,48 +1316,6 @@ impl Drop for OrderedAdder<'_> {
     }
 }
 
-/// Apply `input` to `tables` (a power-of-two number of them), one table at a
-/// time.
-///
-/// The entries are first split by table, a sequential pass, so that `apply` then
-/// gives each table all of its updates in one burst while it is cached.
-pub(crate) fn add_split<T, E: Copy + Default>(
-    tables: &mut [T],
-    input: &[E],
-    split: &mut Vec<E>,
-    ends: &mut Vec<usize>,
-    table_of: impl Fn(E) -> usize,
-    apply: impl Fn(&mut T, &[E]) -> Result<(), Error>,
-) -> Result<(), Error> {
-    if tables.len() == 1 {
-        return apply(&mut tables[0], input);
-    }
-    // A counting sort by table: count, turn counts into start offsets, then
-    // scatter (advancing each start to its end).
-    ends.clear();
-    ends.resize(tables.len(), 0);
-    for &entry in input {
-        ends[table_of(entry)] += 1;
-    }
-    let mut start = 0;
-    for end in ends.iter_mut() {
-        start += std::mem::replace(end, start);
-    }
-    split.clear();
-    split.resize(input.len(), E::default());
-    for &entry in input {
-        let cursor = &mut ends[table_of(entry)];
-        split[*cursor] = entry;
-        *cursor += 1;
-    }
-    let mut start = 0;
-    for (table, &end) in tables.iter_mut().zip(ends.iter()) {
-        apply(table, &split[start..end])?;
-        start = end;
-    }
-    Ok(())
-}
-
 #[inline(always)]
 pub(crate) fn route(mixer: Mixer, layout: Layout, key: u64) -> (usize, u64) {
     let mixed = mixer.mix(key);
@@ -1504,7 +1419,7 @@ mod tests {
     fn tables_count_exactly_through_growth_and_large_counts() {
         for (k, partition_bits) in [(1, 10), (5, 3), (16, 10), (31, 10), (32, 10), (32, 0)] {
             let mut counts =
-                PackedCounts::with_capacity(k, partition_bits, 0, Load::Sparse).unwrap();
+                PackedCounts::with_capacity(k, partition_bits, 0).unwrap();
             let marker = counts.layout().count_marker();
             let mut expected = HashMap::new();
             let mask = u64::MAX >> (64 - key_bits(k));
@@ -1531,6 +1446,52 @@ mod tests {
     }
 
     #[test]
+    fn tables_built_at_once_hold_what_was_added() {
+        for (k, partition_bits, keys) in [(31, 3, 50_000), (32, 2, 9_000), (6, 2, 700), (31, 1, 1)] {
+            let (mixer, layout, partitions) = PackedCounts::shape(k, partition_bits);
+            let mut slots: Vec<TableSlots> = (0..partitions).map(|_| TableSlots::default()).collect();
+            let mut expected = HashMap::new();
+            let mut state = 3_u64;
+            for step in 0..keys {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = state & (u64::MAX >> (64 - key_bits(k)));
+                // Below, at and beyond what a slot holds.
+                let count = match step % 100 {
+                    0 => u64::MAX,
+                    1 => layout.count_marker(),
+                    _ => 1 + step % 50,
+                };
+                if expected.contains_key(&key) {
+                    continue;
+                }
+                expected.insert(key, count);
+                let mixed = mixer.mix(key);
+                slots[(mixed >> layout.remainder_bits) as usize]
+                    .extend(layout, &[mixed], &[count])
+                    .unwrap();
+            }
+            let tables = slots
+                .into_iter()
+                .enumerate()
+                .map(|(index, slots)| slots.build(layout, index, partitions).unwrap())
+                .collect();
+            let mut counts = PackedCounts::from_tables(mixer, layout, tables);
+            assert_eq!(counts.len(), expected.len());
+            assert_eq!(counts.entries().collect::<HashMap<_, _>>(), expected, "k={k}");
+            for (&key, &count) in &expected {
+                assert_eq!(counts.get(key), count);
+            }
+            // They grow like any other.
+            for key in (0..1000).filter(|key| k > 6 && !expected.contains_key(key)) {
+                counts.add_key(key, 2).unwrap();
+                assert_eq!(counts.get(key), 2);
+            }
+        }
+    }
+
+    #[test]
     fn sorted_partitions_ascend_through_growth_wrapping_and_large_counts() {
         let mut state = 5_u64;
         let mut random = move || {
@@ -1546,8 +1507,7 @@ mod tests {
             (9, 3, 100_000),
             (3, 1, 500),
         ] {
-            let mut counts =
-                PackedCounts::with_capacity(k, partition_bits, 0, Load::Dense).unwrap();
+            let mut counts = PackedCounts::with_capacity(k, partition_bits, 0).unwrap();
             let mask = u64::MAX >> (64 - key_bits(k));
             let mut wrapped = 0;
             for step in 0..keys {
@@ -1570,7 +1530,7 @@ mod tests {
                     wrapped += table
                         .iter()
                         .take(8)
-                        .filter(|&(remainder, _)| table.home(remainder) + 1 == table.buckets())
+                        .filter(|&(remainder, _)| table.home(remainder) + 1 == table.buckets.len())
                         .count();
                     actual.extend(counts.sorted_partition(partition, &mut slots));
                 }
@@ -1598,7 +1558,7 @@ mod tests {
 
     #[test]
     fn overflow_rejects_or_saturates() {
-        let mut counts = PackedCounts::with_capacity(31, 10, 0, Load::Sparse).unwrap();
+        let mut counts = PackedCounts::with_capacity(31, 10, 0).unwrap();
         counts.add_key(5, u64::MAX - 1).unwrap();
         assert_eq!(counts.add_key(5, 2), Err(Error::CountOverflow));
         assert_eq!(counts.entries().collect::<Vec<_>>(), [(5, u64::MAX - 1)]);

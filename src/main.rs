@@ -352,7 +352,7 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
             .map_err(io::Error::other)?;
         let stats = count_parallel_inputs(|| parallel.input(), &inputs, readers, progress)?;
         let (counter, parallel_stats) = parallel.finish_with_stats().map_err(io::Error::other)?;
-        (counter, stats, parallel_stats.counting, parallel_stats.merging)
+        (counter, stats, parallel_stats.counting, parallel_stats.finishing)
     };
     if progress {
         writeln!(
@@ -457,10 +457,6 @@ fn report_missing_cpu_features() -> bool {
 fn main() -> ExitCode {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     if report_missing_cpu_features() {
-        return ExitCode::FAILURE;
-    }
-    if let Err(message) = kbolt::table_bits() {
-        eprintln!("kbolt: {message}");
         return ExitCode::FAILURE;
     }
     match run(Cli::parse()) {

@@ -1,26 +1,17 @@
 #!/usr/bin/env python3
 """Estimate how kbolt does on an x86 server CPU before Triton (for example on
-a Google Colab runtime): which instruction set to build for, how many tables,
-whether huge pages help, how it scales with threads, and how far it is from
-KMC on the same machine.
+a Google Colab runtime): which instruction set to build for, how it scales
+with threads, and how far it is from KMC on the same machine.
 
     python3 benches/reads.py --fetch      # C. elegans SRR065390, 5 GB, once
     python3 benches/x86.py                # every experiment that fits
-    python3 benches/x86.py --experiments isa bits --rounds 5
+    python3 benches/x86.py --experiments isa threads --rounds 5
 
 Experiments (each one interleaves its cases over --rounds rounds):
 
   isa        builds for x86-64 (SSE2), x86-64-v3 (AVX2) and native (AVX-512
              where the CPU has it), on a plain FASTQ subset
-  bits       KBOLT_TABLE_BITS 11 to 15 with the native build, on the subset
   threads    1, 2, 4, ... workers with the native build, on the subset
-             (1 worker takes kbolt's serial path, not the parallel one)
-  breakdown  a patched build that stops after extracting and hashing k-mers,
-             or after buffering them, to show how much of the CPU time table
-             updates take and so what vectorizing extraction could save
-  huge       KBOLT_HUGE_PAGES on and off on all reads, at 10 and 11 table
-             bits (at the default 13 bits C. elegans tables stay under 2 MiB
-             and get no huge pages); needs about 12 GiB of memory
   kmc        kbolt and KMC on all reads, as benches/reads.py runs them;
              needs KMC in target/compare/tools/kmc (or --kmc)
 
@@ -83,15 +74,6 @@ def machine():
     return info
 
 
-def vmstat():
-    fields = {}
-    for line in read("/proc/vmstat").splitlines():
-        name, _, value = line.partition(" ")
-        if name.startswith(("thp_fault", "thp_split_pmd", "compact_stall")):
-            fields[name] = int(value)
-    return fields
-
-
 def build(name, rustflags, source=ROOT):
     target = BUILDS / name
     environment = dict(os.environ, RUSTFLAGS=rustflags, CARGO_TARGET_DIR=str(target))
@@ -99,55 +81,6 @@ def build(name, rustflags, source=ROOT):
     subprocess.run(["cargo", "build", "--release", "--bin", "kbolt"], cwd=source,
                    env=environment, check=True)
     return target / "release/kbolt"
-
-
-def breakdown_source():
-    """A copy of the crate whose packed counting path stops early when
-    KBOLT_EXP is 1 (extract and hash), 2 (extract) or 3 (extract, hash and
-    buffer, then drop the buffers)."""
-    source = BUILDS / "breakdown-src"
-    shutil.rmtree(source, ignore_errors=True)
-    source.mkdir(parents=True)
-    for name in ("Cargo.toml", "Cargo.lock"):
-        shutil.copy(ROOT / name, source / name)
-    shutil.copytree(ROOT / "src", source / "src")
-    # Benches and tests are not built, but Cargo.toml names the benches.
-    shutil.copytree(ROOT / "benches", source / "benches", ignore=shutil.ignore_patterns("*.py", "__pycache__"))
-    path = source / "src/parallel.rs"
-    text = path.read_text()
-    anchor = """            (Self::Packed(table), Buffers::Packed(buffers)) => {
-                for record in batch.records() {"""
-    if anchor not in text:
-        sys.exit("breakdown: src/parallel.rs no longer has the packed counting loop this patch expects")
-    patch = """            (Self::Packed(table), Buffers::Packed(buffers)) => {
-                static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-                let mode = *MODE.get_or_init(|| {
-                    std::env::var("KBOLT_EXP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-                });
-                if mode == 3 {
-                    for record in batch.records() {
-                        visit_packed(record, k, strand, |key| {
-                            table.push(buffers, key);
-                            Ok(())
-                        })?;
-                    }
-                    buffers.group.local.iter_mut().for_each(Vec::clear);
-                    return Ok(());
-                }
-                if mode != 0 {
-                    let mut sink = 0_u64;
-                    for record in batch.records() {
-                        visit_packed(record, k, strand, |key| {
-                            sink ^= if mode == 1 { table.mixer.mix(key) } else { key };
-                            Ok(())
-                        })?;
-                    }
-                    std::hint::black_box(sink);
-                    return Ok(());
-                }
-                for record in batch.records() {"""
-    path.write_text(text.replace(anchor, patch, 1))
-    return source
 
 
 def subset(reads):
@@ -167,7 +100,7 @@ def kbolt_command(binary, inputs, threads, extra=()):
             "--timings", *extra, *map(str, inputs), "-o", str(OUT / "x86.kbolt")]
 
 
-def run(cases, rounds, track_vmstat=False):
+def run(cases, rounds):
     """Run (label, command, environment) cases in rotated order, `rounds`
     times after one untimed warm-up round."""
     results = {label: [] for label, _, _ in cases}
@@ -177,11 +110,7 @@ def run(cases, rounds, track_vmstat=False):
             saved = dict(os.environ)
             os.environ.update(environment)
             try:
-                before = vmstat() if track_vmstat else {}
                 result = measure(command)
-                if track_vmstat:
-                    after = vmstat()
-                    result["vmstat"] = {key: after[key] - before.get(key, 0) for key in after}
             finally:
                 os.environ.clear()
                 os.environ.update(saved)
@@ -222,29 +151,22 @@ def print_table(title, results):
 
 
 def check_outputs(builds, sample):
-    """Every build, and every setting the experiments change, counts the
-    sample to the same sorted output."""
-    print("\nchecking that all builds and settings give identical output", flush=True)
+    """Every build counts the sample to the same sorted output."""
+    print("\nchecking that all builds give identical output", flush=True)
     digests = {}
-    settings = [("", {}), ("bits11", {"KBOLT_TABLE_BITS": "11"}), ("bits15", {"KBOLT_TABLE_BITS": "15"}),
-                ("nohuge", {"KBOLT_HUGE_PAGES": "0"})]
     for name, binary in builds.items():
-        for setting, environment in settings:
-            if setting and name != "native":
-                continue
-            out = OUT / f"check-{name}-{setting or 'default'}.kbolt"
-            command = [str(binary), "count", "-k", "31", "-t", "4", "--sorted", "--format", "binary",
-                       str(sample), "-o", str(out)]
-            completed = subprocess.run(command, env=dict(os.environ, **environment),
-                                       capture_output=True, text=True)
-            if completed.returncode:
-                sys.exit(f"{name} {setting}: exit {completed.returncode}: {completed.stderr.strip()}")
-            digests[f"{name} {setting}".strip()] = hashlib.sha256(out.read_bytes()).hexdigest()
-            out.unlink()
+        out = OUT / f"check-{name}.kbolt"
+        command = [str(binary), "count", "-k", "31", "-t", "4", "--sorted", "--format", "binary",
+                   str(sample), "-o", str(out)]
+        completed = subprocess.run(command, capture_output=True, text=True)
+        if completed.returncode:
+            sys.exit(f"{name}: exit {completed.returncode}: {completed.stderr.strip()}")
+        digests[name] = hashlib.sha256(out.read_bytes()).hexdigest()
+        out.unlink()
     for label, value in digests.items():
         print(f"  {label:<16} {value[:16]}")
     if len(set(digests.values())) != 1:
-        sys.exit("outputs differ between builds or settings; do not trust the timings")
+        sys.exit("outputs differ between builds; do not trust the timings")
     print("  all identical")
     return digests
 
@@ -253,8 +175,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--experiments", nargs="+",
-                        default=["isa", "bits", "threads", "breakdown", "huge", "kmc"],
-                        choices=["isa", "bits", "threads", "breakdown", "huge", "kmc"])
+                        default=["isa", "threads", "kmc"], choices=["isa", "threads", "kmc"])
     parser.add_argument("--reads", type=positive, default=10_000_000,
                         help="reads in the plain FASTQ subset (default: 10M, 1 Gbp)")
     parser.add_argument("--threads", type=positive,
@@ -313,49 +234,13 @@ def main():
         save("isa", results, {"threads": subset_threads})
         print_table("instruction sets (native is AVX-512 if the flags above list avx512f)", results)
 
-    if "bits" in args.experiments:
-        print(f"\n== bits: {args.reads:,} reads, {subset_threads} workers", flush=True)
-        cases = [(f"bits{bits}" + (" (default)" if bits == 13 else ""),
-                  kbolt_command(native, [reads], subset_threads), {"KBOLT_TABLE_BITS": str(bits)})
-                 for bits in (13, 11, 12, 14, 15)]
-        results = run(cases, args.rounds)
-        save("bits", results, {"threads": subset_threads})
-        print_table("table count (2^bits tables)", results)
-
     if "threads" in args.experiments:
         counts = sorted({1, *[2**i for i in range(1, 8) if 2**i < subset_threads], subset_threads})
         print(f"\n== threads: {args.reads:,} reads, workers {counts}", flush=True)
-        cases = [(f"t{threads}" + (" (serial path)" if threads == 1 else ""),
-                  kbolt_command(native, [reads], threads), {}) for threads in counts]
+        cases = [(f"t{threads}", kbolt_command(native, [reads], threads), {}) for threads in counts]
         results = run(cases, args.rounds)
         save("threads", results)
         print_table("thread scaling", results)
-
-    if "breakdown" in args.experiments:
-        threads = max(2, subset_threads)
-        print(f"\n== breakdown: {args.reads:,} reads, {threads} workers", flush=True)
-        patched = build("breakdown", "-C target-cpu=native", breakdown_source())
-        modes = [("full count", "0"), ("extract + hash + buffer", "3"), ("extract + hash", "1"),
-                 ("extract only", "2")]
-        cases = [(label, kbolt_command(patched, [reads], threads), {"KBOLT_EXP": mode})
-                 for label, mode in modes]
-        results = run(cases, args.rounds)
-        save("breakdown", results, {"threads": threads})
-        print_table("where the CPU time goes (compare CPU med; table updates = full minus buffer)",
-                    results)
-
-    if "huge" in args.experiments:
-        if memory_gib < 12:
-            print(f"\n== huge: skipped, {memory_gib:.0f} GiB of memory is too little for all reads")
-        else:
-            print(f"\n== huge: all reads, {full_threads} workers", flush=True)
-            cases = [(f"bits{bits} huge {state}",
-                      kbolt_command(native, full, full_threads),
-                      {"KBOLT_TABLE_BITS": str(bits), "KBOLT_HUGE_PAGES": value})
-                     for bits in (10, 11) for state, value in (("on", "1"), ("off", "0"))]
-            results = run(cases, max(2, args.rounds - 1), track_vmstat=True)
-            save("huge", results, {"threads": full_threads})
-            print_table("transparent huge pages (see thp_fault_alloc in the JSON)", results)
 
     if "kmc" in args.experiments:
         if not args.kmc.exists():

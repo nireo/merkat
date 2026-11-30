@@ -25,8 +25,6 @@ pub use disk::{DiskCounter, DiskCounts};
 pub use input::InputStats;
 #[doc(hidden)]
 pub use memory::total_memory;
-#[doc(hidden)]
-pub use parallel::table_bits;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
 use table::PackedCounts;
@@ -456,7 +454,6 @@ impl Counter {
                 k,
                 PACKED_PARTITION_BITS,
                 capacity,
-                table::Load::Sparse,
             )?)
         } else if k <= 128 {
             Counts::Wide(WideCounts::with_capacity(
