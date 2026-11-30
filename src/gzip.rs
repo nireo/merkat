@@ -4,9 +4,22 @@
 //! sets the pace of the whole counter. This decoder follows the design of
 //! libdeflate's: a 64-bit bit buffer refilled without branches, decode tables
 //! whose entries carry everything a symbol needs (so a symbol costs one
-//! lookup), several literals per refill, and matches copied a word at a
-//! time. Unlike libdeflate it streams: input is read through a bounded
-//! buffer and output is produced in chunks.
+//! lookup), and matches copied a vector at a time. Unlike libdeflate it
+//! streams: input is read through a bounded buffer and output is produced in
+//! chunks.
+//!
+//! Compressed reads are mostly short matches: bases and qualities repeat, but
+//! only for a few bytes. A decoder that looks up a match's length and then
+//! its distance spends its time waiting for one table load after the other,
+//! and guessing whether a literal or a match comes next. Here one lookup of a
+//! [`FUSED_BITS`]-bit index gives up to three literals and the match after
+//! them, length and distance (see [`fuse`]), and an entry with no match in it
+//! copies a match of length zero. That leaves one load per step for the next
+//! step to wait for, and no branch that depends on what the symbols are.
+//!
+//! The output is made of units: bytes, or 16-bit words that can also stand
+//! for a byte of the unknown output before the decoder's starting point,
+//! which is how `crate::pargz` decodes the middle of a stream.
 //!
 //! Output goes straight into the caller's chunk. A match may reach back
 //! [`WINDOW`] bytes, so each chunk starts with that much room, into which the
@@ -30,8 +43,8 @@ use std::io::{self, Read};
 /// Bytes a match may reach back, and the room at the start of every chunk.
 pub(crate) const WINDOW: usize = 32 * 1024;
 /// Spare bytes at the end of every chunk: the longest match, the literals
-/// decoded with it, and the overshoot of a word-wise copy.
-pub(crate) const SLACK: usize = 320;
+/// decoded with it, twice, and the overshoot of a vector copy.
+pub(crate) const SLACK: usize = 640;
 
 /// Compressed bytes buffered at a time.
 const INPUT: usize = 256 * 1024;
@@ -39,7 +52,7 @@ const INPUT: usize = 256 * 1024;
 /// bytes) or a symbol is decoded from them before it is known to be whole.
 const PADDING: usize = 1024;
 /// Buffered bytes the fast loop needs at the start of an iteration, which
-/// loads at most 14.
+/// loads at most 23.
 const FAST_INPUT: usize = 64;
 /// The largest input buffer, reached only by an oversized gzip header.
 const MAX_INPUT: usize = 64 * 1024 * 1024;
@@ -47,11 +60,15 @@ const MAX_INPUT: usize = 64 * 1024 * 1024;
 const LITLEN_BITS: u32 = 11;
 const OFFSET_BITS: u32 = 8;
 const PRECODE_BITS: u32 = 7;
+/// Index bits of the fused table: 32 KiB where the L1 cache is large, 16 KiB
+/// elsewhere.
+const FUSED_BITS: u32 = if cfg!(target_arch = "aarch64") { 12 } else { 11 };
 /// Table sizes that hold any complete code: the root table and the largest
 /// possible set of subtables (zlib's `enough 288 11 15` and `enough 32 8 15`).
 const LITLEN_ENOUGH: usize = 2342;
 const OFFSET_ENOUGH: usize = 402;
 const PRECODE_ENOUGH: usize = 1 << PRECODE_BITS;
+const FUSED: usize = 1 << FUSED_BITS;
 
 // A table entry. The low byte is the number of bits to take from the bit
 // buffer. For a literal, bits 16..24 hold the byte. For a length or an
@@ -242,7 +259,301 @@ fn build_table(
     Ok(())
 }
 
-fn invalid(message: &'static str) -> io::Error {
+// A fused entry describes up to three literals and then a match, or no match
+// as one of length and distance zero. Bits 0..6 hold all the bits to take
+// from the bit buffer and bits 8..14 those before the distance's extra bits;
+// bits 14..29 the base distance, 29..38 the length, 38..40 the number of
+// literals, and 40..64 the literals. A step that does not fit in the index,
+// or is not all literals and lengths, is marked as unfused and decoded with
+// the two separate tables.
+const UNFUSED: u64 = 1 << 7;
+const FUSED_USED: u32 = 8;
+const FUSED_DISTANCE: u32 = 14;
+const FUSED_LENGTH: u32 = 29;
+const FUSED_COUNT: u32 = 38;
+const FUSED_LITERALS: u32 = 40;
+
+/// Combine the two tables of a block into the fused one.
+fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) {
+    const _: () = assert!(LITLEN_BITS <= FUSED_BITS && OFFSET_BITS <= FUSED_BITS);
+    // Taking `used` more bits before the distance adds this many times `used`.
+    const TAKE: u64 = 1 | (1 << FUSED_USED);
+    const REST: u64 = (1 << FUSED_COUNT) - 1;
+    let litlen = &litlen[..1 << LITLEN_BITS];
+    // Distances as parts of an entry, by the index bits left for their code.
+    let mut distances = [[UNFUSED; 1 << OFFSET_BITS]; FUSED_BITS as usize];
+    for (index, &entry) in offsets[..1 << OFFSET_BITS].iter().enumerate() {
+        if entry & EXCEPTIONAL != 0 {
+            continue;
+        }
+        let used = (entry >> 8) & 0xf;
+        let part = u64::from(entry & 0xff)
+            | (u64::from(used) << FUSED_USED)
+            | (u64::from(entry >> 16) << FUSED_DISTANCE);
+        for room in used..FUSED_BITS {
+            distances[room as usize][index] = part;
+        }
+    }
+    for index in 0..FUSED {
+        let entry = litlen[index & ((1 << LITLEN_BITS) - 1)];
+        if entry & LITERAL != 0 {
+            // A literal, and whatever the rest of the index stands for, if
+            // that fits in the bits that are left. A shorter index comes
+            // earlier, so its entry is known (but not for index zero).
+            let used = entry & 0xff;
+            let rest = fused[index >> used];
+            let literals = (rest >> FUSED_COUNT) & 3;
+            let byte = u64::from(entry >> 16) & 0xff;
+            let fits = (index != 0)
+                & (rest & UNFUSED == 0)
+                & ((rest >> FUSED_USED) & 63 <= u64::from(FUSED_BITS - used))
+                & (literals < 3);
+            let alone = (u64::from(used) * TAKE) | (1 << FUSED_COUNT) | (byte << FUSED_LITERALS);
+            let joined = ((rest & REST) + u64::from(used) * TAKE)
+                | ((literals + 1) << FUSED_COUNT)
+                | ((((rest >> FUSED_LITERALS) << 8) | byte) << FUSED_LITERALS);
+            fused[index] = if fits { joined } else { alone };
+        } else if entry & EXCEPTIONAL == 0 && entry & 0xff < FUSED_BITS {
+            let used = entry & 0xff;
+            let extra = (index & ((1 << used) - 1)) >> ((entry >> 8) & 0xf);
+            let length = u64::from(entry >> 16) + extra as u64;
+            // An unfused distance stays marked.
+            fused[index] = distances[(FUSED_BITS - used) as usize]
+                [(index >> used) & ((1 << OFFSET_BITS) - 1)]
+                + u64::from(used) * TAKE
+                + (length << FUSED_LENGTH);
+        } else {
+            fused[index] = UNFUSED;
+        }
+    }
+}
+
+/// What a decoder writes: bytes, or (see the module documentation) 16-bit
+/// words.
+pub(crate) trait Unit: Copy + Default + 'static {
+    /// The bytes these units are, if they are bytes.
+    fn bytes(units: &[Self]) -> Option<&[u8]>;
+
+    fn literal(byte: u8) -> Self;
+
+    /// Write four literals, the first in the low byte.
+    ///
+    /// # Safety
+    /// Four units at `target` must be writable.
+    unsafe fn write_literals(target: *mut Self, literals: u32);
+
+    /// Copy `length` units to `target` from `distance` before it, where a
+    /// distance smaller than the length repeats them. Writes at least 32
+    /// units, and up to 31 beyond the length. A distance of zero copies
+    /// nothing useful but is otherwise fine.
+    ///
+    /// # Safety
+    /// `length + 32` units at `target` must be writable, and the `distance`
+    /// before it, and the 16 before it, part of the same allocation.
+    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize);
+}
+
+/// Vectors of 16 bytes, for copying matches: an unaligned load and store and
+/// a byte shuffle, where the target has one.
+#[cfg(target_arch = "aarch64")]
+mod vector {
+    use core::arch::aarch64::*;
+    pub(super) const SHUFFLES: bool = true;
+    pub(super) type Vector = uint8x16_t;
+    #[inline(always)]
+    pub(super) unsafe fn load(from: *const u8) -> Vector {
+        // SAFETY: guaranteed by the caller.
+        unsafe { vld1q_u8(from) }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn store(to: *mut u8, vector: Vector) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { vst1q_u8(to, vector) }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn shuffle(vector: Vector, indices: *const u8) -> Vector {
+        // SAFETY: guaranteed by the caller; NEON is part of the baseline.
+        unsafe { vqtbl1q_u8(vector, vld1q_u8(indices)) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod vector {
+    use core::arch::x86_64::*;
+    pub(super) const SHUFFLES: bool = cfg!(target_feature = "ssse3");
+    pub(super) type Vector = __m128i;
+    #[inline(always)]
+    pub(super) unsafe fn load(from: *const u8) -> Vector {
+        // SAFETY: guaranteed by the caller; SSE2 is part of the baseline.
+        unsafe { _mm_loadu_si128(from.cast()) }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn store(to: *mut u8, vector: Vector) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { _mm_storeu_si128(to.cast(), vector) }
+    }
+    #[cfg(target_feature = "ssse3")]
+    #[inline(always)]
+    pub(super) unsafe fn shuffle(vector: Vector, indices: *const u8) -> Vector {
+        // SAFETY: guaranteed by the caller and the target feature.
+        unsafe { _mm_shuffle_epi8(vector, _mm_loadu_si128(indices.cast())) }
+    }
+    #[cfg(not(target_feature = "ssse3"))]
+    #[inline(always)]
+    pub(super) unsafe fn shuffle(vector: Vector, _: *const u8) -> Vector {
+        vector
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod vector {
+    pub(super) const SHUFFLES: bool = false;
+    pub(super) type Vector = [u8; 16];
+    #[inline(always)]
+    pub(super) unsafe fn load(from: *const u8) -> Vector {
+        // SAFETY: guaranteed by the caller.
+        unsafe { from.cast::<Vector>().read_unaligned() }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn store(to: *mut u8, vector: Vector) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { to.cast::<Vector>().write_unaligned(vector) }
+    }
+    #[inline(always)]
+    pub(super) unsafe fn shuffle(vector: Vector, _: *const u8) -> Vector {
+        vector
+    }
+}
+
+/// Byte indices that repeat the first `distance` bytes of a vector, or leave
+/// it as it is (for zero, and 16 for anything longer).
+static REPEATS: [[u8; 16]; 17] = {
+    let mut indices = [[0; 16]; 17];
+    let mut distance = 0;
+    while distance <= 16 {
+        let mut index = 0;
+        while index < 16 {
+            indices[distance][index] = if distance == 0 {
+                index
+            } else {
+                index % distance
+            } as u8;
+            index += 1;
+        }
+        distance += 1;
+    }
+    indices
+};
+
+/// The smallest multiple of a distance that is at least 16: how far back to
+/// copy a whole vector from once the first one has been written.
+static STRIDES: [u8; 17] = {
+    let mut strides = [0; 17];
+    let mut distance = 1;
+    while distance <= 16 {
+        strides[distance] = 16_usize.next_multiple_of(distance) as u8;
+        distance += 1;
+    }
+    strides
+};
+
+/// [`Unit::copy_match`] in bytes: copies at least `WHOLE` bytes.
+///
+/// # Safety
+/// As for [`Unit::copy_match`], in bytes; `WHOLE` is a multiple of 16.
+#[inline(always)]
+unsafe fn copy_bytes<const WHOLE: usize>(target: *mut u8, distance: usize, length: usize) {
+    // SAFETY (for all of the below): guaranteed by the caller. Reads begin
+    // at most `distance`, or the stride, before the byte written: a stride
+    // is less than `distance + 16`, and only used 16 bytes into the target.
+    unsafe {
+        if vector::SHUFFLES {
+            // Whether the copy overlaps is data here, not a branch.
+            let short = distance.min(16);
+            let first = vector::load(target.sub(distance));
+            let first = vector::shuffle(first, REPEATS.get_unchecked(short).as_ptr());
+            vector::store(target, first);
+            let stride = usize::from(*STRIDES.get_unchecked(short));
+            let stride = if distance > 16 { distance } else { stride };
+            let mut done = 16;
+            while done < WHOLE {
+                let next = vector::load(target.add(done).sub(stride));
+                vector::store(target.add(done), next);
+                done += 16;
+            }
+            while done < length {
+                let next = vector::load(target.add(done).sub(stride));
+                vector::store(target.add(done), next);
+                done += 16;
+            }
+        } else if distance.wrapping_sub(1) >= 15 {
+            let mut done = 0;
+            while done < WHOLE || done < length {
+                let next = vector::load(target.add(done).sub(distance));
+                vector::store(target.add(done), next);
+                done += 16;
+            }
+        } else {
+            for done in 0..length {
+                *target.add(done) = *target.add(done).sub(distance);
+            }
+        }
+    }
+}
+
+impl Unit for u8 {
+    fn bytes(units: &[Self]) -> Option<&[u8]> {
+        Some(units)
+    }
+
+    #[inline(always)]
+    fn literal(byte: u8) -> Self {
+        byte
+    }
+
+    #[inline(always)]
+    unsafe fn write_literals(target: *mut Self, literals: u32) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { target.cast::<u32>().write_unaligned(literals.to_le()) }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { copy_bytes::<32>(target, distance, length) }
+    }
+}
+
+impl Unit for u16 {
+    fn bytes(_: &[Self]) -> Option<&[u8]> {
+        None
+    }
+
+    #[inline(always)]
+    fn literal(byte: u8) -> Self {
+        u16::from(byte)
+    }
+
+    #[inline(always)]
+    unsafe fn write_literals(target: *mut Self, literals: u32) {
+        let spread = u64::from(literals);
+        let spread = (spread | (spread << 16)) & 0x0000_ffff_0000_ffff;
+        let spread = (spread | (spread << 8)) & 0x00ff_00ff_00ff_00ff;
+        // SAFETY: guaranteed by the caller.
+        unsafe { target.cast::<u64>().write_unaligned(spread.to_le()) }
+    }
+
+    #[inline(always)]
+    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { copy_bytes::<64>(target.cast(), 2 * distance, 2 * length) }
+    }
+}
+
+pub(crate) const BAD_CHECKSUM: &str = "corrupt gzip stream does not have a matching checksum";
+pub(crate) const BAD_DISTANCE: &str = "invalid distance too far back";
+
+pub(crate) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
@@ -304,13 +615,24 @@ enum State {
 }
 
 /// What stopped decoding.
-enum Step {
+pub(crate) enum Step {
     /// The chunk is full.
     Full,
+    /// A block begins at or after the position to stop at.
+    Stop,
     /// Nothing more can be decoded from the buffered input.
     NeedInput,
     /// The input has ended after a complete member.
     End,
+}
+
+/// The end of a member whose units are not bytes, so that its checksum could
+/// not be verified: where its output ends, and what its trailer says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Member {
+    pub(crate) end: usize,
+    pub(crate) checksum: u32,
+    pub(crate) length: u32,
 }
 
 /// How a run of the fast loop ended.
@@ -321,7 +643,7 @@ enum Fast {
 }
 
 /// A decoder of one or more concatenated gzip members read from `R`.
-pub(crate) struct GzDecoder<R> {
+pub(crate) struct GzDecoder<R, T = u8> {
     reader: R,
     /// Buffered input: `filled` bytes, then at least `PADDING` zeros.
     input: Vec<u8>,
@@ -339,8 +661,9 @@ pub(crate) struct GzDecoder<R> {
     last_block: bool,
     litlen: Vec<u32>,
     offsets: Vec<u32>,
+    fused: Box<[u64; FUSED]>,
     /// The end of the previous chunk: `history` bytes at the end.
-    window: Vec<u8>,
+    window: Vec<T>,
     history: usize,
     /// In the current chunk: the earliest byte a match may copy, and the
     /// first byte not yet included in the member's checksum.
@@ -349,9 +672,15 @@ pub(crate) struct GzDecoder<R> {
     checksum: crc32fast::Hasher,
     /// The member's decoded length, modulo 2^32.
     length: u32,
+    /// Where in the compressed input, in bytes, the buffered part starts.
+    base: u64,
+    /// Stop before a block that starts at this bit of the input or later.
+    stop: u64,
+    /// Members that ended in the current chunk, where units are not bytes.
+    members: Vec<Member>,
 }
 
-impl<R: Read> GzDecoder<R> {
+impl<R: Read, T: Unit> GzDecoder<R, T> {
     pub(crate) fn new(reader: R) -> Self {
         Self {
             reader,
@@ -365,12 +694,16 @@ impl<R: Read> GzDecoder<R> {
             last_block: false,
             litlen: vec![0; LITLEN_ENOUGH],
             offsets: vec![0; OFFSET_ENOUGH],
-            window: vec![0; WINDOW],
+            fused: Box::new([0; FUSED]),
+            window: vec![T::default(); WINDOW],
             history: 0,
             floor: WINDOW,
             checked: WINDOW,
             checksum: crc32fast::Hasher::new(),
             length: 0,
+            base: 0,
+            stop: u64::MAX,
+            members: Vec::new(),
         }
     }
 
@@ -382,7 +715,7 @@ impl<R: Read> GzDecoder<R> {
     /// Returns as soon as the chunk is full, or with whatever the input read
     /// so far decodes to: it waits for more input only with nothing to
     /// return. Fails on damaged or truncated input.
-    pub(crate) fn read_chunk(&mut self, chunk: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_chunk(&mut self, chunk: &mut [T]) -> io::Result<usize> {
         assert!(chunk.len() > WINDOW + SLACK);
         let history = self.history;
         chunk[WINDOW - history..WINDOW].copy_from_slice(&self.window[WINDOW - history..]);
@@ -392,7 +725,7 @@ impl<R: Read> GzDecoder<R> {
         let mut out = WINDOW;
         loop {
             match self.advance(chunk, &mut out, limit)? {
-                Step::Full | Step::End => break,
+                Step::Full | Step::Stop | Step::End => break,
                 Step::NeedInput if out > WINDOW => break,
                 Step::NeedInput if self.ended => {
                     return Err(io::Error::new(
@@ -411,18 +744,20 @@ impl<R: Read> GzDecoder<R> {
     }
 
     /// Include the member's bytes decoded so far in its checksum.
-    fn check(&mut self, chunk: &[u8], out: usize) {
-        let bytes = &chunk[self.checked..out];
-        self.checksum.update(bytes);
-        self.length = self.length.wrapping_add(bytes.len() as u32);
+    fn check(&mut self, chunk: &[T], out: usize) {
+        if let Some(bytes) = T::bytes(&chunk[self.checked..out]) {
+            self.checksum.update(bytes);
+            self.length = self.length.wrapping_add(bytes.len() as u32);
+        }
         self.checked = out;
     }
 
     /// Read more input, keeping what has not been consumed.
-    fn fill(&mut self) -> io::Result<()> {
+    pub(crate) fn fill(&mut self) -> io::Result<()> {
         self.unload();
         self.input.copy_within(self.position..self.filled, 0);
         self.filled -= self.position;
+        self.base += self.position as u64;
         self.position = 0;
         if self.filled + PADDING == self.input.len() {
             // Only a header can fill the buffer without being consumed.
@@ -471,6 +806,11 @@ impl<R: Read> GzDecoder<R> {
         value
     }
 
+    /// The next bit of the compressed input.
+    pub(crate) fn bit_position(&self) -> u64 {
+        (self.base + self.position as u64) * 8 - u64::from(self.count)
+    }
+
     /// Whether more bits have been taken than the input has supplied; the
     /// excess came from the zeros after it.
     #[inline(always)]
@@ -479,7 +819,12 @@ impl<R: Read> GzDecoder<R> {
     }
 
     /// Decode as far as the buffered input and the chunk allow.
-    fn advance(&mut self, chunk: &mut [u8], out: &mut usize, limit: usize) -> io::Result<Step> {
+    pub(crate) fn advance(
+        &mut self,
+        chunk: &mut [T],
+        out: &mut usize,
+        limit: usize,
+    ) -> io::Result<Step> {
         loop {
             match self.state {
                 State::End => return Ok(Step::End),
@@ -501,6 +846,9 @@ impl<R: Read> GzDecoder<R> {
                     self.state = State::Block;
                 }
                 State::Block => {
+                    if self.bit_position() >= self.stop {
+                        return Ok(Step::Stop);
+                    }
                     let saved = (self.bits, self.count, self.position);
                     let result = self.block_header();
                     if self.overread() {
@@ -515,8 +863,10 @@ impl<R: Read> GzDecoder<R> {
                         return Ok(Step::Full);
                     }
                     let length = left.min(self.filled - self.position).min(limit - *out);
-                    chunk[*out..*out + length]
-                        .copy_from_slice(&self.input[self.position..self.position + length]);
+                    let bytes = &self.input[self.position..self.position + length];
+                    for (unit, &byte) in chunk[*out..*out + length].iter_mut().zip(bytes) {
+                        *unit = T::literal(byte);
+                    }
                     self.position += length;
                     *out += length;
                     if length == left {
@@ -554,13 +904,19 @@ impl<R: Read> GzDecoder<R> {
                     let checksum = u32::from_le_bytes(trailer[..4].try_into().unwrap());
                     let length = u32::from_le_bytes(trailer[4..].try_into().unwrap());
                     self.position += 8;
-                    self.check(chunk, *out);
-                    if std::mem::take(&mut self.checksum).finalize() != checksum
-                        || self.length != length
-                    {
-                        return Err(invalid(
-                            "corrupt gzip stream does not have a matching checksum",
-                        ));
+                    if T::bytes(&[]).is_none() {
+                        self.members.push(Member {
+                            end: *out,
+                            checksum,
+                            length,
+                        });
+                    } else {
+                        self.check(chunk, *out);
+                        if std::mem::take(&mut self.checksum).finalize() != checksum
+                            || self.length != length
+                        {
+                            return Err(invalid(BAD_CHECKSUM));
+                        }
                     }
                     self.floor = *out;
                     self.state = State::Member;
@@ -679,6 +1035,7 @@ impl<R: Read> GzDecoder<R> {
             true,
         )
         .map_err(|_| "invalid distances set")?;
+        fuse(&mut self.fused, &self.litlen, &self.offsets);
         self.state = State::Coded;
         Ok(())
     }
@@ -687,7 +1044,7 @@ impl<R: Read> GzDecoder<R> {
     /// the buffered input. Returns `None` at the end of the block.
     fn coded_careful(
         &mut self,
-        chunk: &mut [u8],
+        chunk: &mut [T],
         out: &mut usize,
         limit: usize,
     ) -> io::Result<Option<Step>> {
@@ -700,7 +1057,7 @@ impl<R: Read> GzDecoder<R> {
             }
             match symbol.map_err(invalid)? {
                 Symbol::Literal(byte) => {
-                    chunk[*out] = byte;
+                    chunk[*out] = T::literal(byte);
                     *out += 1;
                 }
                 Symbol::EndOfBlock => {
@@ -709,7 +1066,7 @@ impl<R: Read> GzDecoder<R> {
                 }
                 Symbol::Match { length, distance } => {
                     if distance > *out - self.floor {
-                        return Err(invalid("invalid distance too far back"));
+                        return Err(invalid(BAD_DISTANCE));
                     }
                     for at in *out..*out + length {
                         chunk[at] = chunk[at - distance];
@@ -764,13 +1121,14 @@ impl<R: Read> GzDecoder<R> {
     /// chunk has room, without checking either again within an iteration.
     fn coded_fast(
         &mut self,
-        chunk: &mut [u8],
+        chunk: &mut [T],
         out: &mut usize,
         limit: usize,
     ) -> Result<Fast, &'static str> {
         debug_assert!(self.filled - self.position >= FAST_INPUT && *out < limit);
         debug_assert!(limit + SLACK <= chunk.len());
         let (litlen, offsets) = (self.litlen.as_ptr(), self.offsets.as_ptr());
+        let fused = self.fused.as_ptr().cast::<u64>();
         let (input, base) = (self.input.as_ptr(), chunk.as_mut_ptr());
         // The last position at which an iteration may start.
         let last = self.filled - FAST_INPUT;
@@ -782,13 +1140,13 @@ impl<R: Read> GzDecoder<R> {
         // an iteration, and an iteration refills at most twice, moving
         // `position` by at most 7 bytes each time; every 8-byte read is
         // therefore inside the buffered input. `at < limit` at the start of
-        // an iteration, which writes at most four literals, or three and a
-        // match of at most 258 bytes with up to 31 bytes copied beyond it,
-        // all within the `SLACK` bytes that follow `limit`. A match is
-        // copied only from `floor` or later, which is inside the chunk.
-        // Table indices are bounded by the sizes checked when the tables
-        // were built: a complete code fills its root table and every
-        // subtable it points to.
+        // an iteration, which takes at most two steps. Each writes at most
+        // three literals and a match of at most 258 units, and up to 31
+        // units beyond either, all within the `SLACK` units that follow
+        // `limit`. A match is copied only from `floor` or later, which is
+        // inside the chunk. Table indices are bounded by the sizes checked
+        // when the tables were built: a complete code fills its root table
+        // and every subtable it points to.
         macro_rules! refill {
             () => {
                 let word = unsafe { input.add(position).cast::<u64>().read_unaligned() };
@@ -803,128 +1161,84 @@ impl<R: Read> GzDecoder<R> {
                 count -= $entry & 0xff;
             };
         }
-        macro_rules! literal {
-            ($entry:expr) => {
-                unsafe { *base.add(at) = ($entry >> 16) as u8 };
-                at += 1;
-            };
-        }
         macro_rules! lookup {
             () => {
-                unsafe { *litlen.add((bits & low_bits(LITLEN_BITS)) as usize) }
+                unsafe { *fused.add((bits & low_bits(FUSED_BITS)) as usize) }
             };
         }
-        let result = loop {
+        let result = 'run: loop {
             if position > last || at >= limit {
                 break Ok(Fast::Pause);
             }
             refill!();
+            // A fused entry takes at most 25 bits, so a refill serves two.
             let mut entry = lookup!();
-            if entry & LITERAL != 0 {
-                // Up to four literals fit in one refill: a root entry takes
-                // at most 11 bits. Each is looked up before the last has
-                // been written, so the lookups do not wait for the stores.
-                take!(entry);
-                literal!(entry);
-                entry = lookup!();
-                if entry & LITERAL != 0 {
-                    take!(entry);
-                    literal!(entry);
-                    entry = lookup!();
-                    if entry & LITERAL != 0 {
-                        take!(entry);
-                        literal!(entry);
-                        entry = lookup!();
-                        if entry & LITERAL != 0 {
-                            take!(entry);
-                            literal!(entry);
-                            continue;
-                        }
+            macro_rules! step {
+                () => {
+                    unsafe { T::write_literals(base.add(at), (entry >> FUSED_LITERALS) as u32) };
+                    at += ((entry >> FUSED_COUNT) & 3) as usize;
+                    let all = (entry & 63) as u32;
+                    let extra = (bits & low_bits(all)) >> ((entry >> FUSED_USED) & 63);
+                    bits >>= all;
+                    count -= all;
+                    let distance = ((entry >> FUSED_DISTANCE) & 0x7fff) as usize + extra as usize;
+                    let length = ((entry >> FUSED_LENGTH) & 0x1ff) as usize;
+                    if distance > at - floor {
+                        break 'run Err(BAD_DISTANCE);
                     }
+                    unsafe { T::copy_match(base.add(at), distance, length) };
+                    at += length;
+                };
+            }
+            if entry & UNFUSED == 0 {
+                step!();
+                entry = lookup!();
+                if entry & UNFUSED == 0 {
+                    step!();
+                    continue;
                 }
-                // Something else follows, which may need more bits than are
-                // left. Refilling keeps the bits that `entry` was read from.
                 refill!();
             }
-            if entry & EXCEPTIONAL != 0 {
-                if entry & SUBTABLE != 0 {
-                    take!(entry);
-                    let index = bits & low_bits((entry >> 8) & 0xf);
-                    entry = unsafe { *litlen.add((entry >> 16) as usize + index as usize) };
-                    if entry & LITERAL != 0 {
-                        take!(entry);
-                        literal!(entry);
-                        continue;
-                    }
-                }
-                if entry & EXCEPTIONAL != 0 {
-                    take!(entry);
-                    break if entry & END_OF_BLOCK != 0 {
-                        Ok(Fast::EndOfBlock)
-                    } else {
-                        Err("invalid literal/length code")
-                    };
-                }
+            // One symbol, or a length and its distance, the long way: at
+            // most 20 bits for a length and 28 for the distance, of the 56 a
+            // refill guarantees.
+            let mut entry = unsafe { *litlen.add((bits & low_bits(LITLEN_BITS)) as usize) };
+            if entry & (LITERAL | EXCEPTIONAL | SUBTABLE) == EXCEPTIONAL | SUBTABLE {
+                take!(entry);
+                let index = bits & low_bits((entry >> 8) & 0xf);
+                entry = unsafe { *litlen.add((entry >> 16) as usize + index as usize) };
             }
-            // A length: at most 20 bits here, then at most 28 for the
-            // offset, of the 56 a refill guarantees.
             let extra = (bits & low_bits(entry & 0xff)) >> ((entry >> 8) & 0xf);
             take!(entry);
+            if entry & LITERAL != 0 {
+                unsafe { *base.add(at) = T::literal((entry >> 16) as u8) };
+                at += 1;
+                continue;
+            }
+            if entry & EXCEPTIONAL != 0 {
+                break if entry & END_OF_BLOCK != 0 {
+                    Ok(Fast::EndOfBlock)
+                } else {
+                    Err("invalid literal/length code")
+                };
+            }
             let length = (entry >> 16) as usize + extra as usize;
             let mut entry = unsafe { *offsets.add((bits & low_bits(OFFSET_BITS)) as usize) };
-            if entry & EXCEPTIONAL != 0 {
-                if entry & SUBTABLE == 0 {
-                    take!(entry);
-                    break Err("invalid distance code");
-                }
+            if entry & (EXCEPTIONAL | SUBTABLE) == EXCEPTIONAL | SUBTABLE {
                 take!(entry);
                 let index = bits & low_bits((entry >> 8) & 0xf);
                 entry = unsafe { *offsets.add((entry >> 16) as usize + index as usize) };
-                if entry & EXCEPTIONAL != 0 {
-                    take!(entry);
-                    break Err("invalid distance code");
-                }
             }
             let extra = (bits & low_bits(entry & 0xff)) >> ((entry >> 8) & 0xf);
             take!(entry);
+            if entry & EXCEPTIONAL != 0 {
+                break Err("invalid distance code");
+            }
             let distance = (entry >> 16) as usize + extra as usize;
             if distance > at - floor {
-                break Err("invalid distance too far back");
+                break Err(BAD_DISTANCE);
             }
-            // Copy whole words, possibly past the end of the match. A word
-            // must not overlap its source, so short distances go slower.
-            unsafe {
-                let target = base.add(at);
-                let source = target.sub(distance);
-                if distance >= 16 {
-                    // Nearly every match is this far back and at most 32
-                    // bytes long: two words, copied without asking.
-                    std::ptr::copy_nonoverlapping(source, target, 16);
-                    std::ptr::copy_nonoverlapping(source.add(16), target.add(16), 16);
-                    let mut done = 32;
-                    while done < length {
-                        std::ptr::copy_nonoverlapping(source.add(done), target.add(done), 16);
-                        done += 16;
-                    }
-                } else if distance >= 8 {
-                    let mut done = 0;
-                    while done < length {
-                        std::ptr::copy_nonoverlapping(source.add(done), target.add(done), 8);
-                        done += 8;
-                    }
-                } else if distance == 1 {
-                    let word = u64::from_ne_bytes([*source; 8]);
-                    let mut done = 0;
-                    while done < length {
-                        target.add(done).cast::<u64>().write_unaligned(word);
-                        done += 8;
-                    }
-                } else {
-                    for done in 0..length {
-                        *target.add(done) = *source.add(done);
-                    }
-                }
-            }
+            unsafe { T::copy_match(base.add(at), distance, length) };
             at += length;
         };
         (self.bits, self.count, self.position, *out) = (bits, count, position, at);
