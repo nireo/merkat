@@ -108,6 +108,55 @@ fn put_varint(bytes: &mut Vec<u8>, value: u64) {
     bytes.truncate(end);
 }
 
+/// The most bytes two varints take.
+const MAX_RECORD: usize = 18;
+
+/// Append two varints, given room for [`MAX_RECORD`] bytes, and return their
+/// length. Usually the second is a count below 128 and both fit in one word.
+///
+/// # Safety
+/// That many bytes at `target` must be writable.
+#[inline(always)]
+unsafe fn write_record(target: *mut u8, value: u64, count: u64) -> usize {
+    let bits = 64 - (value | 1).leading_zeros();
+    if count < 128 && bits <= 49 {
+        // The quotient of `bits + 6` and 7, for the values it can have here.
+        let length = ((bits + 6) * 37) >> 8;
+        let first = ((value << 1) | 1) << (length - 1);
+        let second = ((count << 1) | 1) << (8 * length);
+        // SAFETY: guaranteed by the caller.
+        unsafe { target.cast::<u64>().write_unaligned((first | second).to_le()) };
+        return length as usize + 1;
+    }
+    // SAFETY: each varint takes at most nine bytes, and is written as eight
+    // or nine.
+    unsafe {
+        let length = write_varint(target, value);
+        length + write_varint(target.add(length), count)
+    }
+}
+
+/// Write a varint and return its length.
+///
+/// # Safety
+/// Nine bytes at `target` must be writable.
+#[inline(always)]
+unsafe fn write_varint(target: *mut u8, value: u64) -> usize {
+    let bits = 64 - (value | 1).leading_zeros();
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if bits > 56 {
+            *target = 0;
+            target.add(1).cast::<u64>().write_unaligned(value.to_le());
+            return 9;
+        }
+        let length = bits.div_ceil(7);
+        let word = (value << length) | (1 << (length - 1));
+        target.cast::<u64>().write_unaligned(word.to_le());
+        length as usize
+    }
+}
+
 /// Read the varint at `bytes[*at..]` and advance past it. Returns `None` if
 /// it is cut short or is not the shortest encoding of its value.
 #[inline(always)]
@@ -162,6 +211,39 @@ impl<'a, W: Write + ?Sized> SectionWriter<'a, W> {
         self.previous = value;
         put_varint(&mut self.section, count);
         self.added()
+    }
+
+    /// Add records as [`Self::ascending`] does, one for each value and count.
+    pub(crate) fn ascending_all(&mut self, values: &[u64], counts: &[u64]) -> io::Result<()> {
+        assert_eq!(values.len(), counts.len());
+        let mut done = 0;
+        while done < values.len() {
+            // Records until the section is full, with room for one more.
+            self.section.reserve(8 + SECTION_BYTES + MAX_RECORD);
+            let mut length = self.section.len();
+            let mut previous = self.previous;
+            let first = done;
+            let target = self.section.as_mut_ptr();
+            while length < 8 + SECTION_BYTES && done < values.len() {
+                debug_assert!((done == 0 && self.records == 0) || values[done] > previous);
+                let value = values[done];
+                // SAFETY: the section is not full, so there is room for one
+                // more record in what was reserved.
+                length += unsafe {
+                    write_record(target.add(length), value - previous, counts[done])
+                };
+                previous = value;
+                done += 1;
+            }
+            // SAFETY: this many bytes have been written.
+            unsafe { self.section.set_len(length) };
+            self.previous = previous;
+            self.records += (done - first) as u32;
+            if length >= 8 + SECTION_BYTES {
+                self.close()?;
+            }
+        }
+        Ok(())
     }
 
     /// Add a record with its key as stored bytes.

@@ -42,7 +42,6 @@
 //! equal bytes.
 
 use std::fs::File;
-use std::hash::BuildHasher;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -50,47 +49,21 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::database::{self, KeyOrder};
 use crate::parallel::{ParallelCounter, ParallelInput};
+use crate::sortcount::{Merger, RECORD_SLACK, Updates};
 use crate::sorted::{self, Sorter};
-use crate::table::{Buckets, Mixer, key_bits};
-use crate::{ChunkSink, DNA_BASES, EncodedChunk, Error, StrandMode};
+use crate::superkmer::{BINS, Cutter, MAX_RECORD, RECORD_ROOM, Scratch, record_bytes};
+use crate::table::{Buckets, key_bits};
+use crate::{ChunkSink, EncodedChunk, Error, StrandMode};
 
-/// Bins the input is split into; a power of two. With 512, a human genome
-/// at 4 GiB left most threads waiting for memory.
-const BINS: usize = 2048;
-/// Longest minimizer. Shorter k use half their length.
-const MINIMIZER: usize = 11;
-/// Most k-mers in one super-k-mer, so that the count fits its header.
-const MAX_RUN: usize = 64;
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
 /// The smallest block: more than the longest record.
 const MIN_BLOCK: usize = 64;
+const _: () = assert!(MAX_RECORD <= MIN_BLOCK);
 /// Bytes a worker collects for a bin before taking the bin's lock.
 const LOCAL: usize = 1024;
-/// Slots of a counting thread's table of repeated records: within an eighth
-/// of the memory limit between the threads.
-const MAX_REPEATS: usize = 1 << 20;
 /// Bins a thread counts without merging after one with few repeats.
 const UNMERGED: usize = if cfg!(test) { 1 } else { 7 };
-const MIN_REPEATS: usize = if cfg!(test) { 16 } else { 1 << 10 };
-
-fn minimizer_length(k: usize) -> usize {
-    if k >= 2 * MINIMIZER {
-        MINIMIZER
-    } else {
-        k.div_ceil(2)
-    }
-}
-
-/// A bijective 32-bit mix, giving minimizers a pseudo-random order.
-#[inline(always)]
-fn mix(mut x: u32) -> u32 {
-    x ^= x >> 16;
-    x = x.wrapping_mul(0x7feb_352d);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x846c_a68b);
-    x ^ (x >> 16)
-}
 
 /// The temporary file shared by all bins. Blocks are appended at offsets
 /// reserved atomically, so writers never wait for each other.
@@ -206,7 +179,8 @@ impl Drop for Spill {
 }
 
 /// One block of super-k-mer records, backed by [`Buckets`] so large blocks
-/// return their memory directly to the OS when a bin is dropped.
+/// return their memory directly to the OS when a bin is dropped. Its
+/// allocation ends with [`RECORD_SLACK`] unused bytes.
 struct Block {
     data: Buckets<u8>,
     len: usize,
@@ -234,13 +208,21 @@ impl Block {
         &self.data[..self.len]
     }
 
+    /// The records and the slack after them.
+    fn with_slack(&self) -> &[u8] {
+        if self.data.is_empty() {
+            return &[0; RECORD_SLACK];
+        }
+        &self.data[..self.len + RECORD_SLACK]
+    }
+
     fn clear(&mut self) {
         self.len = 0;
     }
 
     fn ensure_capacity(&mut self, capacity: usize) -> Result<(), Error> {
         if self.data.is_empty() {
-            self.data = Buckets::zeroed(capacity)?;
+            self.data = Buckets::zeroed(capacity + RECORD_SLACK)?;
         }
         Ok(())
     }
@@ -261,6 +243,7 @@ struct Bin {
     /// Full blocks in the file: offset and length.
     written: Vec<(u64, u32)>,
     kmers: u64,
+    records: u64,
 }
 
 /// The first failure to write the temporary file, kept for its message.
@@ -269,7 +252,7 @@ type Failure = Arc<Mutex<Option<io::Error>>>;
 /// Shared state of the splitting phase.
 pub(crate) struct Bins {
     k: usize,
-    minimizer: usize,
+    cutter: Cutter,
     /// Bytes in a full block.
     block: usize,
     /// Bytes of full blocks that may stay in memory, and how many do.
@@ -280,134 +263,95 @@ pub(crate) struct Bins {
     failure: Failure,
 }
 
+/// A worker's records for one bin, not yet handed to it.
+#[derive(Clone, Copy, Default)]
+struct Local {
+    bytes: u32,
+    kmers: u32,
+    records: u32,
+}
+
 /// One worker's splitting state.
 pub(crate) struct BinBuffers {
-    /// Records not yet handed to their bin, and the k-mers they hold.
-    buffers: Vec<Vec<u8>>,
-    kmers: Vec<u64>,
+    scratch: Box<Scratch>,
+    locals: Locals,
+}
+
+/// A worker's records not yet handed to their bins.
+struct Locals {
+    /// `stride` bytes for each bin, and how much of them is in use.
+    records: Buckets<u8>,
+    stride: usize,
+    local: Vec<Local>,
     /// An empty block to replace the next one this worker fills.
     spare: Block,
-    /// The current run of valid bases, four per byte.
-    packed: Vec<u8>,
-    /// Hashes of the latest m-mers, by m-mer index modulo its length; a
-    /// k-mer spans at most 32 of them.
-    hashes: [u32; 32],
 }
 
 impl Bins {
-    pub(crate) fn buffers(&self) -> BinBuffers {
-        BinBuffers {
-            buffers: (0..BINS).map(|_| Vec::new()).collect(),
-            kmers: vec![0; BINS],
-            spare: Block::default(),
-            packed: Vec::new(),
-            hashes: [0; 32],
-        }
+    /// Bytes a worker collects for a bin before handing them over.
+    fn local_bytes(&self) -> usize {
+        LOCAL.min(self.block)
     }
 
-    /// Cut `record` into super-k-mers and append each to its bin.
-    pub(crate) fn split(&self, record: &[u8], buffers: &mut BinBuffers) -> Result<(), Error> {
-        let (k, m) = (self.k, self.minimizer);
-        let window = k - m + 1;
-        let mask = u32::MAX >> (32 - 2 * m);
-        let high = 2 * (m - 1);
-        // Bases in the current run of valid bases, and its rolling m-mer.
-        let (mut length, mut forward, mut reverse) = (0_usize, 0_u32, 0_u32);
-        // The smallest hash among the last `window` m-mers, and its index.
-        let (mut least, mut least_at) = (u32::MAX, 0_usize);
-        // The open super-k-mer: its first k-mer and its bin.
-        let (mut start, mut bin) = (0_usize, 0_usize);
-        buffers.packed.clear();
-        for &byte in record {
-            let code = DNA_BASES[byte as usize];
-            if code == u8::MAX {
-                if length >= k {
-                    self.emit(buffers, bin, start, length - k + 1 - start)?;
-                }
-                buffers.packed.clear();
-                (length, least, start) = (0, u32::MAX, 0);
-                continue;
-            }
-            match length % 4 {
-                0 => buffers.packed.push(code << 6),
-                phase => *buffers.packed.last_mut().unwrap() |= code << (6 - 2 * phase),
-            }
-            let code = u32::from(code);
-            forward = ((forward << 2) | code) & mask;
-            reverse = (reverse >> 2) | ((code ^ 3) << high);
-            length += 1;
-            if length < m {
-                continue;
-            }
-            let at = length - m;
-            let hash = mix(forward.min(reverse));
-            buffers.hashes[at % 32] = hash;
-            if hash <= least {
-                (least, least_at) = (hash, at);
-            } else if least_at + window <= at {
-                // The smallest hash left the window; find the next (the
-                // latest among equals, so that it stays longest).
-                least = u32::MAX;
-                for index in (at + 1 - window..=at).rev() {
-                    let hash = buffers.hashes[index % 32];
-                    if hash < least {
-                        (least, least_at) = (hash, index);
+    pub(crate) fn buffers(&self) -> Result<BinBuffers, Error> {
+        let stride = self.local_bytes() + RECORD_ROOM;
+        Ok(BinBuffers {
+            scratch: Scratch::new(),
+            locals: Locals {
+                records: Buckets::zeroed(BINS * stride)?,
+                stride,
+                local: vec![Local::default(); BINS],
+                spare: Block::default(),
+            },
+        })
+    }
+
+    /// Cut each of `records` into super-k-mers and append them to their bins.
+    pub(crate) fn split<'r>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut BinBuffers,
+    ) -> Result<(), Error> {
+        let (k, full) = (self.k, self.local_bytes());
+        let BinBuffers { scratch, locals } = buffers;
+        for record in records {
+            self.cutter.cut(record, scratch, |run| {
+                let bytes = record_bytes(run.kmers, k);
+                // SAFETY: there are `BINS` bins, each with `stride` bytes; a
+                // record is added where those before it leave room for one
+                // of any length.
+                unsafe {
+                    let local = locals.local.get_unchecked_mut(run.bin);
+                    let end = run.bin * locals.stride + local.bytes as usize;
+                    run.write(locals.records.as_mut_ptr().add(end));
+                    local.bytes += bytes as u32;
+                    local.kmers += run.kmers as u32;
+                    local.records += 1;
+                    if local.bytes as usize + MAX_RECORD > full {
+                        return self.hand(locals, run.bin);
                     }
                 }
-            }
-            if length < k {
-                continue;
-            }
-            let kmer = length - k;
-            // The order of hashes follows their high bits; the low bits are
-            // free to spread minimizers over the bins.
-            let next = least as usize & (BINS - 1);
-            if kmer == start {
-                bin = next;
-            } else if next != bin || kmer - start == MAX_RUN {
-                self.emit(buffers, bin, start, kmer - start)?;
-                (start, bin) = (kmer, next);
-            }
+                Ok(())
+            })?;
         }
-        if length >= k {
-            self.emit(buffers, bin, start, length - k + 1 - start)?;
-        }
-        Ok(())
-    }
-
-    /// Append the super-k-mer of `kmers` k-mers starting at base `start` of
-    /// the current run.
-    #[inline(always)]
-    fn emit(
-        &self,
-        buffers: &mut BinBuffers,
-        bin: usize,
-        start: usize,
-        kmers: usize,
-    ) -> Result<(), Error> {
-        let bytes = start / 4..(start + kmers + self.k - 1).div_ceil(4);
-        if buffers.buffers[bin].len() + 1 + bytes.len() > LOCAL.min(self.block) {
-            self.hand(buffers, bin)?;
-        }
-        let buffer = &mut buffers.buffers[bin];
-        buffer.push(((start % 4) << 6 | (kmers - 1)) as u8);
-        buffer.extend_from_slice(&buffers.packed[bytes]);
-        buffers.kmers[bin] += kmers as u64;
         Ok(())
     }
 
     /// Hand a worker's records for `bin` to the bin.
     #[cold]
-    fn hand(&self, buffers: &mut BinBuffers, bin: usize) -> Result<(), Error> {
-        let records = &mut buffers.buffers[bin];
+    fn hand(&self, locals: &mut Locals, bin: usize) -> Result<(), Error> {
+        let local = std::mem::take(&mut locals.local[bin]);
+        let start = bin * locals.stride;
+        let records = &locals.records[start..start + local.bytes as usize];
         let mut full = None;
         {
             let mut shared = self.bins[bin].lock().map_err(|_| Error::WorkerFailed)?;
-            shared.kmers += std::mem::take(&mut buffers.kmers[bin]);
+            shared.kmers += u64::from(local.kmers);
+            shared.records += u64::from(local.records);
             if shared.open.len() + records.len() > self.block {
                 // The block is full. Keep it while memory allows; otherwise
                 // write it below, outside the lock.
-                let block = std::mem::replace(&mut shared.open, std::mem::take(&mut buffers.spare));
+                let block = std::mem::replace(&mut shared.open, std::mem::take(&mut locals.spare));
                 if self.held.fetch_add(block.capacity(), Ordering::Relaxed) + block.capacity()
                     <= self.limit
                 {
@@ -422,10 +366,6 @@ impl Bins {
             }
             shared.open.extend_from_slice(records);
         }
-        records.clear();
-        if records.capacity() == 0 {
-            records.reserve_exact(LOCAL.min(self.block));
-        }
         let Some(mut block) = full else {
             return Ok(());
         };
@@ -434,7 +374,7 @@ impl Bins {
                 let mut shared = self.bins[bin].lock().map_err(|_| Error::WorkerFailed)?;
                 shared.written.push((offset, block.len() as u32));
                 block.clear();
-                buffers.spare = block;
+                locals.spare = block;
                 Ok(())
             }
             Err(error) => {
@@ -451,319 +391,11 @@ impl Bins {
     /// Hand over everything a finishing worker still holds.
     pub(crate) fn flush(&self, buffers: &mut BinBuffers) -> Result<(), Error> {
         for bin in 0..BINS {
-            if !buffers.buffers[bin].is_empty() {
-                self.hand(buffers, bin)?;
+            if buffers.locals.local[bin].bytes > 0 {
+                self.hand(&mut buffers.locals, bin)?;
             }
         }
         Ok(())
-    }
-}
-
-/// The low bit of every two-bit base.
-const ODD_BITS: u64 = 0x5555_5555_5555_5555;
-
-/// The record at the start of `block`, header included.
-#[inline(always)]
-fn first_record(block: &[u8], k: usize) -> io::Result<&[u8]> {
-    let (skip, kmers) = (usize::from(block[0] >> 6), usize::from(block[0] & 63) + 1);
-    block
-        .get(..1 + (skip + kmers + k - 1).div_ceil(4))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated record in the temporary bin file",
-            )
-        })
-}
-
-/// A record without padding: its header is `kmers - 1`, its bases start at
-/// the first byte, and every bit after the last base is zero.
-#[inline(always)]
-fn unpadded(record: &[u8], k: usize) -> [u8; RECORD] {
-    let (skip, kmers) = (u32::from(record[0] >> 6), usize::from(record[0] & 63) + 1);
-    let mut bytes = [0_u8; 32];
-    bytes[..record.len() - 1].copy_from_slice(&record[1..]);
-    let word =
-        |index: usize| u64::from_be_bytes(bytes[8 * index..8 * index + 8].try_into().unwrap());
-    let mut unpadded = [0; RECORD];
-    unpadded[0] = (kmers - 1) as u8;
-    // Bits of bases still to keep, from the most significant on.
-    let mut bits = 2 * (kmers + k - 1);
-    for index in 0..3 {
-        let shifted = match 2 * skip {
-            0 => word(index),
-            shift => (word(index) << shift) | (word(index + 1) >> (64 - shift)),
-        };
-        let kept = bits.min(64);
-        let cleared = if kept == 0 {
-            0
-        } else {
-            shifted & (u64::MAX << (64 - kept))
-        };
-        unpadded[1 + 8 * index..9 + 8 * index].copy_from_slice(&cleared.to_be_bytes());
-        bits -= kept;
-    }
-    unpadded
-}
-
-/// Visit the k-mers of one super-k-mer record, padded or not.
-#[inline(always)]
-fn expand(
-    record: &[u8],
-    k: usize,
-    canonical: bool,
-    mut emit: impl FnMut(u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    let mask = u64::MAX >> (64 - 2 * k);
-    let high = 2 * (k - 1);
-    let (skip, kmers) = (usize::from(record[0] >> 6), usize::from(record[0] & 63) + 1);
-    let data = &record[1..];
-    // The first k-mer is read whole: its 2k bits start `skip` bases into the
-    // record, within the first 9 bytes.
-    let length = data.len();
-    let head = if length >= 16 {
-        u128::from_be_bytes(data[..16].try_into().unwrap())
-    } else if length >= 8 {
-        // Two loads that overlap, the second shifted so that only the bytes
-        // past the first eight remain: no copy of variable length.
-        let high = u64::from_be_bytes(data[..8].try_into().unwrap());
-        let low = u64::from_be_bytes(data[length - 8..].try_into().unwrap());
-        (u128::from(high) << 64) | u128::from(low.checked_shl(8 * (16 - length) as u32).unwrap_or(0))
-    } else {
-        let mut head = [0_u8; 16];
-        head[..length].copy_from_slice(data);
-        u128::from_be_bytes(head)
-    };
-    let mut forward = (head >> (128 - 2 * (skip + k))) as u64 & mask;
-    // Its reverse complement: complement every base, then reverse the order
-    // of the two-bit bases.
-    let flipped = (!forward).reverse_bits();
-    let mut reverse = (((flipped >> 1) & ODD_BITS) | ((flipped & ODD_BITS) << 1)) >> (64 - 2 * k);
-    for index in skip + k..skip + k - 1 + kmers {
-        emit(if canonical {
-            forward.min(reverse)
-        } else {
-            forward
-        })?;
-        let code = u64::from(data[index / 4] >> (6 - 2 * (index % 4))) & 3;
-        forward = ((forward << 2) | code) & mask;
-        reverse = (reverse >> 2) | ((code ^ 3) << high);
-    }
-    emit(if canonical {
-        forward.min(reverse)
-    } else {
-        forward
-    })
-}
-
-/// One bin's k-mers, counted by sorting.
-///
-/// A k-mer is not counted when it is expanded. Its mixed key, with the
-/// number of occurrences to add below it, is appended to one of `GROUPS`
-/// lists by the key's top bits: a few dozen sequential streams. Once the bin
-/// has been read, each list is sorted while it sits in cache, and equal keys
-/// are summed as they are visited in ascending order, the order in which the
-/// output wants them. In a bin whose repeated records are merged, most keys
-/// arrive once or twice, and sorting a few updates per key costs less than
-/// probing a hash table for each and sorting the table again for output.
-struct Updates {
-    mixer: Mixer,
-    /// Updates by group: the key bits below the group index, then the
-    /// weight. Group `g` fills `arena[g * room..(g + 1) * room]`, and any
-    /// more go to `overflow[g]`. The arena is mapped, so its memory returns
-    /// to the OS as soon as it is dropped.
-    arena: Buckets<u64>,
-    room: usize,
-    filled: Vec<usize>,
-    overflow: Vec<Vec<u64>>,
-    /// Key bits below the group index, and the bits left for the weight.
-    low_bits: u32,
-    weight_bits: u32,
-    /// A group's updates once sorted, and the bucket counts for sorting.
-    sorted: Buckets<u64>,
-    buckets: Vec<u32>,
-    /// Keys with fewer occurrences are left out by `drain`.
-    min_count: u64,
-}
-
-/// Groups of updates of one bin; a power of two.
-const GROUPS: usize = 64;
-/// Updates per bucket when a group is sorted, on average.
-const UPDATES_PER_BUCKET: usize = 4;
-
-impl Updates {
-    fn new(k: usize) -> Self {
-        let bits = key_bits(k);
-        // Every key keeps at least one bit below its group, and the weight
-        // at least one bit.
-        let group_bits = GROUPS.trailing_zeros().min(bits - 1);
-        let low_bits = bits - group_bits;
-        Self {
-            mixer: Mixer::new(bits, crate::table::SEED),
-            arena: Buckets::new(),
-            room: 0,
-            filled: vec![0; 1 << group_bits],
-            overflow: (0..1 << group_bits).map(|_| Vec::new()).collect(),
-            low_bits,
-            weight_bits: 64 - low_bits,
-            sorted: Buckets::new(),
-            buckets: Vec::new(),
-            min_count: 1,
-        }
-    }
-
-    /// Make room for `updates` updates, spread evenly over the groups.
-    fn reserve(&mut self, updates: u64) -> io::Result<()> {
-        let groups = self.filled.len();
-        let room = usize::try_from(updates / groups as u64 * 9 / 8 + 64).unwrap_or(usize::MAX);
-        if room > self.room {
-            self.arena = Buckets::new();
-            self.arena = Buckets::zeroed(room * groups).map_err(io::Error::other)?;
-            self.room = room;
-        }
-        Ok(())
-    }
-
-    /// Count `weight` (at least one) occurrences of the k-mer whose mixed
-    /// key is `mixed`.
-    #[inline(always)]
-    fn push(&mut self, mixed: u64, mut weight: u64) {
-        let group = (mixed >> self.low_bits) as usize;
-        // The group bits leave at the top.
-        let key = mixed << self.weight_bits;
-        let heaviest = u64::MAX >> self.low_bits;
-        while weight > heaviest {
-            self.push_one(group, key | heaviest);
-            weight -= heaviest;
-        }
-        self.push_one(group, key | weight);
-    }
-
-    #[inline(always)]
-    fn push_one(&mut self, group: usize, update: u64) {
-        let filled = self.filled[group];
-        if filled < self.room {
-            self.arena[group * self.room + filled] = update;
-            self.filled[group] = filled + 1;
-        } else {
-            self.overflow[group].push(update);
-        }
-    }
-
-    /// Visit every distinct k-mer seen at least `min_count` times with its
-    /// count, in ascending order of the mixed key, and empty the bin.
-    /// Returns the number visited.
-    fn drain(&mut self, mut visit: impl FnMut(u64, u64) -> io::Result<()>) -> io::Result<u64> {
-        let (low_bits, weight_bits) = (self.low_bits, self.weight_bits);
-        let weight_mask = u64::MAX >> low_bits;
-        let min_count = self.min_count;
-        let mut distinct = 0;
-        for group in 0..self.filled.len() {
-            let start = group * self.room;
-            let (stored, extra) = (
-                &self.arena[start..start + self.filled[group]],
-                &self.overflow[group],
-            );
-            let length = stored.len() + extra.len();
-            if self.sorted.len() < length {
-                self.sorted = Buckets::new();
-                self.sorted = Buckets::zeroed(length + length / 4).map_err(io::Error::other)?;
-            }
-            let list = &mut self.sorted[..length];
-            sort_updates(stored, extra, list, &mut self.buckets);
-            let base = (group as u64) << low_bits;
-            let mut at = 0;
-            while at < list.len() {
-                let key = list[at] >> weight_bits;
-                let mut count = list[at] & weight_mask;
-                at += 1;
-                while at < list.len() && list[at] >> weight_bits == key {
-                    count += list[at] & weight_mask;
-                    at += 1;
-                }
-                if count >= min_count {
-                    visit(base | key, count)?;
-                    distinct += 1;
-                }
-            }
-        }
-        self.clear();
-        Ok(distinct)
-    }
-
-    fn clear(&mut self) {
-        self.filled.fill(0);
-        for overflow in &mut self.overflow {
-            // Overflow is rare; do not keep its memory.
-            *overflow = Vec::new();
-        }
-    }
-
-    /// Bytes allocated for updates and scratch.
-    fn bytes(&self) -> u64 {
-        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
-        (8 * (self.arena.len() + self.sorted.len() + overflow) + 4 * self.buckets.capacity())
-            as u64
-    }
-
-    /// Bytes to reserve for a bin of `updates` updates at most.
-    fn needed(updates: u64) -> u64 {
-        // The updates with room to spare, and the largest group sorted.
-        updates.saturating_mul(9) + updates / GROUPS as u64 * 12 + (64 << 10)
-    }
-}
-
-/// Sort the updates of `stored` and `extra` into `sorted`, as long as both:
-/// by their top bits into buckets of a few updates each, then by insertion,
-/// which on nearly sorted updates costs about one comparison each. A bucket
-/// far larger than the rest (many copies of one k-mer with different
-/// weights) is sorted on its own.
-fn sort_updates(stored: &[u64], extra: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
-    let length = sorted.len();
-    if length <= 32 {
-        sorted[..stored.len()].copy_from_slice(stored);
-        sorted[stored.len()..].copy_from_slice(extra);
-        insertion_sort(sorted);
-        return;
-    }
-    let bits = (length / UPDATES_PER_BUCKET).next_power_of_two().trailing_zeros().min(20);
-    let shift = 64 - bits;
-    counts.clear();
-    counts.resize((1 << bits) + 1, 0);
-    for &update in stored.iter().chain(extra) {
-        counts[(update >> shift) as usize + 1] += 1;
-    }
-    let largest = counts.iter().copied().max().unwrap_or(0) as usize;
-    for index in 0..1 << bits {
-        counts[index + 1] += counts[index];
-    }
-    for &update in stored.iter().chain(extra) {
-        let bucket = (update >> shift) as usize;
-        sorted[counts[bucket] as usize] = update;
-        counts[bucket] += 1;
-    }
-    if largest <= 64 {
-        insertion_sort(sorted);
-        return;
-    }
-    // `counts[bucket]` is now where the bucket ends.
-    let mut begin = 0;
-    for &end in &counts[..1 << bits] {
-        sorted[begin..end as usize].sort_unstable();
-        begin = end as usize;
-    }
-}
-
-#[inline(always)]
-fn insertion_sort(values: &mut [u64]) {
-    for index in 1..values.len() {
-        let value = values[index];
-        let mut at = index;
-        while at > 0 && values[at - 1] > value {
-            values[at] = values[at - 1];
-            at -= 1;
-        }
-        values[at] = value;
     }
 }
 
@@ -817,6 +449,7 @@ impl Budget {
     fn acquire(
         &self,
         k: usize,
+        canonical: bool,
         needed: u64,
         mut free: impl FnMut() -> io::Result<bool>,
     ) -> io::Result<Lease<'_>> {
@@ -904,7 +537,7 @@ impl Budget {
         drop(state);
         let updates = match reused {
             Some(updates) => updates,
-            None => Updates::new(k),
+            None => Updates::new(k, canonical),
         };
         Ok(Lease {
             budget: self,
@@ -1020,7 +653,7 @@ impl DiskCounter {
         let block = (blocks / BINS / 4).clamp(MIN_BLOCK, MAX_BLOCK);
         let bins = Bins {
             k,
-            minimizer: minimizer_length(k),
+            cutter: Cutter::new(k, strand == StrandMode::Canonical),
             block,
             limit: blocks.saturating_sub(BINS * block),
             held: AtomicUsize::new(0),
@@ -1159,17 +792,21 @@ impl DiskCounts {
         if self.sorted {
             return self.count_sorted(&mut writer, sorted::tsv_rows(k), |_, _| Ok(()));
         }
+        let min_count = self.min_count;
         self.count(&mut writer, 0, |updates, writer| {
-            let mixer = updates.mixer;
+            let mixer = updates.mixer();
             let mut batch = [0; 16 * 1024];
             let mut offset = 0;
-            let distinct = updates.drain(|mixed, count| {
-                if offset + 32 + 22 > batch.len() {
-                    writer.write_all(&batch[..offset])?;
-                    offset = 0;
+            let distinct = updates.drain(min_count, |keys, counts| {
+                for (&key, &count) in keys.iter().zip(counts) {
+                    if offset + 32 + 22 > batch.len() {
+                        writer.write_all(&batch[..offset])?;
+                        offset = 0;
+                    }
+                    batch[offset..offset + 32]
+                        .copy_from_slice(&crate::decode_packed32(mixer.unmix(key), k));
+                    offset = crate::push_count(&mut batch, offset + k, count);
                 }
-                batch[offset..offset + 32].copy_from_slice(&crate::decode_packed32(mixer.unmix(mixed), k));
-                offset = crate::push_count(&mut batch, offset + k, count);
                 Ok(())
             })?;
             writer.write_all(&batch[..offset])?;
@@ -1195,9 +832,11 @@ impl DiskCounts {
         let start = writer.stream_position()?;
         let header = |entries| database::header(k, strand, KeyOrder::Hash, false, entries);
         writer.write_all(&header(0))?;
+        let min_count = self.min_count;
         let distinct = self.count(&mut writer, 0, |updates, writer| {
             let mut sections = database::SectionWriter::new(writer);
-            let distinct = updates.drain(|mixed, count| sections.ascending(mixed, count))?;
+            let distinct =
+                updates.drain(min_count, |keys, counts| sections.ascending_all(keys, counts))?;
             sections.finish()?;
             Ok(distinct)
         })?;
@@ -1228,11 +867,15 @@ impl DiskCounts {
             self.threads,
             &self.directory,
         )?;
+        let min_count = self.min_count;
         let distinct = self.count(writer, self.memory / 8, |updates, _| {
-            let mixer = updates.mixer;
+            let mixer = updates.mixer();
             let mut batch = sorted::Batch::default();
-            let distinct =
-                updates.drain(|mixed, count| sorter.push(&mut batch, mixer.unmix(mixed), count))?;
+            let distinct = updates.drain(min_count, |keys, counts| {
+                keys.iter()
+                    .zip(counts)
+                    .try_for_each(|(&key, &count)| sorter.push(&mut batch, mixer.unmix(key), count))
+            })?;
             sorter.flush(&mut batch)?;
             Ok(distinct)
         })?;
@@ -1303,12 +946,16 @@ impl DiskCounts {
         encode: impl Fn(&mut Updates, &mut dyn Write) -> io::Result<u64> + Sync,
     ) -> io::Result<u64> {
         // An eighth of the memory, between the threads, merges equal records.
-        let repeat_slots = usize::try_from(self.memory / 8).unwrap_or(usize::MAX)
-            / self.threads
-            / std::mem::size_of::<Repeat>();
-        let repeat_slots = (1_usize << repeat_slots.max(1).ilog2()).clamp(MIN_REPEATS, MAX_REPEATS);
-        let repeats_bytes =
-            (repeat_slots * std::mem::size_of::<Repeat>() * self.threads) as u64;
+        // The largest bin, counted first, sets how much of that is used.
+        let largest = self
+            .bins
+            .iter()
+            .map(|bin| bin.lock().map_or(0, |bin| bin.records))
+            .max()
+            .unwrap_or(0);
+        let merger_bytes =
+            (self.memory / 8 / self.threads as u64).min(Merger::needed(largest).max(1));
+        let repeats_bytes = merger_bytes * self.threads as u64;
         // Bounded output channel plus one in-flight buffer per worker.
         let output_bytes = (3 * self.threads * crate::OUTPUT_CHUNK) as u64;
         // Reserve headroom for allocator retention (e.g. pass-1 buffers) and
@@ -1358,7 +1005,7 @@ impl DiskCounts {
                         let result = self.count_bins(
                             budget,
                             progress,
-                            repeat_slots,
+                            merger_bytes,
                             encode,
                             &sender,
                             &recycled,
@@ -1388,14 +1035,17 @@ impl DiskCounts {
         &self,
         budget: &Budget,
         progress: &Progress,
-        repeat_slots: usize,
+        merger_bytes: u64,
         encode: &(impl Fn(&mut Updates, &mut dyn Write) -> io::Result<u64> + Sync),
         sender: &crossbeam_channel::Sender<EncodedChunk>,
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let mut repeats = Repeats::new(repeat_slots)?;
+        let canonical = self.strand == StrandMode::Canonical;
+        let mut merger = Merger::new(merger_bytes);
         // Bins this thread still counts without merging; see below.
         let mut unmerged = 0;
+        // Updates per k-mer of the last bin counted with merging, in 256ths.
+        let mut share = 256;
         let mut block = Vec::new();
         while let Some(&index) = progress.order.get(progress.next.fetch_add(1, Ordering::Relaxed)) {
             let bin = &self.bins[index];
@@ -1408,60 +1058,59 @@ impl DiskCounts {
                 continue;
             }
             let bin_kmers = bin.kmers;
+            let merging = unmerged == 0;
             // A bin has at most one update per k-mer. One too large for the
             // whole budget is counted in passes, each taking the k-mers whose
             // mixed key falls in one residue class.
             let passes = Updates::needed(bin_kmers).div_ceil(budget.max_limit);
             let updates_per_pass = bin_kmers.div_ceil(passes);
             let needed = Updates::needed(updates_per_pass);
-            let mut lease =
-                budget.acquire(self.k, needed, || self.spill_held(progress, budget))?;
+            let mut lease = budget.acquire(self.k, canonical, needed, || {
+                self.spill_held(progress, budget)
+            })?;
             // Its blocks in the file are read while those in memory are counted.
             for &(offset, len) in &bin.written {
                 self.spill.advise(offset, len);
             }
             let updates = lease.updates();
-            updates.reserve(updates_per_pass)?;
-            let mixer = updates.mixer;
+            // Merging leaves fewer. Expecting fewer makes fewer groups, which
+            // is faster; if there are more after all, the groups overflow.
+            let expected = if merging {
+                (updates_per_pass * share / 256).max(updates_per_pass / 16)
+            } else {
+                updates_per_pass
+            };
             for pass in 0..passes {
-                let mut count = |record: &[u8], copies: u64| {
-                    expand(
-                        record,
-                        self.k,
-                        self.strand == StrandMode::Canonical,
-                        |key| {
-                            let mixed = mixer.mix(key);
-                            if passes == 1 || mixed % passes == pass {
-                                updates.push(mixed, copies);
-                            }
-                            Ok(())
-                        },
-                    )
-                };
+                updates.reserve(expected).map_err(io::Error::other)?;
+                updates.set_pass(pass, passes);
+                if merging {
+                    merger.reserve(bin.records).map_err(io::Error::other)?;
+                }
                 let mut read = |block: &[u8]| {
-                    if unmerged == 0 {
-                        repeats.add(block, self.k, &mut count)
+                    if merging {
+                        merger.add_block(block, updates)
                     } else {
-                        Repeats::pass(block, self.k, &mut count)
+                        updates.add_block(block)
                     }
                 };
                 for block in bin.held.iter().chain(std::iter::once(&bin.open)) {
-                    read(block.as_slice())?;
+                    read(block.with_slack())?;
                 }
                 for &(offset, len) in &bin.written {
-                    block.resize(len as usize, 0);
-                    self.spill.read(&mut block, offset)?;
+                    let len = len as usize;
+                    block.resize(len + RECORD_SLACK, 0);
+                    self.spill.read(&mut block[..len], offset)?;
                     read(&block)?;
                 }
-                repeats
-                    .drain(self.k, &mut count)
-                    .map_err(io::Error::other)?;
+                if merging {
+                    merger.finish(updates).map_err(io::Error::other)?;
+                    share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
+                }
                 let mut sink = ChunkSink {
                     buffer: recycled.try_recv().unwrap_or_default(),
                     sender,
                     recycled,
                 };
-                updates.min_count = self.min_count;
                 let distinct = encode(updates, &mut sink)?;
                 sink.finish()?;
                 progress.distinct.fetch_add(distinct, Ordering::Relaxed);
@@ -1469,150 +1118,15 @@ impl DiskCounts {
             drop(bin);
             lease.release(freed_bin_bytes);
             progress.kmers.fetch_add(bin_kmers, Ordering::Relaxed);
-            // Bins are alike: where under a quarter of a bin's records were
-            // copies, merging costs more than it saves, so the next bins go
-            // without it until one is tried again.
-            if unmerged > 0 {
+            // Bins are alike: where few of a bin's records were copies,
+            // merging costs more than it saves, so the next bins go without
+            // it until one is tried again.
+            if !merging {
                 unmerged -= 1;
-            } else if repeats.copies * 4 < repeats.added {
+            } else if !merger.was_useful() {
                 unmerged = UNMERGED;
             }
-            (repeats.added, repeats.copies) = (0, 0);
         }
-        Ok(())
-    }
-}
-
-/// One distinct super-k-mer record and how many copies of it were seen.
-#[derive(Clone, Copy)]
-#[repr(C, align(32))]
-struct Repeat {
-    /// Zero marks an empty slot.
-    copies: u32,
-    /// The unpadded record, header included, followed by zeros.
-    record: [u8; RECORD],
-}
-
-/// Room for the longest unpadded record: a header, and `MAX_RUN` k-mers of
-/// 32 bases in three 64-bit words.
-const RECORD: usize = 28;
-const _: () = assert!(2 * (MAX_RUN + 31) <= 3 * 64);
-
-/// A hash table that merges equal records before their k-mers are counted.
-///
-/// Records are added as they are read. When the table is three quarters
-/// full, and at the end of a bin, every distinct record is visited once with
-/// its number of copies, and the table starts again empty; copies on either
-/// side of that are merely counted separately.
-struct Repeats {
-    slots: Buckets<Repeat>,
-    filled: usize,
-    hasher: foldhash::fast::FixedState,
-    /// Records added, and those that were copies, since last reset.
-    added: u64,
-    copies: u64,
-}
-
-impl Repeats {
-    /// A table of `slots` slots, a power of two.
-    fn new(slots: usize) -> io::Result<Self> {
-        Ok(Self {
-            slots: Buckets::zeroed(slots).map_err(io::Error::other)?,
-            filled: 0,
-            hasher: foldhash::fast::FixedState::default(),
-            added: 0,
-            copies: 0,
-        })
-    }
-
-    /// Visit every record of `block` as it comes, without merging.
-    fn pass(
-        block: &[u8],
-        k: usize,
-        mut visit: impl FnMut(&[u8], u64) -> Result<(), Error>,
-    ) -> io::Result<()> {
-        let mut rest = block;
-        while !rest.is_empty() {
-            let record = first_record(rest, k)?;
-            rest = &rest[record.len()..];
-            visit(record, 1).map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-
-    /// Add every record of `block`.
-    fn add(
-        &mut self,
-        block: &[u8],
-        k: usize,
-        mut visit: impl FnMut(&[u8], u64) -> Result<(), Error>,
-    ) -> io::Result<()> {
-        /// Records hashed, and their slots fetched, before any is looked up.
-        const AHEAD: usize = 16;
-        let mask = self.slots.len() - 1;
-        let mut batch = [([0_u8; RECORD], 0_usize); AHEAD];
-        let mut rest = block;
-        while !rest.is_empty() {
-            let mut records = 0;
-            while records < AHEAD && !rest.is_empty() {
-                let record = first_record(rest, k)?;
-                rest = &rest[record.len()..];
-                let record = unpadded(record, k);
-                let slot = self.hasher.hash_one(record) as usize & mask;
-                crate::table::prefetch(&raw const self.slots[slot]);
-                batch[records] = (record, slot);
-                records += 1;
-            }
-            self.added += records as u64;
-            for &(record, mut slot) in &batch[..records] {
-                loop {
-                    let repeat = &mut self.slots[slot];
-                    if repeat.copies == 0 {
-                        *repeat = Repeat { copies: 1, record };
-                        self.filled += 1;
-                        // Keep a quarter of the slots empty, so that every
-                        // search ends.
-                        if self.filled * 4 >= self.slots.len() * 3 {
-                            self.drain(k, &mut visit).map_err(io::Error::other)?;
-                        }
-                        break;
-                    }
-                    if repeat.record == record {
-                        if repeat.copies == u32::MAX {
-                            // Count this many now and start again.
-                            let length = 1 + (usize::from(record[0]) + k).div_ceil(4);
-                            visit(&record[..length], u64::from(u32::MAX))
-                                .map_err(io::Error::other)?;
-                            repeat.copies = 0;
-                        }
-                        repeat.copies += 1;
-                        self.copies += 1;
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Visit each distinct record with its copies, and empty the table.
-    fn drain(
-        &mut self,
-        k: usize,
-        mut visit: impl FnMut(&[u8], u64) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        if self.filled == 0 {
-            return Ok(());
-        }
-        for repeat in self.slots.iter_mut() {
-            if repeat.copies != 0 {
-                let length = 1 + (usize::from(repeat.record[0]) + k).div_ceil(4);
-                visit(&repeat.record[..length], u64::from(repeat.copies))?;
-                repeat.copies = 0;
-            }
-        }
-        self.filled = 0;
         Ok(())
     }
 }
@@ -1735,10 +1249,11 @@ mod tests {
         let mut tsv = Vec::new();
         let distinct = counts
             .count(&mut tsv, 0, |updates, writer| {
-                let mixer = updates.mixer;
+                let mixer = updates.mixer();
                 let mut rows = Vec::new();
-                let distinct = updates.drain(|mixed, count| {
-                    rows.push((mixer.unmix(mixed), count));
+                let distinct = updates.drain(1, |keys, counts| {
+                    let keys = keys.iter().map(|&key| mixer.unmix(key));
+                    rows.extend(keys.zip(counts.iter().copied()));
                     Ok(())
                 })?;
                 crate::write_packed64_tsv(rows.into_iter(), k, writer)?;
@@ -1904,36 +1419,6 @@ mod tests {
                     .unwrap();
                 assert_eq!(rows(&tsv), expected, "k={k} memory={memory}");
             }
-        }
-    }
-
-    #[test]
-    fn unpadding_makes_equal_runs_equal_records() {
-        // The same 40 bases packed from each of the four alignments.
-        let bases: Vec<u8> = (0..43).map(|index| (index * 7 % 4) as u8).collect();
-        let pack = |skip: usize| {
-            let mut record = vec![(skip << 6 | (10 - 1)) as u8];
-            // Stray bases before and after the run must not matter.
-            let run = (0..skip)
-                .map(|_| 3)
-                .chain(bases[..40].iter().copied())
-                .chain([1, 2, 3]);
-            let run: Vec<u8> = run.collect();
-            for four in run.chunks(4) {
-                let byte = four
-                    .iter()
-                    .enumerate()
-                    .fold(0, |byte, (at, &base)| byte | base << (6 - 2 * at));
-                record.push(byte);
-            }
-            record.truncate(1 + (skip + 40).div_ceil(4));
-            record
-        };
-        let expected = unpadded(&pack(0), 31);
-        assert_eq!(expected[0], 9);
-        assert_eq!(&expected[11..], &[0; RECORD - 11]);
-        for skip in 1..4 {
-            assert_eq!(unpadded(&pack(skip), 31), expected, "skip={skip}");
         }
     }
 

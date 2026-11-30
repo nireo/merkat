@@ -10,7 +10,9 @@ mod gzip;
 pub mod input;
 mod parallel;
 mod query;
+mod sortcount;
 mod sorted;
+mod superkmer;
 mod table;
 mod table_wide;
 

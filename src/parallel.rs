@@ -868,13 +868,13 @@ impl SharedCounts {
         })
     }
 
-    fn buffers(&self) -> Buffers {
-        match self {
+    fn buffers(&self) -> Result<Buffers, Error> {
+        Ok(match self {
             Self::Packed(table) => Buffers::Packed(table.updates()),
             Self::Wide(table) => Buffers::Wide(table.updates()),
             Self::Bytes(table) => Buffers::Bytes(ByteUpdates::new(table.shards.len())),
-            Self::Bins(bins) => Buffers::Bins(bins.buffers()),
-        }
+            Self::Bins(bins) => Buffers::Bins(bins.buffers()?),
+        })
     }
 
     /// Hand over whatever a finishing worker still holds in `buffers`.
@@ -925,9 +925,7 @@ impl SharedCounts {
                 }
                 table.apply(buffers, offset)
             }
-            (Self::Bins(bins), Buffers::Bins(buffers)) => batch
-                .records()
-                .try_for_each(|record| bins.split(record, buffers)),
+            (Self::Bins(bins), Buffers::Bins(buffers)) => bins.split(batch.records(), buffers),
             _ => unreachable!("worker buffers match the shared key representation"),
         }
     }
@@ -1067,7 +1065,7 @@ impl ParallelCounter {
                     // Turn panics into a shared failure so other receivers stop and
                     // a producer blocked on a full queue is eventually released.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut buffers = shared.buffers();
+                        let mut buffers = shared.buffers()?;
                         let mut offset = index;
                         while let Ok(mut batch) = receiver.recv() {
                             if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
@@ -1365,7 +1363,7 @@ mod tests {
         for k in [129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let shared = SharedCounts::new(k, 32, 0).unwrap();
-                let mut buffers = shared.buffers();
+                let mut buffers = shared.buffers().unwrap();
                 let batch = Batch {
                     bases: sequence.clone(),
                     ends: vec![sequence.len()],
