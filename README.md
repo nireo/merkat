@@ -5,9 +5,9 @@ and it lists every substring of length k along with how many times it shows up.
 The counts are exact, not estimates. It reads FASTA and FASTQ, gzipped or not,
 and you can use it from the command line or as a Rust library.
 
-It's built to be fast on an ordinary machine. By default it counts in memory,
-and `--memory` switches to disk-backed counting when the distinct k-mers don't
-fit in RAM. Here's how it compares with KMC and FastK, two widely used exact
+It's built to be fast on an ordinary machine. It counts within the memory there
+is, or within a limit given with `--memory`, and what does not fit goes to a
+temporary file. Here's how it compares with KMC and FastK, two widely used exact
 counters, on a human read set far larger than the laptop's memory (NA12878
 SRR8848156: two gzipped FASTQ files, 28.76 Gbp, 8.19 billion distinct
 31-mers, which would take over 100 GB to hold in memory):
@@ -25,8 +25,7 @@ with 24 GB of memory:
 | FastK | 317.3 s | 1430 s | 5.9 GiB |
 
 kbolt is 2.1× faster than KMC and 4.2× faster than FastK, and stays furthest
-below the limit. Its first pass, about 32 s, waits on inflating the two gzip
-files, one thread per file.
+below the limit.
 
 On a read set whose k-mers fit in memory (C. elegans SRR065390: two gzipped
 FASTQ files, 6.76 Gbp, 488 million distinct 31-mers), the margin is wider:
@@ -85,10 +84,13 @@ kbolt dump counts.kbolt > counts.tsv
   kbolt reads stdin.
 - `-t N` sets the number of counting threads. `--progress` and `--timings`
   report on stderr.
-- By default every distinct k-mer is held in RAM. `--memory SIZE` (k ≤ 32)
-  counts within about that much memory instead: the input is first split
-  into bins, kept in memory up to half the limit and otherwise in a temporary
-  file under `--temp-dir` (a little under a byte per input base).
+- For k ≤ 32, `--memory SIZE` limits memory to about that much; the default is
+  three quarters of the machine's (or of its container's or batch job's). The
+  input is first split into bins, kept in memory up to half the limit and
+  otherwise in a temporary file under `--temp-dir` (a little under a byte per
+  input base). Without `--memory`, the same k-mers and counts always give the
+  same output, whatever the number of threads. Longer k-mers, and binary output
+  to stdout, are counted in memory without a limit.
 
 See `kbolt count --help` for all options.
 
@@ -194,36 +196,48 @@ kbolt_database_close(db)
 
 ## How it works
 
-For k ≤ 32, each k-mer is packed into 64 bits and passed through an invertible
-hash. The top hash bits choose a partition, and the rest are stored in a single
-64-bit slot alongside a small count. Rare large counts move to a side table, so
-every count stays exact. Slots sit in 64-byte buckets of eight, so a lookup
-touches one cache line.
+For k ≤ 32, `kbolt count` takes two passes over the k-mers and sorts them; the
+work is arranged so that each step works on what fits in a core's cache, and
+hardly ever branches on the data.
 
-With several threads there are thousands of small tables. Updates are queued
-per group of tables and applied in bulk, one table at a time, so each table is
-pulled into the CPU cache once and updated there instead of missing the cache
-on every k-mer. Tables grow in small steps and are returned to the OS when
-outgrown, which keeps memory close to what the k-mers need. Longer k-mers use
-ordinary hash maps.
+The first pass cuts each read into super-k-mers, runs of neighbouring k-mers
+that share a minimizer, and appends them to one of 2048 bins; every copy of a
+k-mer lands in the same bin. Minimizers are found 512 bases at a time with
+vector instructions (NEON, or AVX2 if the processor has it): every m-mer is
+hashed at once, and the minimum over a window is found by doubling it. A
+super-k-mer is stored on the strand its minimizer was smaller on, so that reads
+of both strands give the same ones. Bins stay in memory while the limit allows
+and go to a temporary file after that.
 
-With `--memory`, counting takes two passes. The first cuts each read into
-super-k-mers, runs of neighbouring k-mers that share a minimizer, and appends
-them to one of 2048 bins; every copy of a k-mer lands in the same bin. Bins
-stay in memory while the limit allows and go to a temporary file after that.
-The second pass counts one bin at a time with the same tables and writes its
-k-mers out before the next, so memory follows the bins being counted, not the
-input. A bin is counted by sorting its k-mers rather than in hash tables,
-which also puts them in the order the output wants, and bins still in
-memory are moved to the file when the counting needs the room. Reads overlap, so most super-k-mers of a read set occur many times;
-equal ones are merged first and their k-mers counted once, with the number of
-copies.
+The second pass counts one bin at a time and writes its k-mers out before the
+next, so memory follows the bins being counted, not the input. Reads overlap,
+so most super-k-mers of a read set occur many times; equal ones are merged
+first and their k-mers counted once, with the number of copies. Each k-mer is
+then packed into 64 bits, passed through an invertible hash, and appended to one
+of up to 512 groups by its top bits; a group is sorted in cache, equal keys are
+summed, and the result is written as differences between neighbours. Bins still
+in memory are moved to the file when the counting needs the room.
 
-Gzip input is inflated on one thread per file, which would otherwise set the
-pace on compressed reads, so kbolt has a streaming decoder of its own
-(`src/gzip.rs`). It is built like libdeflate's: a 64-bit bit buffer, one table
-lookup per symbol, and matches copied a word at a time. On the C. elegans
-reads it produces 1.3 GB/s on one thread, against 1.1 GB/s for zlib.
+Counters in memory, which the library and the bindings use to look counts up,
+are hash tables instead. For k ≤ 32 the top hash bits choose a partition, and
+the rest are stored in a single 64-bit slot alongside a small count; rare large
+counts move to a side table, so every count stays exact. Slots sit in 64-byte
+buckets of eight, so a lookup touches one cache line. With several threads there
+are thousands of small tables. Updates are queued per group of tables and
+applied in bulk, one table at a time, so each table is pulled into the CPU cache
+once and updated there instead of missing the cache on every k-mer. Tables grow
+in small steps and are returned to the OS when outgrown, which keeps memory
+close to what the k-mers need. Longer k-mers are counted the same way, up to
+k = 128, and in ordinary hash maps beyond that.
+
+Gzip input is inflated by a decoder of its own (`src/gzip.rs`). Compressed reads
+are mostly short matches, so one table lookup gives up to three literals and the
+match that follows, length and distance, which takes the place of two dependent
+lookups and of guessing what comes next. A large file is inflated on several
+threads (`src/pargz.rs`), as pugz and rapidgzip do: threads look for the start
+of a block further on and decode from there, with markers for the 32 KiB of
+output before it that they do not know yet, which are filled in once the part
+before has been decoded. The output is exact, and checksums are verified.
 
 ## Development
 
@@ -233,8 +247,9 @@ cargo clippy --all-targets -- -D warnings
 cargo bench
 ```
 
-On x86-64, the table lookup uses the widest vector instructions the build
-enables: SSE2 by default, AVX2 or AVX-512 with
+On x86-64, splitting reads uses AVX2 if the processor has it. Everything else
+uses the widest vector instructions the build enables: SSE2 by default, AVX2 or
+AVX-512 with
 `RUSTFLAGS="-C target-cpu=native" cargo build --release` (or
 `-C target-cpu=x86-64-v3`). A binary built that way only runs on processors
 with those instructions.

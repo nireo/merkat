@@ -1,46 +1,41 @@
-//! Counting within a memory limit, for inputs whose k-mers do not fit in RAM.
+//! Counting within a memory limit, for inputs whose k-mers need not fit in
+//! RAM.
 //!
 //! Counting runs in two phases. In the first, workers cut every read into
-//! super-k-mers: runs of consecutive k-mers that share a minimizer (the
-//! smallest hash among a k-mer's canonical m-mers). A k-mer and its reverse
-//! complement have the same minimizer wherever they occur, so the minimizer
-//! picks one of `BINS` bins, and every occurrence of a k-mer lands in the same
-//! bin. A super-k-mer is stored as its bases, two bits each, so a bin takes
-//! about a seventh of the space of the k-mers it holds. Bins are kept in
-//! memory as blocks while half the memory limit allows; later blocks are
-//! written to one temporary file shared by all bins, their locations kept in
-//! memory.
+//! super-k-mers: runs of consecutive k-mers that share a minimizer (see
+//! `crate::superkmer`). A k-mer and its reverse complement have the same
+//! minimizer wherever they occur, so the minimizer picks one of `BINS` bins,
+//! and every occurrence of a k-mer lands in the same bin. A super-k-mer is
+//! stored as its bases, two bits each, so a bin takes about a seventh of the
+//! space of the k-mers it holds. Bins are kept in memory as blocks while half
+//! the memory limit allows; later blocks are written to one temporary file
+//! shared by all bins, their locations kept in memory.
 //!
 //! In the second phase each bin is counted on its own, by sorting rather
-//! than by hash tables (see [`Updates`]): every k-mer of the bin becomes an
-//! update, the updates are sorted by mixed key, and equal keys are summed as
-//! they are written out, already in the order the output wants. Memory then
-//! follows the bins being counted at once, not the input: a bin has at most
-//! one update per k-mer, it is admitted only when that many fit in the
-//! remaining budget, and a bin too large for the whole budget is counted in
-//! several passes, each taking a slice of its k-mers.
+//! than by hash tables (see `crate::sortcount`): every k-mer of the bin
+//! becomes an update, the updates are sorted by mixed key, and equal keys are
+//! summed as they are written out, already in the order the output wants.
+//! Memory then follows the bins being counted at once, not the input: a bin
+//! has at most one update per k-mer, it is admitted only when that many fit
+//! in the remaining budget, and a bin too large for the whole budget is
+//! counted in several passes, each taking a slice of its k-mers.
 //!
 //! Large inputs set three choices here. Bins are many, so that each thread's
 //! updates are a small part of the budget and every thread can count at
 //! once; the largest are counted first, so that none is left for the end. A
 //! thread that would still wait for memory writes the blocks kept in memory
 //! of a bin not yet counted to the file instead, which frees their memory
-//! for updates. And the file is read back with a hint to the OS to read
-//! ahead, so that the threads rarely wait for the disk.
+//! for updates. And the file is written past the system's cache once it is
+//! too large for that, and read back with a hint to the OS to read ahead, so
+//! that the threads rarely wait for the disk.
 //!
 //! Reads overlap, so at any depth of coverage most super-k-mers occur many
-//! times over. As a bin is read, equal records are merged in a hash table:
-//! each distinct record is expanded once, and its k-mers counted with the
-//! number of copies. Input without such repeats, a genome for instance,
-//! shows it in the first bin, and most later bins skip the merging.
-//!
-//! A super-k-mer record is one header byte, `skip << 6 | (kmers - 1)`, then
-//! `ceil((skip + kmers + k - 1) / 4)` bytes of bases, the first base in the
-//! top two bits of each byte. The first `skip` bases are padding: records are
-//! copied byte-aligned out of the packed read. Merging first shifts the
-//! padding out and clears the unused bits, so that equal super-k-mers become
-//! equal bytes.
+//! times over. As a bin is read, equal records are merged: each distinct
+//! record is expanded once, and its k-mers counted with the number of copies.
+//! Input without such repeats, a genome for instance, shows it in the first
+//! bin, and most later bins skip the merging.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -53,7 +48,7 @@ use crate::sortcount::{Merger, RECORD_SLACK, Updates};
 use crate::sorted::{self, Sorter};
 use crate::superkmer::{BINS, Cutter, MAX_RECORD, RECORD_ROOM, Scratch, record_bytes};
 use crate::table::{Buckets, key_bits};
-use crate::{ChunkSink, EncodedChunk, Error, StrandMode};
+use crate::{Error, StrandMode};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
@@ -829,6 +824,7 @@ impl DiskCounter {
                 directory: self.directory,
                 sorted: false,
                 min_count: 1,
+                ordered: false,
                 spill: bins.spill,
                 bins: bins.bins,
             }),
@@ -854,6 +850,8 @@ pub struct DiskCounts {
     sorted: bool,
     /// K-mers seen fewer times are not written.
     min_count: u64,
+    /// Whether to write bins in the order they are counted in.
+    ordered: bool,
     spill: Spill,
     /// Each bin is taken, leaving it empty, by the thread that counts it.
     bins: Vec<Mutex<Bin>>,
@@ -872,6 +870,15 @@ impl DiskCounts {
     /// k-mer, and one more pass over them.
     pub fn sorted(mut self, sorted: bool) -> Self {
         self.sorted = sorted;
+        self
+    }
+
+    /// Write bins in an order that depends on nothing but the input, so that
+    /// the same k-mers and counts always give the same output. Otherwise a
+    /// bin is written as it is counted. The output of bins that are done
+    /// before their turn waits in memory.
+    pub fn ordered(mut self, ordered: bool) -> Self {
+        self.ordered = ordered;
         self
     }
 
@@ -963,24 +970,37 @@ impl DiskCounts {
     /// `encode` makes of its records, after `begin` has written what comes
     /// before them, given the number of distinct k-mers.
     ///
-    /// The sorter's records wait in a second temporary file, 8 bytes per
-    /// distinct k-mer; sorting them takes about half the memory limit.
+    /// The sorter's records wait in memory if there is plenty, and otherwise
+    /// in a second temporary file, 8 bytes per distinct k-mer; sorting them
+    /// takes about half the memory limit.
     fn count_sorted(
         &self,
         writer: &mut dyn Write,
         encode: impl Fn(sorted::Sorted<'_>, &mut dyn Write) -> io::Result<()> + Sync,
         begin: impl FnOnce(u64, &mut dyn Write) -> io::Result<()>,
     ) -> io::Result<u64> {
-        // Every k-mer of the input may be a distinct one.
-        let sorter = Sorter::on_disk(
-            key_bits(self.k),
-            self.kmers(),
-            self.memory,
-            self.threads,
-            &self.directory,
-        )?;
+        // Every k-mer of the input may be a distinct one. If they fit in half
+        // the memory, with room for the sorter's buffers to grow, no file is
+        // needed.
+        let kmers = self.kmers();
+        let in_memory = kmers.saturating_mul(16) <= self.memory / 2;
+        let (sorter, reserved) = if in_memory {
+            (
+                Sorter::in_memory(key_bits(self.k), kmers),
+                self.memory / 2,
+            )
+        } else {
+            let sorter = Sorter::on_disk(
+                key_bits(self.k),
+                kmers,
+                self.memory,
+                self.threads,
+                &self.directory,
+            )?;
+            (sorter, self.memory / 8)
+        };
         let min_count = self.min_count;
-        let distinct = self.count(writer, self.memory / 8, |updates, _| {
+        let distinct = self.count(writer, reserved, |updates, _| {
             let mixer = updates.mixer();
             let mut batch = sorted::Batch::default();
             let distinct = updates.drain(min_count, |keys, counts| {
@@ -1105,9 +1125,11 @@ impl DiskCounts {
             order: order.into_iter().map(|(_, index)| index).collect(),
             ..Progress::default()
         };
-        let (sender, receiver) = crossbeam_channel::bounded::<EncodedChunk>(2 * self.threads);
+        let (sender, receiver) = crossbeam_channel::bounded::<BinChunk>(2 * self.threads);
         let (recycle, recycled) = crossbeam_channel::unbounded::<Vec<u8>>();
         std::thread::scope(|scope| {
+            // Whatever happens, no thread must go on waiting for its turn.
+            let _released = ReleaseTurns(&progress);
             for index in 0..self.threads {
                 let (sender, recycled) = (sender.clone(), recycled.clone());
                 let (budget, progress, encode) = (&budget, &progress, &encode);
@@ -1124,17 +1146,42 @@ impl DiskCounts {
                         );
                         if let Err(error) = result {
                             // Fails harmlessly if the writer already stopped.
-                            let _ = sender.send(Err(error));
+                            let _ = sender.send((0, Err(error)));
                         }
                     })?;
             }
             drop((sender, recycled));
+            let mut waiting = BTreeMap::<usize, (Vec<Vec<u8>>, bool)>::new();
+            let mut turn = 0;
+            let mut write = |mut chunk: Vec<u8>| {
+                writer.write_all(&chunk)?;
+                chunk.clear();
+                let _ = recycle.send(chunk);
+                io::Result::Ok(())
+            };
             // Returning early drops the receiver, which stops the workers.
-            for chunk in receiver {
-                if let Some(mut chunk) = chunk? {
-                    writer.write_all(&chunk)?;
-                    chunk.clear();
-                    let _ = recycle.send(chunk);
+            for (position, chunk) in receiver {
+                let chunk = chunk?;
+                if self.ordered && position != turn {
+                    let (chunks, done) = waiting.entry(position).or_default();
+                    *done |= chunk.is_none();
+                    chunks.extend(chunk);
+                    continue;
+                }
+                if let Some(chunk) = chunk {
+                    write(chunk)?;
+                } else if self.ordered {
+                    // The next bin's turn, and that of any after it which are
+                    // done already.
+                    loop {
+                        turn += 1;
+                        let (chunks, done) = waiting.remove(&turn).unwrap_or_default();
+                        chunks.into_iter().try_for_each(&mut write)?;
+                        if !done {
+                            break;
+                        }
+                    }
+                    progress.next_turn(turn);
                 }
             }
             Ok(())
@@ -1149,7 +1196,7 @@ impl DiskCounts {
         progress: &Progress,
         merger_bytes: u64,
         encode: &(impl Fn(&mut Updates, &mut dyn Write) -> io::Result<u64> + Sync),
-        sender: &crossbeam_channel::Sender<EncodedChunk>,
+        sender: &crossbeam_channel::Sender<BinChunk>,
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let canonical = self.strand == StrandMode::Canonical;
@@ -1159,7 +1206,20 @@ impl DiskCounts {
         // Updates per k-mer of the last bin counted with merging, in 256ths.
         let mut share = 256;
         let mut block = Buckets::new();
-        while let Some(&index) = progress.order.get(progress.next.fetch_add(1, Ordering::Relaxed)) {
+        loop {
+            let position = progress.next.fetch_add(1, Ordering::Relaxed);
+            let Some(&index) = progress.order.get(position) else {
+                return Ok(());
+            };
+            if self.ordered {
+                progress.wait_turn(position, 8 * self.threads);
+            }
+            let mut sink = BinSink {
+                buffer: recycled.try_recv().unwrap_or_default(),
+                position,
+                sender,
+                recycled,
+            };
             let bin = &self.bins[index];
             // Taking the bin frees its blocks once it has been counted.
             let bin = std::mem::take(&mut *bin.lock().map_err(|_| io::Error::other("poisoned"))?);
@@ -1167,6 +1227,7 @@ impl DiskCounts {
             if bin.kmers == 0 {
                 drop(bin);
                 budget.credit_bin_bytes(freed_bin_bytes);
+                sink.finish()?;
                 continue;
             }
             let bin_kmers = bin.kmers;
@@ -1217,15 +1278,10 @@ impl DiskCounts {
                     merger.finish(updates).map_err(io::Error::other)?;
                     share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
                 }
-                let mut sink = ChunkSink {
-                    buffer: recycled.try_recv().unwrap_or_default(),
-                    sender,
-                    recycled,
-                };
                 let distinct = encode(updates, &mut sink)?;
-                sink.finish()?;
                 progress.distinct.fetch_add(distinct, Ordering::Relaxed);
             }
+            sink.finish()?;
             drop(bin);
             lease.release(freed_bin_bytes);
             progress.kmers.fetch_add(bin_kmers, Ordering::Relaxed);
@@ -1238,6 +1294,51 @@ impl DiskCounts {
                 unmerged = UNMERGED;
             }
         }
+    }
+}
+
+/// Output of the bin at some position in the order, the end of it, or an
+/// error in counting it.
+type BinChunk = (usize, io::Result<Option<Vec<u8>>>);
+
+/// Sends one bin's output to the writing thread in chunks.
+struct BinSink<'a> {
+    buffer: Vec<u8>,
+    position: usize,
+    sender: &'a crossbeam_channel::Sender<BinChunk>,
+    recycled: &'a crossbeam_channel::Receiver<Vec<u8>>,
+}
+
+impl BinSink<'_> {
+    fn send(&self, chunk: Option<Vec<u8>>) -> io::Result<()> {
+        // A disconnected receiver means the writer stopped after an error;
+        // it reports that error itself.
+        self.sender
+            .send((self.position, Ok(chunk)))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        if !self.buffer.is_empty() {
+            let chunk = std::mem::take(&mut self.buffer);
+            self.send(Some(chunk))?;
+        }
+        self.send(None)
+    }
+}
+
+impl Write for BinSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= crate::OUTPUT_CHUNK {
+            let replacement = self.recycled.try_recv().unwrap_or_default();
+            let chunk = std::mem::replace(&mut self.buffer, replacement);
+            self.send(Some(chunk))?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -1252,6 +1353,36 @@ struct Progress {
     spilled: AtomicUsize,
     kmers: AtomicU64,
     distinct: AtomicU64,
+    /// Where bins are written in order, the one being written.
+    turn: Mutex<usize>,
+    turned: Condvar,
+}
+
+impl Progress {
+    /// Wait until no more than `ahead` bins are written before this one.
+    fn wait_turn(&self, position: usize, ahead: usize) {
+        let mut turn = self.turn.lock().unwrap_or_else(|poison| poison.into_inner());
+        while position > turn.saturating_add(ahead) {
+            turn = self
+                .turned
+                .wait(turn)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+
+    fn next_turn(&self, position: usize) {
+        *self.turn.lock().unwrap_or_else(|poison| poison.into_inner()) = position;
+        self.turned.notify_all();
+    }
+}
+
+/// Lets all threads go on when the one that writes is done.
+struct ReleaseTurns<'a>(&'a Progress);
+
+impl Drop for ReleaseTurns<'_> {
+    fn drop(&mut self) {
+        self.0.next_turn(usize::MAX);
+    }
 }
 
 #[cfg(test)]
@@ -1530,6 +1661,52 @@ mod tests {
                     .unwrap();
                 assert_eq!(rows(&tsv), expected, "k={k} memory={memory}");
             }
+        }
+    }
+
+    #[test]
+    fn ordered_output_is_the_same_for_any_number_of_threads() {
+        let records: Vec<_> = (0..60)
+            .map(|seed| sequence(3000, 40 + seed as u64))
+            .collect();
+        let expected = serial(&records, 31, StrandMode::Canonical);
+        let mut outputs = Vec::new();
+        for threads in [1, 2, 7] {
+            let mut database = io::Cursor::new(Vec::new());
+            on_disk(&records, 31, StrandMode::Canonical, 1 << 30)
+                .with_threads(threads)
+                .ordered(true)
+                .write_binary(&mut database)
+                .unwrap();
+            outputs.push(database.into_inner());
+        }
+        assert!(outputs.iter().all(|output| *output == outputs[0]));
+        let loaded = Counter::read_binary(outputs[0].as_slice()).unwrap();
+        assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+    }
+
+    #[test]
+    fn a_failing_writer_ends_the_count_in_any_order() {
+        struct Full(usize);
+        impl Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_sub(bytes.len())
+                    .ok_or_else(|| io::Error::other("disk full"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let records: Vec<_> = (0..60).map(|seed| sequence(3000, 70 + seed)).collect();
+        for ordered in [false, true] {
+            let error = on_disk(&records, 31, StrandMode::Canonical, 1 << 30)
+                .ordered(ordered)
+                .write_tsv(Full(100_000))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "disk full");
         }
     }
 

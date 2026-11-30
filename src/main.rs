@@ -39,7 +39,7 @@ enum Command {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Tsv,
     Binary,
@@ -62,16 +62,18 @@ struct CountArgs {
     /// Concurrent input-file readers when threads > 1 (bounded by input count)
     #[arg(long, default_value_t = 2, value_parser = parse_threads)]
     readers: usize,
-    /// Count on disk within about this much memory, such as 4G or 500M
-    /// (k <= 32). Without it, all k-mers are counted in memory.
+    /// Count within about this much memory, such as 4G or 500M, and keep what
+    /// does not fit in a temporary file (k <= 32) [default: three quarters of
+    /// the machine's memory for k <= 32, unlimited otherwise]
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,
-    /// Directory for the temporary file of --memory [default: the system's]
-    #[arg(long, value_name = "DIR", requires = "memory")]
+    /// Directory for temporary files, where they are needed [default: the
+    /// system's]
+    #[arg(long, value_name = "DIR")]
     temp_dir: Option<PathBuf>,
     /// Write k-mers in alphabetical order. Sorting takes one more pass over
-    /// the distinct k-mers, and with --memory a second temporary file of 8
-    /// bytes each
+    /// the distinct k-mers, and a second temporary file of 8 bytes each if
+    /// they do not fit in memory
     #[arg(long)]
     sorted: bool,
     /// Write only k-mers seen at least this many times
@@ -262,19 +264,36 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
     // Open output only after all input has been read and validated.
     check_output(&inputs, &output)?;
     let started = Instant::now();
-    if let Some(memory) = memory {
-        // Bins on disk, counted one at a time; nothing is held as a `Counter`.
-        if !(1..=32).contains(&k) {
-            return Err(io::Error::other("--memory supports k from 1 to 32"));
-        }
+    if memory.is_some() && !(1..=32).contains(&k) {
+        return Err(io::Error::other("--memory supports k from 1 to 32"));
+    }
+    if capacity.checked_mul(8).is_none_or(|bytes| bytes > isize::MAX as usize) {
+        return Err(io::Error::other(kbolt::Error::ReserveFailed));
+    }
+    // A database written bin by bin gets its header last, which needs a file.
+    let streamed = format == OutputFormat::Binary && output.as_os_str() == "-";
+    if memory.is_some() && streamed {
+        return Err(io::Error::other(
+            "--memory with --format binary needs an output file (-o)",
+        ));
+    }
+    if (1..=32).contains(&k) && !streamed {
+        // Input is split into bins, which are counted one at a time; nothing
+        // is held as a `Counter`.
+        // Without a limit there is room to keep the output in order.
+        let ordered = memory.is_none();
+        let memory = memory.unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY));
         let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
         let counter = DiskCounter::new(k, strand, threads, memory, &directory)?;
         let InputStats { records, bases } =
             count_parallel_inputs(|| counter.input(), &inputs, readers, progress)?;
-        // The reader threads are done; give their cores to counting.
+        // The reader threads are done; give their cores to counting, unless
+        // there should be just one thread.
+        let idle = if threads > 1 { readers.min(inputs.len()) } else { 0 };
         let bins = counter
             .finish()?
-            .with_threads(threads + readers.min(inputs.len()))
+            .with_threads(threads + idle)
+            .ordered(ordered)
             .sorted(sorted)
             .min_count(min_count);
         let splitting = started.elapsed();
@@ -285,12 +304,6 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
                 let distinct = bins.write_tsv(&mut writer)?;
                 writer.flush()?;
                 distinct
-            }
-            // The header is completed after the entries, which needs a file.
-            OutputFormat::Binary if output.as_os_str() == "-" => {
-                return Err(io::Error::other(
-                    "--memory with --format binary needs an output file (-o)",
-                ));
             }
             OutputFormat::Binary => {
                 let mut writer = OutputFile::new(File::create(&output)?);
@@ -320,7 +333,7 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
     }
     if min_count > 1 && sorted {
         return Err(io::Error::other(
-            "--min-count with --sorted is supported only with --memory",
+            "--min-count with --sorted needs k from 1 to 32 and an output file",
         ));
     }
     let (counter, InputStats { records, bases }, counting_time, merge_time) = if threads == 1 {

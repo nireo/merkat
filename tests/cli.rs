@@ -204,6 +204,48 @@ fn writes_output_file_and_progress_only_to_stderr() {
 }
 
 #[test]
+fn output_does_not_depend_on_the_number_of_threads() {
+    let temp = TempDir::new();
+    let mut state = 5_u64;
+    let mut reads = Vec::new();
+    for read in 0..400 {
+        reads.extend_from_slice(format!("@{read}\n").as_bytes());
+        // Reads of a small genome, with the odd unknown base.
+        let start = (state >> 7) as usize % 900;
+        for at in 0..100_u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let base = (start as u64 + at).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            reads.push(if state.is_multiple_of(101) {
+                b'N'
+            } else {
+                b"ACGT"[(base >> 40 & 3) as usize]
+            });
+        }
+        reads.extend_from_slice(b"\n+\n");
+        reads.extend_from_slice(&[b'F'; 100]);
+        reads.push(b'\n');
+    }
+    let input = temp.file("reads.fq", &reads);
+    for k in ["5", "21", "31", "32"] {
+        let expected = run(&["count", "-k", k, "-m", "64M", &input], b"");
+        assert!(expected.status.success() && !expected.stdout.is_empty());
+        let mut databases = Vec::new();
+        for threads in ["1", "2", "8"] {
+            let counted = run(&["count", "-k", k, "-t", threads, &input], b"");
+            assert_eq!(table(&counted), table(&expected), "k={k} threads={threads}");
+            let path = temp.0.join(format!("{k}-{threads}.kbolt"));
+            let path = path.to_str().unwrap();
+            let args = ["count", "-k", k, "-t", threads, "--format", "binary", &input, "-o", path];
+            assert!(run(&args, b"").status.success());
+            databases.push(fs::read(path).unwrap());
+        }
+        assert!(databases.iter().all(|bytes| *bytes == databases[0]), "k={k}");
+    }
+}
+
+#[test]
 fn input_errors_do_not_truncate_output_and_identify_file_and_line() {
     let temp = TempDir::new();
     let input = temp.file("bad.fa", b">x\nAC GT\n");
@@ -429,7 +471,7 @@ fn parallel_cli_matches_serial_for_formats_compression_and_record_boundaries() {
             let parallel = run(&args, &compressed_fasta);
             assert_eq!(table(&parallel), expected);
             let stderr = String::from_utf8_lossy(&parallel.stderr);
-            assert!(stderr.contains("timings: counting="), "{stderr}");
+            assert!(stderr.contains("timings: "), "{stderr}");
             assert!(stderr.contains("distinct k-mers"), "{stderr}");
             args.extend(["--format", "binary"]);
             let binary = run(&args, &fasta);
@@ -745,7 +787,6 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
         ),
         (&["count", "-k", "5", "-m", "1M"], "at least 64M"),
         (&["count", "-k", "5", "-m", "lots"], "such as 4G"),
-        (&["count", "-k", "5", "--temp-dir", scratch], "--memory"),
         (
             &[
                 "count",
