@@ -8,6 +8,7 @@ pub mod database;
 mod disk;
 mod gzip;
 pub mod input;
+mod memory;
 mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
@@ -18,8 +19,12 @@ mod superkmer;
 mod table;
 mod table_wide;
 
+#[doc(hidden)]
+pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
 pub use input::InputStats;
+#[doc(hidden)]
+pub use memory::total_memory;
 #[doc(hidden)]
 pub use parallel::table_bits;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};

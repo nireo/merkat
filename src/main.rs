@@ -1,3 +1,5 @@
+mod output;
+
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +10,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kbolt::database::DatabaseReader;
 use kbolt::input::{self, InputStats, Progress};
 use kbolt::{Counter, DiskCounter, ParallelCounter, ParallelInput, StrandMode};
+use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
@@ -204,13 +207,12 @@ fn check_output(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn output_writer(output: &Path) -> io::Result<BufWriter<Box<dyn Write>>> {
-    let writer: Box<dyn Write> = if output.as_os_str() == "-" {
-        Box::new(io::stdout().lock())
+fn output_writer(output: &Path) -> io::Result<Box<dyn Write>> {
+    Ok(if output.as_os_str() == "-" {
+        Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout().lock()))
     } else {
-        Box::new(File::create(output)?)
-    };
-    Ok(BufWriter::with_capacity(BUFFER_SIZE, writer))
+        Box::new(OutputFile::new(File::create(output)?))
+    })
 }
 
 fn dump(input: PathBuf, output: PathBuf) -> io::Result<()> {
@@ -291,7 +293,7 @@ fn count_inputs(args: CountArgs) -> io::Result<()> {
                 ));
             }
             OutputFormat::Binary => {
-                let mut writer = BufWriter::with_capacity(BUFFER_SIZE, File::create(&output)?);
+                let mut writer = OutputFile::new(File::create(&output)?);
                 let distinct = bins.write_binary(&mut writer)?;
                 writer.flush()?;
                 distinct

@@ -44,8 +44,8 @@
 use std::fs::File;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::database::{self, KeyOrder};
 use crate::parallel::{ParallelCounter, ParallelInput};
@@ -65,26 +65,75 @@ const LOCAL: usize = 1024;
 /// Bins a thread counts without merging after one with few repeats.
 const UNMERGED: usize = if cfg!(test) { 1 } else { 7 };
 
-/// The temporary file shared by all bins. Blocks are appended at offsets
-/// reserved atomically, so writers never wait for each other.
+/// Large blocks are written whole pages at a time, at multiples of this.
+const PAGE: usize = 16 * 1024;
+/// The smallest block for which that is done; it wastes half a page or so.
+const MIN_PADDED: usize = 64 * 1024;
+
+/// The temporary file shared by all bins, created when something is first
+/// written to it. Blocks are appended at offsets reserved atomically, so
+/// writers never wait for each other.
+///
+/// While the file is small it stays in the system's cache, and most of it
+/// may never reach the disk before it is read back. A large one does not fit
+/// there, and passing it through the cache slows writers to the pace at which
+/// the system cleans it: on macOS a fifth of what the disk can do. Once the
+/// file has outgrown `cached`, it is written and read past the cache, which
+/// takes whole pages, in memory and in the file.
 pub(crate) struct Spill {
-    file: File,
+    directory: PathBuf,
+    file: OnceLock<File>,
+    creating: Mutex<()>,
     end: AtomicU64,
+    cached: u64,
+    uncached: AtomicBool,
     // Positional I/O needs no lock on Unix.
     #[cfg(not(unix))]
     position: Mutex<()>,
     #[cfg(not(unix))]
-    path: PathBuf,
+    path: OnceLock<PathBuf>,
 }
 
 impl Spill {
+    /// A file yet to be created in `directory`, which must exist.
     pub(crate) fn create(directory: &Path) -> io::Result<Self> {
+        let with_path = |error: io::Error| {
+            io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
+        };
+        if !std::fs::metadata(directory).map_err(with_path)?.is_dir() {
+            return Err(with_path(io::Error::other("not a directory")));
+        }
+        Ok(Self {
+            directory: directory.to_owned(),
+            file: OnceLock::new(),
+            creating: Mutex::default(),
+            end: AtomicU64::new(0),
+            cached: crate::total_memory() / 8,
+            uncached: AtomicBool::new(false),
+            #[cfg(not(unix))]
+            position: Mutex::new(()),
+            #[cfg(not(unix))]
+            path: OnceLock::new(),
+        })
+    }
+
+    fn file(&self) -> io::Result<&File> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
+        let _creating = self
+            .creating
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(file) = self.file.get() {
+            return Ok(file);
+        }
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path: PathBuf = directory.join(format!(
+        let path = self.directory.join(format!(
             "kbolt-{}-{unique:x}-{sequence}.bins",
             std::process::id()
         ));
@@ -99,28 +148,43 @@ impl Spill {
         // An unlinked file disappears with the process, however it ends.
         #[cfg(unix)]
         std::fs::remove_file(&path)?;
-        Ok(Self {
-            file,
-            end: AtomicU64::new(0),
-            #[cfg(not(unix))]
-            position: Mutex::new(()),
-            #[cfg(not(unix))]
-            path,
-        })
+        #[cfg(not(unix))]
+        let _ = self.path.set(path);
+        Ok(self.file.get_or_init(|| file))
+    }
+
+    /// Write the first `len` bytes of `data`, or rather, unless they are few,
+    /// the pages that hold them. [`Spill::read_block`] reads them back.
+    fn append_block(&self, data: &[u8], len: usize) -> io::Result<u64> {
+        if len < MIN_PADDED {
+            return self.append(&data[..len]);
+        }
+        let padded = len.next_multiple_of(PAGE);
+        if let Some(pages) = data.get(..padded) {
+            return self.append(pages);
+        }
+        let mut pages = data[..len].to_vec();
+        pages.resize(padded, 0);
+        self.append(&pages)
     }
 
     pub(crate) fn append(&self, bytes: &[u8]) -> io::Result<u64> {
+        let file = self.file()?;
         let offset = self.end.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if offset > self.cached && !self.uncached.swap(true, Ordering::Relaxed) {
+            bypass_cache(file);
+        }
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::write_all_at(&self.file, bytes, offset)?;
+        std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
         #[cfg(not(unix))]
         {
             let _held = self
                 .position
                 .lock()
                 .map_err(|_| io::Error::other("poisoned"))?;
-            (&self.file).seek(SeekFrom::Start(offset))?;
-            (&self.file).write_all(bytes)?;
+            let mut file = file;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(bytes)?;
         }
         Ok(offset)
     }
@@ -129,20 +193,40 @@ impl Spill {
     /// so that a later [`Spill::read`] of them need not wait for the disk.
     /// Only a hint: failures are ignored, and some systems ignore it.
     pub(crate) fn advise(&self, offset: u64, len: u32) {
-        advise(&self.file, offset, len);
+        if let Some(file) = self.file.get() {
+            advise(file, offset, len);
+        }
+    }
+
+    /// Read `len` bytes written by [`Spill::append_block`] into `buffer`,
+    /// which is made large enough for them and the slack after them.
+    fn read_block(&self, buffer: &mut Buckets<u8>, offset: u64, len: usize) -> io::Result<()> {
+        let written = if len < MIN_PADDED {
+            len
+        } else {
+            len.next_multiple_of(PAGE)
+        };
+        if buffer.len() < written + RECORD_SLACK {
+            *buffer = Buckets::new();
+            let bytes = (written + RECORD_SLACK).next_multiple_of(PAGE);
+            *buffer = Buckets::zeroed(bytes).map_err(io::Error::other)?;
+        }
+        self.read(&mut buffer[..written], offset)
     }
 
     pub(crate) fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+        let file = self.file()?;
         #[cfg(unix)]
-        return std::os::unix::fs::FileExt::read_exact_at(&self.file, bytes, offset);
+        return std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset);
         #[cfg(not(unix))]
         {
             let _held = self
                 .position
                 .lock()
                 .map_err(|_| io::Error::other("poisoned"))?;
-            (&self.file).seek(SeekFrom::Start(offset))?;
-            io::Read::read_exact(&mut &self.file, bytes)
+            let mut file = file;
+            file.seek(SeekFrom::Start(offset))?;
+            io::Read::read_exact(&mut file, bytes)
         }
     }
 }
@@ -150,8 +234,24 @@ impl Spill {
 #[cfg(not(unix))]
 impl Drop for Spill {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if let Some(path) = self.path.get() {
+            let _ = std::fs::remove_file(path);
+        }
     }
+}
+
+/// Have what is written to `file` and read from it go past the system's
+/// cache, where that is worth it and possible.
+#[doc(hidden)]
+pub fn bypass_cache(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain flag of an open descriptor.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = file;
 }
 
 /// Ask the OS to start reading `len` bytes at `offset` into its cache, so
@@ -211,8 +311,9 @@ impl Block {
         self.data.len()
     }
 
-    fn as_slice(&self) -> &[u8] {
-        &self.data[..self.len]
+    /// The whole allocation.
+    fn data(&self) -> &[u8] {
+        &self.data
     }
 
     /// The records and the slack after them.
@@ -229,7 +330,11 @@ impl Block {
 
     fn ensure_capacity(&mut self, capacity: usize) -> Result<(), Error> {
         if self.data.is_empty() {
-            self.data = Buckets::zeroed(capacity + RECORD_SLACK)?;
+            let mut bytes = capacity + RECORD_SLACK;
+            if bytes >= MIN_PADDED {
+                bytes = bytes.next_multiple_of(PAGE);
+            }
+            self.data = Buckets::zeroed(bytes)?;
         }
         Ok(())
     }
@@ -376,7 +481,7 @@ impl Bins {
         let Some(mut block) = full else {
             return Ok(());
         };
-        match self.spill.append(block.as_slice()) {
+        match self.spill.append_block(block.data(), block.len()) {
             Ok(offset) => {
                 let mut shared = self.bins[bin].lock().map_err(|_| Error::WorkerFailed)?;
                 shared.written.push((offset, block.len() as u32));
@@ -926,7 +1031,7 @@ impl DiskCounts {
             let open = std::mem::take(open);
             for block in held.drain(..).chain(std::iter::once(open)) {
                 if block.len() > 0 {
-                    let offset = self.spill.append(block.as_slice())?;
+                    let offset = self.spill.append_block(block.data(), block.len())?;
                     written.push((offset, block.len() as u32));
                 }
             }
@@ -1053,7 +1158,7 @@ impl DiskCounts {
         let mut unmerged = 0;
         // Updates per k-mer of the last bin counted with merging, in 256ths.
         let mut share = 256;
-        let mut block = Vec::new();
+        let mut block = Buckets::new();
         while let Some(&index) = progress.order.get(progress.next.fetch_add(1, Ordering::Relaxed)) {
             let bin = &self.bins[index];
             // Taking the bin frees its blocks once it has been counted.
@@ -1105,9 +1210,8 @@ impl DiskCounts {
                 }
                 for &(offset, len) in &bin.written {
                     let len = len as usize;
-                    block.resize(len + RECORD_SLACK, 0);
-                    self.spill.read(&mut block[..len], offset)?;
-                    read(&block)?;
+                    self.spill.read_block(&mut block, offset, len)?;
+                    read(&block[..len + RECORD_SLACK])?;
                 }
                 if merging {
                     merger.finish(updates).map_err(io::Error::other)?;
