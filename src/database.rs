@@ -93,25 +93,19 @@ fn buffer(size: usize) -> io::Result<Vec<u8>> {
 /// Append `value` as a varint (see the module documentation).
 #[inline(always)]
 fn put_varint(bytes: &mut Vec<u8>, value: u64) {
-    let bits = 64 - (value | 1).leading_zeros();
-    if bits > 56 {
-        bytes.push(0);
-        bytes.extend_from_slice(&value.to_le_bytes());
-        return;
+    bytes.reserve(MAX_VARINT);
+    let length = bytes.len();
+    // SAFETY: there is room for a varint after the bytes there are.
+    unsafe {
+        let written = write_varint(bytes.as_mut_ptr().add(length), value);
+        bytes.set_len(length + written);
     }
-    let length = bits.div_ceil(7);
-    let word = (value << length) | (1 << (length - 1));
-    // A whole word is stored and the unused part dropped again, which costs
-    // less than a copy of variable length.
-    let end = bytes.len() + length as usize;
-    bytes.extend_from_slice(&word.to_le_bytes());
-    bytes.truncate(end);
 }
 
-/// The most bytes two varints take.
-const MAX_RECORD: usize = 18;
+/// The most bytes a varint takes.
+const MAX_VARINT: usize = 9;
 
-/// Append two varints, given room for [`MAX_RECORD`] bytes, and return their
+/// Append two varints, given room for twice [`MAX_VARINT`] bytes, and return their
 /// length. Usually the second is a count below 128 and both fit in one word.
 ///
 /// # Safety
@@ -139,7 +133,7 @@ unsafe fn write_record(target: *mut u8, value: u64, count: u64) -> usize {
 /// Write a varint and return its length.
 ///
 /// # Safety
-/// Nine bytes at `target` must be writable.
+/// [`MAX_VARINT`] bytes at `target` must be writable.
 #[inline(always)]
 unsafe fn write_varint(target: *mut u8, value: u64) -> usize {
     let bits = 64 - (value | 1).leading_zeros();
@@ -206,11 +200,7 @@ impl<'a, W: Write + ?Sized> SectionWriter<'a, W> {
     /// record before it, and stored as the difference.
     #[inline(always)]
     pub(crate) fn ascending(&mut self, value: u64, count: u64) -> io::Result<()> {
-        debug_assert!(self.records == 0 || value > self.previous);
-        put_varint(&mut self.section, value - self.previous);
-        self.previous = value;
-        put_varint(&mut self.section, count);
-        self.added()
+        self.ascending_all(&[value], &[count])
     }
 
     /// Add records as [`Self::ascending`] does, one for each value and count.
@@ -219,7 +209,7 @@ impl<'a, W: Write + ?Sized> SectionWriter<'a, W> {
         let mut done = 0;
         while done < values.len() {
             // Records until the section is full, with room for one more.
-            self.section.reserve(8 + SECTION_BYTES + MAX_RECORD);
+            self.section.reserve(8 + SECTION_BYTES + 2 * MAX_VARINT);
             let mut length = self.section.len();
             let mut previous = self.previous;
             let first = done;

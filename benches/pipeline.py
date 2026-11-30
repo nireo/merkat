@@ -48,8 +48,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=ROOT / "target/release/kbolt")
     parser.add_argument("--baseline", type=Path, required=True)
-    parser.add_argument("--gzip-control", type=Path,
-                        help="same source built with the previous miniz backend")
     parser.add_argument("--inputs", type=Path, default=ROOT / "target/read-profile/inputs")
     parser.add_argument("--reference", type=Path, default=ROOT / "data/arabidopsis/ncbi_dataset/data/GCF_000001735.4/GCF_000001735.4_TAIR10.1_genomic.fna")
     parser.add_argument("--runs", type=positive, default=3)
@@ -57,8 +55,6 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     binaries = {"current": args.binary.resolve(), "baseline": args.baseline.resolve()}
-    if args.gzip_control:
-        binaries["miniz-control"] = args.gzip_control.resolve()
     sampled_bases = (args.inputs / "sampled.fq").stat().st_size // 307 * 150
     homopolymer_bases = (args.inputs / "homopolymer.fq").stat().st_size // 307 * 150
     inputs = {
@@ -99,9 +95,6 @@ def main():
             for binary in ["baseline", "current"]:
                 for workers in [1, 2, 4, 8]:
                     add_case(workload, binary, workers)
-    if args.gzip_control:
-        for workers in [1, 4, 8]:
-            add_case("sampled-gzip", "miniz-control", workers)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for case in report["cases"]:
         for _ in range(args.warmup):

@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -369,12 +370,12 @@ fn count_file(file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io::Res
             && magic == [0x1f, 0x8b]
         {
             let decoder = pargz::ParallelDecoder::new(file, metadata.len(), counting.decoders)?;
-            let mut parts = DecodedParts {
-                decoder,
-                part: Vec::new(),
+            let decoded = Decoded {
+                source: decoder,
+                chunk: Vec::new(),
                 unread: 0..0,
             };
-            return count(&mut parts, counting);
+            return count(decoded, counting);
         }
         // Looking at the start of the file has moved past it.
         #[cfg(windows)]
@@ -429,7 +430,7 @@ fn count_reader<R: Read + Send + 'static>(
 /// otherwise delay the error. It exits at its next send (or with the process).
 fn decompress_concurrently<R: Read + Send + 'static>(
     mut decoder: gzip::GzDecoder<R>,
-    parse: impl FnOnce(&mut DecodedChunks) -> io::Result<()>,
+    parse: impl FnOnce(&mut Decoded<DecoderThread>) -> io::Result<()>,
 ) -> io::Result<()> {
     let (sender, receiver) = crossbeam_channel::bounded::<io::Result<(Vec<u8>, usize)>>(4);
     let (recycle, recycled) = crossbeam_channel::bounded::<Vec<u8>>(8);
@@ -456,12 +457,10 @@ fn decompress_concurrently<R: Read + Send + 'static>(
                 }
             }
         })?;
-    let mut chunks = DecodedChunks {
-        receiver,
-        recycle,
+    let mut chunks = Decoded {
+        source: DecoderThread { receiver, recycle },
         chunk: Vec::new(),
-        len: 0,
-        position: 0,
+        unread: 0..0,
     };
     let result = parse(&mut chunks);
     // Dropping the receiver releases a decoder blocked on a full queue.
@@ -475,62 +474,50 @@ fn decompress_concurrently<R: Read + Send + 'static>(
         .map_err(|_| io::Error::other("gzip decoder failed"))
 }
 
-/// A `BufRead` view over chunks produced by `decompress_concurrently`.
-struct DecodedChunks {
+/// Where decoded chunks come from.
+trait DecodedSource {
+    /// The next chunk and which of its bytes were decoded, none at the end,
+    /// in exchange for the chunk before.
+    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)>;
+}
+
+/// The other end of `decompress_concurrently`.
+struct DecoderThread {
     receiver: crossbeam_channel::Receiver<io::Result<(Vec<u8>, usize)>>,
     recycle: crossbeam_channel::Sender<Vec<u8>>,
-    // The current chunk; bytes `position..len` are unread.
-    chunk: Vec<u8>,
-    len: usize,
-    position: usize,
 }
 
-impl Read for DecodedChunks {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let available = self.fill_buf()?;
-        let len = available.len().min(buffer.len());
-        buffer[..len].copy_from_slice(&available[..len]);
-        self.consume(len);
-        Ok(len)
-    }
-}
-
-impl BufRead for DecodedChunks {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        while self.position == self.len {
-            match self.receiver.recv() {
-                Ok(chunk) => {
-                    let (chunk, len) = chunk?;
-                    let used = std::mem::replace(&mut self.chunk, chunk);
-                    (self.len, self.position) = (gzip::WINDOW + len, gzip::WINDOW);
-                    // Only full-size buffers are reused for decoding.
-                    if used.len() == DECODED_BUFFER_SIZE {
-                        let _ = self.recycle.try_send(used);
-                    }
-                }
-                // The decoder finished (or failed after reporting its error).
-                Err(_) => return Ok(&[]),
-            }
+impl DecodedSource for DecoderThread {
+    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        // Only full-size buffers are reused for decoding.
+        if used.len() == DECODED_BUFFER_SIZE {
+            let _ = self.recycle.try_send(used);
         }
-        Ok(&self.chunk[self.position..self.len])
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.position = (self.position + amount).min(self.len);
+        match self.receiver.recv() {
+            Ok(chunk) => chunk.map(|(chunk, len)| (chunk, gzip::WINDOW..gzip::WINDOW + len)),
+            // The decoder finished (or failed after reporting its error).
+            Err(_) => Ok((Vec::new(), 0..0)),
+        }
     }
 }
 
-/// A `BufRead` view over the output of a [`pargz::ParallelDecoder`].
 #[cfg(any(unix, windows))]
-struct DecodedParts {
-    decoder: pargz::ParallelDecoder,
-    // The current part, and which of its bytes are unread.
-    part: Vec<u8>,
-    unread: std::ops::Range<usize>,
+impl DecodedSource for pargz::ParallelDecoder {
+    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        self.recycle(used);
+        self.next_part()
+    }
 }
 
-#[cfg(any(unix, windows))]
-impl Read for DecodedParts {
+/// A `BufRead` view over decoded chunks.
+struct Decoded<S> {
+    source: S,
+    // The current chunk, and which of its bytes are unread.
+    chunk: Vec<u8>,
+    unread: Range<usize>,
+}
+
+impl<S: DecodedSource> Read for Decoded<S> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let available = self.fill_buf()?;
         let len = available.len().min(buffer.len());
@@ -540,15 +527,14 @@ impl Read for DecodedParts {
     }
 }
 
-#[cfg(any(unix, windows))]
-impl BufRead for DecodedParts {
+impl<S: DecodedSource> BufRead for Decoded<S> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.unread.is_empty() {
-            self.decoder.recycle(std::mem::take(&mut self.part));
+            let used = std::mem::take(&mut self.chunk);
             self.unread = 0..0;
-            (self.part, self.unread) = self.decoder.next_part()?;
+            (self.chunk, self.unread) = self.source.next(used)?;
         }
-        Ok(&self.part[self.unread.clone()])
+        Ok(&self.chunk[self.unread.clone()])
     }
 
     fn consume(&mut self, amount: usize) {
