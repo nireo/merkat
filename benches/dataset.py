@@ -141,7 +141,7 @@ def summarize(runs, bases):
         "median_million_bases_per_second": bases / median / 1e6,
         "max_peak_rss_bytes": max(run["peak_rss_bytes"] for run in runs),
     }
-    for phase in ("counting", "merging", "output", "splitting", "counting_and_output"):
+    for phase in ("splitting", "counting_and_output", "counting", "finishing", "output"):
         key = f"{phase}_seconds"
         if all(key in run for run in runs):
             result[f"median_{key}"] = statistics.median(run[key] for run in runs)
@@ -154,18 +154,16 @@ def main():
                         help="uncompressed FASTA (default: downloaded E. coli)")
     parser.add_argument("-k", type=positive, default=31)
     parser.add_argument("--forward", action="store_true")
-    parser.add_argument("--capacity", type=nonnegative, default=0,
-                        help="initial distinct-k-mer capacity hint (default: 0)")
     parser.add_argument("--format", choices=["tsv", "binary"], default="tsv",
                         help="output encoding to benchmark (default: tsv)")
     parser.add_argument("--threads", type=positive, nargs="+", default=[1],
-                        help="worker counts to sweep; 1 uses the serial path (default: 1)")
+                        help="worker counts to sweep (default: 1)")
     parser.add_argument("--compare-binary", type=Path,
                         help="also measure a saved baseline executable")
     parser.add_argument("--binary", type=Path,
                         help="benchmark an existing binary instead of building")
     parser.add_argument("--timings", action="store_true",
-                        help="collect counting/merge/output wall times; requires a current binary")
+                        help="collect the wall time of each phase; requires a current binary")
     parser.add_argument("--runs", type=positive, default=10)
     parser.add_argument("--warmup", type=positive, default=2)
     args = parser.parse_args()
@@ -201,7 +199,7 @@ def main():
             command = [str(executable), "count", "-k", str(args.k)]
             if args.forward:
                 command.append("--forward")
-            command.extend(["--capacity", str(args.capacity), "--format", args.format])
+            command.extend(["--format", args.format])
             if threads != 1:
                 command.extend(["--threads", str(threads)])
             if args.timings:

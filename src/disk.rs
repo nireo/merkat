@@ -77,7 +77,7 @@ const MIN_PADDED: usize = 64 * 1024;
 /// takes whole pages, in memory and in the file.
 pub(crate) struct Spill {
     directory: PathBuf,
-    file: OnceLock<File>,
+    file: OnceLock<TemporaryFile>,
     creating: Mutex<()>,
     end: AtomicU64,
     cached: u64,
@@ -85,8 +85,6 @@ pub(crate) struct Spill {
     // Positional I/O needs no lock on Unix.
     #[cfg(not(unix))]
     position: Mutex<()>,
-    #[cfg(not(unix))]
-    path: OnceLock<PathBuf>,
 }
 
 impl Spill {
@@ -107,13 +105,10 @@ impl Spill {
             uncached: AtomicBool::new(false),
             #[cfg(not(unix))]
             position: Mutex::new(()),
-            #[cfg(not(unix))]
-            path: OnceLock::new(),
         })
     }
 
     fn file(&self) -> io::Result<&File> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(file) = self.file.get() {
             return Ok(file);
         }
@@ -121,31 +116,11 @@ impl Spill {
             .creating
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(file) = self.file.get() {
-            return Ok(file);
+        if self.file.get().is_none() {
+            let file = TemporaryFile::create(&self.directory)?;
+            return Ok(self.file.get_or_init(|| file));
         }
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = self.directory.join(format!(
-            "kbolt-{}-{unique:x}-{sequence}.bins",
-            std::process::id()
-        ));
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-            })?;
-        // An unlinked file disappears with the process, however it ends.
-        #[cfg(unix)]
-        std::fs::remove_file(&path)?;
-        #[cfg(not(unix))]
-        let _ = self.path.set(path);
-        Ok(self.file.get_or_init(|| file))
+        Ok(self.file.get().expect("another thread created it"))
     }
 
     /// Write the first `len` bytes of `data`, or rather, unless they are few,
@@ -226,12 +201,56 @@ impl Spill {
     }
 }
 
+/// A file that does not outlive this.
+#[doc(hidden)]
+pub struct TemporaryFile {
+    file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl TemporaryFile {
+    pub fn create(directory: &Path) -> io::Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!(
+            "kbolt-{}-{unique:x}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+            })?;
+        // An unlinked file disappears with the process, however it ends.
+        #[cfg(unix)]
+        std::fs::remove_file(&path)?;
+        Ok(Self {
+            file,
+            #[cfg(not(unix))]
+            path,
+        })
+    }
+}
+
+impl std::ops::Deref for TemporaryFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
 #[cfg(not(unix))]
-impl Drop for Spill {
+impl Drop for TemporaryFile {
     fn drop(&mut self) {
-        if let Some(path) = self.path.get() {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 

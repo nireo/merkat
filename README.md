@@ -89,8 +89,8 @@ kbolt dump counts.kbolt > counts.tsv
   input is first split into bins, kept in memory up to half the limit and
   otherwise in a temporary file under `--temp-dir` (a little under a byte per
   input base). Without `--memory`, the same k-mers and counts always give the
-  same output, whatever the number of threads. Longer k-mers, and binary output
-  to stdout, are counted in memory without a limit.
+  same output, whatever the number of threads. Longer k-mers are counted in
+  memory without a limit.
 
 See `kbolt count --help` for all options.
 
@@ -218,17 +218,19 @@ of up to 512 groups by its top bits; a group is sorted in cache, equal keys are
 summed, and the result is written as differences between neighbours. Bins still
 in memory are moved to the file when the counting needs the room.
 
-Counters in memory, which the library and the bindings use to look counts up,
-are hash tables instead. For k ≤ 32 the top hash bits choose a partition, and
-the rest are stored in a single 64-bit slot alongside a small count; rare large
-counts move to a side table, so every count stays exact. Slots sit in 64-byte
-buckets of eight, so a lookup touches one cache line. With several threads there
-are thousands of small tables. Updates are queued per group of tables and
-applied in bulk, one table at a time, so each table is pulled into the CPU cache
-once and updated there instead of missing the cache on every k-mer. Tables grow
-in small steps and are returned to the OS when outgrown, which keeps memory
-close to what the k-mers need. Longer k-mers are counted the same way, up to
-k = 128, and in ordinary hash maps beyond that.
+A counter from which counts can be looked up, in the library and the bindings,
+is a set of hash tables. For k ≤ 32 they are built from the counted bins: the top
+hash bits choose a table, and the rest are stored in a single 64-bit slot
+alongside a small count; rare large counts move to a side table, so every count
+stays exact. Slots sit in 64-byte buckets of eight, so a lookup touches one
+cache line.
+
+Longer k-mers, up to k = 128, are counted in such tables, of which there are
+thousands of small ones. Updates are queued per group of tables and applied in
+bulk, one table at a time, so each table is pulled into the CPU cache once and
+updated there instead of missing the cache on every k-mer. Tables grow in small
+steps and are returned to the OS when outgrown, which keeps memory close to what
+the k-mers need. Beyond that, ordinary hash maps are used.
 
 Gzip input is inflated by a decoder of its own (`src/gzip.rs`). Compressed reads
 are mostly short matches, so one table lookup gives up to three literals and the

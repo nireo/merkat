@@ -20,7 +20,7 @@ mod table;
 mod table_wide;
 
 #[doc(hidden)]
-pub use disk::bypass_cache;
+pub use disk::{TemporaryFile, bypass_cache};
 pub use disk::{DiskCounter, DiskCounts};
 pub use input::InputStats;
 #[doc(hidden)]

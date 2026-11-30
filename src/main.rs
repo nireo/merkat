@@ -1,18 +1,19 @@
 mod output;
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kbolt::database::DatabaseReader;
 use kbolt::input::{self, InputStats, Progress};
-use kbolt::{Counter, DiskCounter, ParallelCounter, ParallelInput, StrandMode};
+use kbolt::{DiskCounter, ParallelCounter, ParallelInput, StrandMode, TemporaryFile};
 use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
+const COPY_SIZE: usize = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -53,18 +54,15 @@ struct CountArgs {
     /// Count forward strands separately instead of canonicalizing
     #[arg(long)]
     forward: bool,
-    /// Reserve space for this many distinct k-mers (a hint, not a limit)
-    #[arg(long, default_value_t = 0)]
-    capacity: usize,
     /// Counting workers; input readers run separately
     #[arg(short = 't', long, default_value_t = 1, value_parser = parse_threads)]
     threads: usize,
-    /// Concurrent input-file readers when threads > 1 (bounded by input count)
+    /// Concurrent input-file readers (bounded by input count)
     #[arg(long, default_value_t = 2, value_parser = parse_threads)]
     readers: usize,
     /// Count within about this much memory, such as 4G or 500M, and keep what
     /// does not fit in a temporary file (k <= 32) [default: three quarters of
-    /// the machine's memory for k <= 32, unlimited otherwise]
+    /// the machine's memory]
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,
     /// Directory for temporary files, where they are needed [default: the
@@ -80,7 +78,7 @@ struct CountArgs {
     #[arg(long, value_name = "N", default_value_t = 1,
           value_parser = clap::value_parser!(u64).range(1..))]
     min_count: u64,
-    /// Print counting, merge, and output wall times on stderr
+    /// Print the wall time of each phase on stderr
     #[arg(long)]
     timings: bool,
     /// Output encoding (binary files can be exported with 'kbolt dump')
@@ -132,36 +130,16 @@ fn report_progress(progress: Progress<'_>) -> io::Result<()> {
     if let Some(source) = progress.source {
         write!(stderr, "{}: ", source.display())?;
     }
-    match progress.distinct {
-        Some(distinct) => writeln!(
-            stderr,
-            "{} records, {} bases, {} distinct k-mers, {:.1}s elapsed",
-            progress.records,
-            progress.bases,
-            distinct,
-            progress.elapsed.as_secs_f64(),
-        ),
-        None => writeln!(
-            stderr,
-            "{} records, {} bases submitted, {:.1}s elapsed",
-            progress.records,
-            progress.bases,
-            progress.elapsed.as_secs_f64(),
-        ),
-    }
+    writeln!(
+        stderr,
+        "{} records, {} bases submitted, {:.1}s elapsed",
+        progress.records,
+        progress.bases,
+        progress.elapsed.as_secs_f64(),
+    )
 }
 
-fn count_cli_path(path: &Path, stream: &mut input::Stream<'_, '_>) -> io::Result<()> {
-    if path.as_os_str() == "-" {
-        stream
-            .add_reader(io::stdin())
-            .map_err(|error| io::Error::new(error.kind(), format!("-: {error}")))
-    } else {
-        stream.add_file(path)
-    }
-}
-
-fn count_parallel_inputs<'a>(
+fn count_files<'a>(
     input: impl Fn() -> ParallelInput<'a> + Sync,
     inputs: &[PathBuf],
     readers: usize,
@@ -174,7 +152,13 @@ fn count_parallel_inputs<'a>(
             stream = stream.with_progress(report);
         }
         for path in inputs {
-            count_cli_path(path, &mut stream)?;
+            if path.as_os_str() == "-" {
+                stream
+                    .add_reader(io::stdin())
+                    .map_err(|error| io::Error::new(error.kind(), format!("-: {error}")))?;
+            } else {
+                stream.add_file(path)?;
+            }
         }
         return stream.finish();
     }
@@ -183,7 +167,7 @@ fn count_parallel_inputs<'a>(
 
 fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
-        Command::Count(args) => count_inputs(args),
+        Command::Count(args) => count(args),
         Command::Dump { input, output } => dump(input, output),
     }
 }
@@ -236,159 +220,140 @@ fn dump(input: PathBuf, output: PathBuf) -> io::Result<()> {
     writer.flush()
 }
 
-fn count_inputs(args: CountArgs) -> io::Result<()> {
-    let CountArgs {
-        k,
-        forward,
-        capacity,
-        threads,
-        readers,
-        memory,
-        temp_dir,
-        sorted,
-        min_count,
-        timings,
-        format,
-        output,
-        progress,
-        inputs,
-    } = args;
-    let strand = if forward {
-        StrandMode::Forward
-    } else {
-        StrandMode::Canonical
-    };
-    if inputs.iter().filter(|path| path.as_os_str() == "-").count() > 1 {
+fn count(args: CountArgs) -> io::Result<()> {
+    if args.inputs.iter().filter(|path| path.as_os_str() == "-").count() > 1 {
         return Err(io::Error::other("stdin ('-') may only be specified once"));
     }
     // Open output only after all input has been read and validated.
-    check_output(&inputs, &output)?;
+    check_output(&args.inputs, &args.output)?;
     let started = Instant::now();
-    if memory.is_some() && !(1..=32).contains(&k) {
-        return Err(io::Error::other("--memory supports k from 1 to 32"));
-    }
-    if capacity.checked_mul(8).is_none_or(|bytes| bytes > isize::MAX as usize) {
-        return Err(io::Error::other(kbolt::Error::ReserveFailed));
-    }
-    // A database written bin by bin gets its header last, which needs a file.
-    let streamed = format == OutputFormat::Binary && output.as_os_str() == "-";
-    if memory.is_some() && streamed {
-        return Err(io::Error::other(
-            "--memory with --format binary needs an output file (-o)",
-        ));
-    }
-    if (1..=32).contains(&k) && !streamed {
-        // Input is split into bins, which are counted one at a time; nothing
-        // is held as a `Counter`.
-        // Without a limit there is room to keep the output in order.
-        let ordered = memory.is_none();
-        let memory = memory.unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY));
-        let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
-        let counter = DiskCounter::new(k, strand, threads, memory, &directory)?;
-        let InputStats { records, bases } =
-            count_parallel_inputs(|| counter.input(), &inputs, readers, progress)?;
-        // The reader threads are done; give their cores to counting, unless
-        // there should be just one thread.
-        let idle = if threads > 1 { readers.min(inputs.len()) } else { 0 };
-        let bins = counter
-            .finish()?
-            .with_threads(threads + idle)
-            .ordered(ordered)
-            .sorted(sorted)
-            .min_count(min_count);
-        let splitting = started.elapsed();
-        let (kmers, temporary) = (bins.kmers(), bins.temporary_bytes());
-        let distinct = match format {
-            OutputFormat::Tsv => {
-                let mut writer = output_writer(&output)?;
-                let distinct = bins.write_tsv(&mut writer)?;
-                writer.flush()?;
-                distinct
-            }
-            OutputFormat::Binary => {
-                let mut writer = OutputFile::new(File::create(&output)?);
-                let distinct = bins.write_binary(&mut writer)?;
-                writer.flush()?;
-                distinct
-            }
-        };
-        if progress {
-            writeln!(
-                io::stderr().lock(),
-                "{records} records, {bases} bases, {distinct} distinct k-mers, {:.1}s elapsed",
-                started.elapsed().as_secs_f64()
-            )?;
-        }
-        if timings {
-            writeln!(
-                io::stderr().lock(),
-                "timings: splitting={:.6}s counting_and_output={:.6}s total={:.6}s \
-                 kmers={kmers} distinct={distinct} temporary_bytes={temporary}",
-                splitting.as_secs_f64(),
-                (started.elapsed() - splitting).as_secs_f64(),
-                started.elapsed().as_secs_f64()
-            )?;
-        }
-        return Ok(());
-    }
-    if min_count > 1 && sorted {
-        return Err(io::Error::other(
-            "--min-count with --sorted needs k from 1 to 32 and an output file",
-        ));
-    }
-    let (counter, InputStats { records, bases }, counting_time, merge_time) = if threads == 1 {
-        let mut counter = Counter::with_capacity(k, strand, capacity).map_err(io::Error::other)?;
-        let mut stream = input::Stream::serial(&mut counter);
-        if progress {
-            stream = stream.with_progress(&report_progress);
-        }
-        for path in &inputs {
-            count_cli_path(path, &mut stream)?;
-        }
-        let stats = stream.finish()?;
-        (counter, stats, started.elapsed(), Duration::ZERO)
+    let (InputStats { records, bases }, distinct, timings) = if args.k <= 32 {
+        count_by_sorting(&args)?
     } else {
-        let parallel = ParallelCounter::with_capacity(k, strand, threads, capacity)
-            .map_err(io::Error::other)?;
-        let stats = count_parallel_inputs(|| parallel.input(), &inputs, readers, progress)?;
-        let (counter, parallel_stats) = parallel.finish_with_stats().map_err(io::Error::other)?;
-        (counter, stats, parallel_stats.counting, parallel_stats.finishing)
+        count_in_tables(&args)?
     };
-    if progress {
+    let elapsed = started.elapsed().as_secs_f64();
+    if args.progress {
         writeln!(
             io::stderr().lock(),
-            "{records} records, {bases} bases, {} distinct k-mers, {:.1}s elapsed",
-            counter.len(),
-            started.elapsed().as_secs_f64()
+            "{records} records, {bases} bases, {distinct} distinct k-mers, {elapsed:.1}s elapsed",
         )?;
     }
-    let output_started = Instant::now();
-    let mut writer = output_writer(&output)?;
-    let filter = kbolt::CountFilter::at_least(min_count);
-    match (format, sorted) {
-        (OutputFormat::Tsv, false) if min_count > 1 => {
-            counter.write_tsv_filtered(filter, &mut writer)?
-        }
-        (OutputFormat::Binary, false) if min_count > 1 => {
-            counter.write_binary_filtered(filter, &mut writer)?
-        }
-        (OutputFormat::Tsv, false) => counter.write_tsv(&mut writer)?,
-        (OutputFormat::Tsv, true) => counter.write_tsv_sorted(&mut writer)?,
-        (OutputFormat::Binary, false) => counter.write_binary(&mut writer)?,
-        (OutputFormat::Binary, true) => counter.write_binary_sorted(&mut writer)?,
-    }
-    writer.flush()?;
-    if timings {
+    if args.timings {
         writeln!(
             io::stderr().lock(),
-            "timings: counting={:.6}s merging={:.6}s output={:.6}s total={:.6}s",
-            counting_time.as_secs_f64(),
-            merge_time.as_secs_f64(),
-            output_started.elapsed().as_secs_f64(),
-            started.elapsed().as_secs_f64()
+            "timings: {timings} total={elapsed:.6}s distinct={distinct}"
         )?;
     }
     Ok(())
+}
+
+impl CountArgs {
+    fn strand(&self) -> StrandMode {
+        if self.forward {
+            StrandMode::Forward
+        } else {
+            StrandMode::Canonical
+        }
+    }
+}
+
+/// What was read, the number of distinct k-mers, and how long that took.
+type Counted = io::Result<(InputStats, u64, String)>;
+
+/// k <= 32: input is split into bins, which are counted one at a time.
+fn count_by_sorting(args: &CountArgs) -> Counted {
+    let started = Instant::now();
+    let memory = args
+        .memory
+        .unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY));
+    let directory = args.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let counter = DiskCounter::new(args.k, args.strand(), args.threads, memory, &directory)?;
+    let stats = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    // The reader threads are done; give their cores to counting, unless there
+    // should be just one thread.
+    let idle = if args.threads > 1 {
+        args.readers.min(args.inputs.len())
+    } else {
+        0
+    };
+    let bins = counter
+        .finish()?
+        .with_threads(args.threads + idle)
+        .sorted(args.sorted)
+        .min_count(args.min_count)
+        // Without a limit there is room to keep the output in order.
+        .ordered(args.memory.is_none());
+    let splitting = started.elapsed();
+    let (kmers, temporary) = (bins.kmers(), bins.temporary_bytes());
+    let to_stdout = args.output.as_os_str() == "-";
+    let distinct = match args.format {
+        OutputFormat::Tsv => {
+            let mut writer = output_writer(&args.output)?;
+            let distinct = bins.write_tsv(&mut writer)?;
+            writer.flush()?;
+            distinct
+        }
+        OutputFormat::Binary if to_stdout => {
+            // The header, which holds the number of entries, is written last.
+            let file = TemporaryFile::create(&directory)?;
+            let mut writer = OutputFile::new(file.try_clone()?);
+            let distinct = bins.write_binary(&mut writer)?;
+            writer.flush()?;
+            (&*file).rewind()?;
+            let mut reader = BufReader::with_capacity(COPY_SIZE, &*file);
+            let mut stdout = io::stdout().lock();
+            io::copy(&mut reader, &mut stdout)?;
+            stdout.flush()?;
+            distinct
+        }
+        OutputFormat::Binary => {
+            let mut writer = OutputFile::new(File::create(&args.output)?);
+            let distinct = bins.write_binary(&mut writer)?;
+            writer.flush()?;
+            distinct
+        }
+    };
+    let timings = format!(
+        "splitting={:.6}s counting_and_output={:.6}s kmers={kmers} temporary_bytes={temporary}",
+        splitting.as_secs_f64(),
+        (started.elapsed() - splitting).as_secs_f64(),
+    );
+    Ok((stats, distinct, timings))
+}
+
+/// k > 32: every distinct k-mer is held in hash tables.
+fn count_in_tables(args: &CountArgs) -> Counted {
+    if args.memory.is_some() {
+        return Err(io::Error::other("--memory supports k from 1 to 32"));
+    }
+    if args.min_count > 1 && args.sorted {
+        return Err(io::Error::other(
+            "--min-count with --sorted supports k from 1 to 32",
+        ));
+    }
+    let counter = ParallelCounter::new(args.k, args.strand(), args.threads)
+        .map_err(io::Error::other)?;
+    let stats = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
+    let output_started = Instant::now();
+    let filter = kbolt::CountFilter::at_least(args.min_count);
+    let distinct = counter.len_filtered(filter) as u64;
+    let mut writer = output_writer(&args.output)?;
+    match (args.format, args.sorted) {
+        (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
+        (OutputFormat::Tsv, true) => counter.write_tsv_sorted(&mut writer)?,
+        (OutputFormat::Binary, false) => counter.write_binary_filtered(filter, &mut writer)?,
+        (OutputFormat::Binary, true) => counter.write_binary_sorted(&mut writer)?,
+    }
+    writer.flush()?;
+    let timings = format!(
+        "counting={:.6}s finishing={:.6}s output={:.6}s",
+        phases.counting.as_secs_f64(),
+        phases.finishing.as_secs_f64(),
+        output_started.elapsed().as_secs_f64(),
+    );
+    Ok((stats, distinct, timings))
 }
 
 /// Print the instruction-set extensions this binary was compiled to use that
