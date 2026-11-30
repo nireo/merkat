@@ -331,8 +331,8 @@ fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) {
 /// What a decoder writes: bytes, or (see the module documentation) 16-bit
 /// words.
 pub(crate) trait Unit: Copy + Default + 'static {
-    /// The bytes these units are, if they are bytes.
-    fn bytes(units: &[Self]) -> Option<&[u8]>;
+    /// The bytes these units are, if they are bytes, to compute a checksum of.
+    fn bytes(units: &[Self]) -> &[u8];
 
     fn literal(byte: u8) -> Self;
 
@@ -502,8 +502,8 @@ unsafe fn copy_bytes<const WHOLE: usize>(target: *mut u8, distance: usize, lengt
 }
 
 impl Unit for u8 {
-    fn bytes(units: &[Self]) -> Option<&[u8]> {
-        Some(units)
+    fn bytes(units: &[Self]) -> &[u8] {
+        units
     }
 
     #[inline(always)]
@@ -525,8 +525,8 @@ impl Unit for u8 {
 }
 
 impl Unit for u16 {
-    fn bytes(_: &[Self]) -> Option<&[u8]> {
-        None
+    fn bytes(_: &[Self]) -> &[u8] {
+        unreachable!("checksums are computed of bytes")
     }
 
     #[inline(always)]
@@ -626,8 +626,8 @@ pub(crate) enum Step {
     End,
 }
 
-/// The end of a member whose units are not bytes, so that its checksum could
-/// not be verified: where its output ends, and what its trailer says.
+/// The end of a member whose checksum was not verified: where its output
+/// ends, and what its trailer says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Member {
     pub(crate) end: usize,
@@ -676,7 +676,8 @@ pub(crate) struct GzDecoder<R, T = u8> {
     base: u64,
     /// Stop before a block that starts at this bit of the input or later.
     stop: u64,
-    /// Members that ended in the current chunk, where units are not bytes.
+    /// Do not verify checksums, but note where members ended.
+    noting: bool,
     members: Vec<Member>,
 }
 
@@ -703,8 +704,62 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
             length: 0,
             base: 0,
             stop: u64::MAX,
+            noting: false,
             members: Vec::new(),
         }
+    }
+
+    /// Start decoding `reader`, which supplies the input from the byte that
+    /// holds bit `bit`. If that is not zero, a block starts there, of a
+    /// member some way in, so that its checksum cannot be verified: the caller
+    /// is to look at [`Self::members`]. Keeps the allocations of earlier use.
+    pub(crate) fn restart(&mut self, reader: R, bit: u64) -> io::Result<()> {
+        self.reader = reader;
+        self.base = bit / 8;
+        (self.position, self.filled, self.ended) = (0, 0, false);
+        (self.bits, self.count) = (0, 0);
+        (self.floor, self.checked, self.history) = (0, 0, 0);
+        self.stop = u64::MAX;
+        self.noting = true;
+        self.members.clear();
+        self.state = State::Member;
+        if bit > 0 {
+            self.fill()?;
+            self.refill();
+            self.take((bit % 8) as u32);
+            if self.overread() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.state = State::Block;
+        }
+        Ok(())
+    }
+
+    /// Stop, with [`Step::Stop`], before the first block that starts at `bit`
+    /// or later.
+    pub(crate) fn stop_at(&mut self, bit: u64) {
+        self.stop = bit;
+    }
+
+    /// The earliest unit a match may copy: the start of the current member,
+    /// if that is in the chunk.
+    pub(crate) fn floor(&self) -> usize {
+        self.floor
+    }
+
+    /// Let matches copy from `at` on.
+    pub(crate) fn set_floor(&mut self, at: usize) {
+        self.floor = at;
+    }
+
+    /// Members that ended since the decoder was last restarted.
+    pub(crate) fn members(&self) -> &[Member] {
+        &self.members
+    }
+
+    /// Whether the reader has reported its end.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
     }
 
     /// Decode the next bytes of the stream into `chunk[WINDOW..]`, returning
@@ -745,7 +800,8 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
 
     /// Include the member's bytes decoded so far in its checksum.
     fn check(&mut self, chunk: &[T], out: usize) {
-        if let Some(bytes) = T::bytes(&chunk[self.checked..out]) {
+        if !self.noting {
+            let bytes = T::bytes(&chunk[self.checked..out]);
             self.checksum.update(bytes);
             self.length = self.length.wrapping_add(bytes.len() as u32);
         }
@@ -904,7 +960,7 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
                     let checksum = u32::from_le_bytes(trailer[..4].try_into().unwrap());
                     let length = u32::from_le_bytes(trailer[4..].try_into().unwrap());
                     self.position += 8;
-                    if T::bytes(&[]).is_none() {
+                    if self.noting {
                         self.members.push(Member {
                             end: *out,
                             checksum,
@@ -1244,6 +1300,89 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
         (self.bits, self.count, self.position, *out) = (bits, count, position, at);
         result
     }
+}
+
+/// Whether a block with a code of its own may start at bit `bit` of `bytes`:
+/// whether what is there is the header of one, with complete codes. That is
+/// true of where such a block starts, and almost never of anywhere else.
+pub(crate) fn is_block_header(bytes: &[u8], bit: usize) -> bool {
+    // The header is at most 17 + 19 * 3 + 320 * 14 bits long.
+    let mut padded = [0; 8];
+    let mut at = bit;
+    let mut peek = |at: usize| -> u64 {
+        let byte = at / 8;
+        let word: [u8; 8] = match bytes.get(byte..byte + 8) {
+            Some(word) => word.try_into().unwrap(),
+            None => {
+                padded = [0; 8];
+                let rest = bytes.get(byte..).unwrap_or(&[]);
+                padded[..rest.len()].copy_from_slice(rest);
+                padded
+            }
+        };
+        u64::from_le_bytes(word) >> (at % 8)
+    };
+    let fields = peek(at);
+    let (kind, literals) = (fields >> 1 & 3, (fields >> 3 & 31) as usize + 257);
+    let (offsets, precodes) = (
+        (fields >> 8 & 31) as usize + 1,
+        (fields >> 13 & 15) as usize + 4,
+    );
+    if kind != 2 || literals > 286 || offsets > 30 {
+        return false;
+    }
+    at += 17;
+    let mut lens = [0; 19];
+    let codes = peek(at);
+    for (index, &symbol) in PRECODE_ORDER[..precodes].iter().enumerate() {
+        lens[usize::from(symbol)] = (codes >> (3 * index) & 7) as u8;
+    }
+    at += 3 * precodes;
+    let mut precode = [0; PRECODE_ENOUGH];
+    let built = build_table(&mut precode, &lens, &PRECODE_RESULTS, PRECODE_BITS, 7, false);
+    if built.is_err() {
+        return false;
+    }
+    let mut lens = [0_u8; 288 + 32];
+    let mut index = 0;
+    while index < literals + offsets {
+        let bits = peek(at);
+        let entry = precode[(bits & low_bits(PRECODE_BITS)) as usize];
+        if entry & EXCEPTIONAL != 0 {
+            return false;
+        }
+        let used = entry & 0xff;
+        let bits = bits >> used;
+        let symbol = (entry >> 16) as u8;
+        let (value, repeat, extra) = match symbol {
+            0..=15 => (symbol, 1, 0),
+            16 if index == 0 => return false,
+            16 => (lens[index - 1], 3 + (bits & 3), 2),
+            17 => (0, 3 + (bits & 7), 3),
+            _ => (0, 11 + (bits & 127), 7),
+        };
+        at += used as usize + extra;
+        let end = index + repeat as usize;
+        if end > literals + offsets {
+            return false;
+        }
+        lens[index..end].fill(value);
+        index = end;
+    }
+    // Codes of the lengths found must use up all the codewords there are;
+    // only one of a single distance may not.
+    let space = |lens: &[u8]| -> u32 {
+        lens.iter()
+            .filter(|&&len| len > 0)
+            .map(|&len| 1 << (15 - len))
+            .sum()
+    };
+    let (litlen, distance) = (&lens[..literals], &lens[literals..literals + offsets]);
+    let used = distance.iter().filter(|&&len| len > 0).count();
+    at <= 8 * bytes.len()
+        && lens[256] != 0
+        && space(litlen) == 1 << 15
+        && (space(distance) == 1 << 15 || used == 0 || (used == 1 && space(distance) == 1 << 14))
 }
 
 enum Symbol {

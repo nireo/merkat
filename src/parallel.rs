@@ -24,6 +24,9 @@ use crate::{
 const BATCH_BASES: usize = 1024 * 1024;
 const INITIAL_BATCH_BASES: usize = 64 * 1024;
 const BYTE_UPDATE_BYTES: usize = 256 * 1024;
+/// What a thread that decompresses has in memory, with the chunks that wait
+/// for it or for the reader (see `crate::pargz`).
+const DECODER_BYTES: u64 = 24 << 20;
 
 #[derive(Default)]
 struct Batch {
@@ -972,6 +975,8 @@ pub struct ParallelCounter {
     failure: Arc<Mutex<Option<Error>>>,
     shared: Option<Arc<SharedCounts>>,
     threads: usize,
+    /// Threads that decompress gzip files, between the files read at once.
+    decoders: usize,
     k: usize,
     strand: StrandMode,
     started: Instant,
@@ -1005,14 +1010,22 @@ impl ParallelCounter {
         )
     }
 
-    /// Start workers that split input into `bins` instead of counting it.
+    /// Start workers that split input into `bins` instead of counting it, within
+    /// about `memory` bytes.
     pub(crate) fn with_bins(
         k: usize,
         strand: StrandMode,
         threads: usize,
         bins: Bins,
+        memory: u64,
     ) -> Result<Self, Error> {
-        Self::start(k, strand, threads, SharedCounts::Bins(bins))
+        let mut counter = Self::start(k, strand, threads, SharedCounts::Bins(bins))?;
+        // An eighth of the memory may hold what decoders work on.
+        let decoders = memory / 8 / DECODER_BYTES;
+        counter.decoders = usize::try_from(decoders)
+            .unwrap_or(usize::MAX)
+            .clamp(1, counter.decoders);
+        Ok(counter)
     }
 
     fn start(
@@ -1050,6 +1063,8 @@ impl ParallelCounter {
             failure,
             shared: Some(Arc::clone(&shared)),
             threads,
+            // Decoding reads takes about as long as splitting them.
+            decoders: threads.div_ceil(2).max(threads.min(2)),
             k,
             strand,
             started,
@@ -1125,6 +1140,7 @@ impl ParallelCounter {
                 warm_batches: self.input.sender.as_ref().unwrap().capacity().unwrap(),
                 k: self.k,
             },
+            decoders: self.decoders,
             _counter: std::marker::PhantomData,
         }
     }
@@ -1306,10 +1322,16 @@ impl Batcher {
 #[must_use = "finish the producer to report submission errors"]
 pub struct ParallelInput<'a> {
     batcher: Batcher,
+    decoders: usize,
     _counter: std::marker::PhantomData<&'a ParallelCounter>,
 }
 
 impl ParallelInput<'_> {
+    /// Threads that are to decompress gzip files.
+    pub(crate) fn decoders(&self) -> usize {
+        self.decoders
+    }
+
     /// Submit an independent complete record; never joins adjacent calls.
     pub fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
         self.batcher.add_record(sequence)

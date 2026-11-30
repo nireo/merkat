@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(any(unix, windows))]
+use crate::pargz;
 use crate::{Counter, ParallelInput, gzip};
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -125,28 +127,32 @@ pub struct Stream<'a, 'p> {
     started: Instant,
     last_report: Instant,
     source: Option<PathBuf>,
+    /// Threads that decompress a gzip file.
+    decoders: usize,
 }
 
 impl<'a, 'p> Stream<'a, 'p> {
     /// Create a stream that batches and counts into `counter`.
     pub fn serial(counter: &'a mut Counter) -> Self {
         let k = counter.k();
-        Self::with_sink(CountSink::Serial(SerialBuffer {
+        let sink = CountSink::Serial(SerialBuffer {
             counter,
             overlap: Vec::new(),
             ends: Vec::new(),
             record_start: 0,
             pending: 0,
             k,
-        }))
+        });
+        Self::with_sink(sink, 1)
     }
 
     /// Create a stream that feeds a [`ParallelInput`] producer.
     pub fn parallel(input: ParallelInput<'a>) -> Self {
-        Self::with_sink(CountSink::Parallel(input))
+        let decoders = input.decoders();
+        Self::with_sink(CountSink::Parallel(input), decoders)
     }
 
-    fn with_sink(counter: CountSink<'a>) -> Self {
+    fn with_sink(counter: CountSink<'a>, decoders: usize) -> Self {
         let now = Instant::now();
         Self {
             counter,
@@ -156,7 +162,14 @@ impl<'a, 'p> Stream<'a, 'p> {
             started: now,
             last_report: now,
             source: None,
+            decoders,
         }
+    }
+
+    /// Share the decompressing threads with `readers - 1` other streams.
+    fn with_readers(mut self, readers: usize) -> Self {
+        self.decoders = (self.decoders / readers).max(1);
+        self
     }
 
     /// Call `on_progress` about once per second while reading input.
@@ -182,7 +195,7 @@ impl<'a, 'p> Stream<'a, 'p> {
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         File::open(path)
-            .and_then(|file| count_reader(file, self))
+            .and_then(|file| count_file(file, path, self))
             .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
     }
 
@@ -304,7 +317,8 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for index in 0..readers.min(paths.len()) {
+        let readers = readers.min(paths.len());
+        for index in 0..readers {
             let next = &next;
             let input = &input;
             handles.push(
@@ -314,7 +328,9 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
                         let mut totals = InputStats::default();
                         while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let path = path.as_ref();
-                            let mut stream = Stream::parallel(input()).with_source(path);
+                            let mut stream = Stream::parallel(input())
+                                .with_readers(readers)
+                                .with_source(path);
                             if let Some(report) = on_progress {
                                 stream = stream.with_progress(report);
                             }
@@ -337,6 +353,38 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
         }
         Ok(totals)
     })
+}
+
+/// Count a file, decompressing it on several threads if it is large enough.
+fn count_file(file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+    // Reads of a descriptor that is shared must move it along, which those of
+    // the threads do not.
+    #[cfg(any(unix, windows))]
+    if counting.decoders > 1 && concurrent_file(path) {
+        let metadata = file.metadata()?;
+        let mut magic = [0; 2];
+        if metadata.is_file()
+            && metadata.len() >= pargz::MIN_FILE
+            && pargz::read_at(&file, &mut magic, 0)? == 2
+            && magic == [0x1f, 0x8b]
+        {
+            let decoder = pargz::ParallelDecoder::new(file, metadata.len(), counting.decoders)?;
+            let mut parts = DecodedParts {
+                decoder,
+                part: Vec::new(),
+                unread: 0..0,
+            };
+            return count(&mut parts, counting);
+        }
+        // Looking at the start of the file has moved past it.
+        #[cfg(windows)]
+        if metadata.is_file() {
+            io::Seek::rewind(&mut &file)?;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+    count_reader(file, counting)
 }
 
 fn count_reader<R: Read + Send + 'static>(
@@ -469,6 +517,42 @@ impl BufRead for DecodedChunks {
 
     fn consume(&mut self, amount: usize) {
         self.position = (self.position + amount).min(self.len);
+    }
+}
+
+/// A `BufRead` view over the output of a [`pargz::ParallelDecoder`].
+#[cfg(any(unix, windows))]
+struct DecodedParts {
+    decoder: pargz::ParallelDecoder,
+    // The current part, and which of its bytes are unread.
+    part: Vec<u8>,
+    unread: std::ops::Range<usize>,
+}
+
+#[cfg(any(unix, windows))]
+impl Read for DecodedParts {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let available = self.fill_buf()?;
+        let len = available.len().min(buffer.len());
+        buffer[..len].copy_from_slice(&available[..len]);
+        self.consume(len);
+        Ok(len)
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl BufRead for DecodedParts {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.unread.is_empty() {
+            self.decoder.recycle(std::mem::take(&mut self.part));
+            self.unread = 0..0;
+            (self.part, self.unread) = self.decoder.next_part()?;
+        }
+        Ok(&self.part[self.unread.clone()])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.unread.start = (self.unread.start + amount).min(self.unread.end);
     }
 }
 

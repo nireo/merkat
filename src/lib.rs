@@ -9,6 +9,8 @@ mod disk;
 mod gzip;
 pub mod input;
 mod parallel;
+#[cfg(any(unix, windows))]
+mod pargz;
 mod query;
 mod sortcount;
 mod sorted;

@@ -129,31 +129,7 @@ impl Spill {
     /// so that a later [`Spill::read`] of them need not wait for the disk.
     /// Only a hint: failures are ignored, and some systems ignore it.
     pub(crate) fn advise(&self, offset: u64, len: u32) {
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::fd::AsRawFd;
-            let advice = libc::radvisory {
-                ra_offset: offset as libc::off_t,
-                ra_count: len as libc::c_int,
-            };
-            // SAFETY: F_RDADVISE reads the struct and nothing else.
-            unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_RDADVISE, &advice) };
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: a plain advisory call on an open descriptor.
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    offset as libc::off_t,
-                    libc::off_t::from(len),
-                    libc::POSIX_FADV_WILLNEED,
-                )
-            };
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let _ = (offset, len);
+        advise(&self.file, offset, len);
     }
 
     pub(crate) fn read(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
@@ -176,6 +152,37 @@ impl Drop for Spill {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Ask the OS to start reading `len` bytes at `offset` into its cache, so
+/// that reading them later need not wait for the disk. Only a hint: failures
+/// are ignored, and some systems ignore it.
+pub(crate) fn advise(file: &File, offset: u64, len: u32) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let advice = libc::radvisory {
+            ra_offset: offset as libc::off_t,
+            ra_count: len as libc::c_int,
+        };
+        // SAFETY: F_RDADVISE reads the struct and nothing else.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &advice) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain advisory call on an open descriptor.
+        unsafe {
+            libc::posix_fadvise(
+                file.as_raw_fd(),
+                offset as libc::off_t,
+                libc::off_t::from(len),
+                libc::POSIX_FADV_WILLNEED,
+            )
+        };
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (file, offset, len);
 }
 
 /// One block of super-k-mer records, backed by [`Buckets`] so large blocks
@@ -662,7 +669,7 @@ impl DiskCounter {
             failure: Arc::clone(&failure),
         };
         Ok(Self {
-            parallel: ParallelCounter::with_bins(k, strand, threads, bins)
+            parallel: ParallelCounter::with_bins(k, strand, threads, bins, memory)
                 .map_err(io::Error::other)?,
             failure,
             memory,
