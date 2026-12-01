@@ -11,6 +11,7 @@ mod dump;
 mod gzip;
 mod histogram;
 pub mod input;
+mod lookup;
 mod memory;
 mod parallel;
 #[cfg(any(unix, windows))]
@@ -31,6 +32,7 @@ pub use dump::Dump;
 pub use histogram::Histogram;
 use histogram::Tally;
 pub use input::InputStats;
+pub use lookup::Database;
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};

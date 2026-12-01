@@ -1032,3 +1032,58 @@ fn outputs_must_differ_and_not_be_inputs() {
     #[cfg(unix)]
     assert!(output.status.success());
 }
+
+#[test]
+fn queries_find_kmers_without_loading_the_database() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(400, 170));
+    let database = temp.0.join("counts.kbolt");
+    let database = database.to_str().unwrap();
+    for k in ["4", "21", "32", "40", "130"] {
+        let counts = table(&run(&["count", "-k", k, &input], b""));
+        let count = ["count", "-k", k, "--format", "binary", "-o", database, &input];
+        assert!(run(&count, b"").status.success());
+        // What the database says itself, and k-mers it does not have.
+        let mut expected = run(&["dump", database], b"").stdout;
+        let absent = "ACGT".repeat(40)[..k.parse().unwrap()].to_owned();
+        let found = counts.get(&absent).copied().unwrap_or(0);
+        expected.extend_from_slice(format!("{absent}\t{found}\n").as_bytes());
+        let list = temp.file("list", &expected);
+        for threads in ["1", "3"] {
+            let args = ["query", "-t", threads, "-m", "64M", database];
+            assert!(run(&args, &expected).stdout == expected, "k={k}");
+            assert!(run(&[&args[..], &["-f", &list]].concat(), b"").stdout == expected);
+        }
+        let output = temp.0.join("found.tsv");
+        let output = output.to_str().unwrap();
+        assert!(run(&["query", database, "-f", &list, "-o", output], b"").status.success());
+        assert!(fs::read(output).unwrap() == expected);
+        let some: Vec<&str> = counts.keys().take(20).map(String::as_str).collect();
+        let found = run(&[&["query", database][..], &some].concat(), b"");
+        let rows: Vec<_> = some.iter().map(|&kmer| (kmer.to_owned(), counts[kmer])).collect();
+        assert_eq!(self::rows(&found), rows);
+        // Nothing, and what is no k-mer.
+        let none = run(&["query", database], b"");
+        assert!(none.status.success() && none.stdout.is_empty());
+        let error = |args: &[&str], input: &[u8]| {
+            let output = run(args, input);
+            assert!(!output.status.success() && output.stdout.is_empty(), "{args:?}");
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let expects = format!("expected a k-mer of length {k}");
+        assert!(error(&["query", database, "ACG"], b"").contains(&expects));
+        let lines = format!("{absent}\nAC\n");
+        let message = error(&["query", database], lines.as_bytes());
+        assert!(message.contains(&format!("line 2: {expects}")), "{message}");
+        assert!(error(&["query", database, "-f", "/nonexistent"], b"").contains("/nonexistent"));
+        assert!(error(&["query", "/nonexistent", &absent], b"").contains("/nonexistent"));
+        assert!(error(&["query", &input, &absent], b"").contains("expected a kbolt database"));
+        assert!(error(&["query", "-", &absent], b"").contains("in a file"));
+        // Neither the database nor the list is written over.
+        for path in [database, &list] {
+            let before = fs::read(path).unwrap();
+            error(&["query", database, "-f", &list, "-o", path], b"");
+            assert!(fs::read(path).unwrap() == before);
+        }
+    }
+}

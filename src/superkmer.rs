@@ -88,6 +88,94 @@ const fn unmix(mut x: u32) -> u32 {
     x ^ (x >> 16)
 }
 
+/// The length of the minimizers of k-mers.
+#[inline(always)]
+const fn minimizer(k: usize) -> usize {
+    if k >= 2 * MINIMIZER {
+        MINIMIZER
+    } else {
+        k.div_ceil(2)
+    }
+}
+
+/// Vectors of four m-mers that those of any k-mer fit in.
+const VECTORS: usize = MAX_WINDOW.div_ceil(4);
+
+/// Finds the bins of k-mers, one at a time.
+///
+/// What differs between lengths of k-mers is which bytes to take the m-mers
+/// from, and is prepared. An m-mer starts at one of four places in a byte, so
+/// the k-mer is shifted to each, and m-mer `i`, numbered from the end, is the
+/// word from byte `i / 4` on of the one shifted by `2 (i % 4)`.
+#[repr(align(16))]
+#[derive(Clone)]
+pub(crate) struct Minimizers {
+    /// For every four m-mers: the bytes they are in, of the four shifted
+    /// k-mers; the bytes their reverse complements are in, of the four shifted
+    /// reverse complements; and ones where there is no m-mer.
+    forward: [[u8; 16]; VECTORS],
+    backward: [[u8; 16]; VECTORS],
+    past: [[u32; 4]; VECTORS],
+    mask: u32,
+    /// How many m-mers there are.
+    #[cfg(any(test, not(target_arch = "aarch64")))]
+    window: usize,
+}
+
+impl Minimizers {
+    /// For `k` from 1 to 32.
+    pub(crate) fn new(k: usize) -> Self {
+        let m = minimizer(k);
+        let window = k - m + 1;
+        let mut this = Self {
+            forward: [[0xff; 16]; VECTORS],
+            backward: [[0xff; 16]; VECTORS],
+            past: [[u32::MAX; 4]; VECTORS],
+            mask: u32::MAX >> (32 - 2 * m),
+            #[cfg(any(test, not(target_arch = "aarch64")))]
+            window,
+        };
+        for number in 0..window {
+            let (vector, lane) = (number / 4, number % 4);
+            this.past[vector][lane] = 0;
+            // The reverse complement of an m-mer is as far from one end as the
+            // m-mer is from the other.
+            let other = window - 1 - number;
+            for (bytes, number) in [(&mut this.forward, number), (&mut this.backward, other)] {
+                for byte in (0..4).filter(|byte| number / 4 + byte < 8) {
+                    bytes[vector][4 * lane + byte] = (8 * (number % 4) + number / 4 + byte) as u8;
+                }
+            }
+        }
+        this
+    }
+
+    /// The bin of a k-mer, the first base most significant, whose reverse
+    /// complement is given as well.
+    #[inline(always)]
+    pub(crate) fn bin(&self, kmer: u64, reverse: u64) -> usize {
+        #[cfg(target_arch = "aarch64")]
+        let least = neon::least_hash(self, kmer, reverse);
+        #[cfg(not(target_arch = "aarch64"))]
+        let least = self.least_hash(kmer, reverse);
+        (least >> 1) as usize & (BINS - 1)
+    }
+
+    /// The smallest hash of the canonical m-mers of a k-mer.
+    #[cfg(any(test, not(target_arch = "aarch64")))]
+    #[inline(always)]
+    fn least_hash(&self, kmer: u64, reverse: u64) -> u32 {
+        let window = self.window;
+        let mut hashes = [u32::MAX; MAX_WINDOW];
+        for (index, hash) in hashes[..window].iter_mut().enumerate() {
+            let forward = (kmer >> (2 * (window - 1 - index))) as u32 & self.mask;
+            let backward = (reverse >> (2 * index)) as u32 & self.mask;
+            *hash = mix(forward.min(backward) ^ SEED);
+        }
+        hashes.iter().fold(u32::MAX, |least, &hash| least.min(hash))
+    }
+}
+
 /// How sequence is cut: the k-mer length, and whether both strands count as
 /// one.
 #[derive(Clone, Copy, Debug)]
@@ -179,11 +267,7 @@ impl Cutter {
         assert!((1..=32).contains(&k));
         Self {
             k,
-            minimizer: if k >= 2 * MINIMIZER {
-                MINIMIZER
-            } else {
-                k.div_ceil(2)
-            },
+            minimizer: minimizer(k),
             canonical,
             #[cfg(target_arch = "x86_64")]
             avx2: std::arch::is_x86_feature_detected!("avx2")
@@ -373,6 +457,41 @@ unsafe fn store_ends(mut mask: u64, base: usize, ends: *mut u16) -> usize {
 mod neon {
     use super::*;
     use core::arch::aarch64::*;
+
+    /// As [`Minimizers::least_hash`].
+    #[inline(always)]
+    pub(super) fn least_hash(shape: &Minimizers, kmer: u64, reverse: u64) -> u32 {
+        // SAFETY: NEON is mandatory on aarch64, and nothing is loaded but
+        // the arrays of the shape.
+        unsafe {
+            let shifted = |kmer: u64| {
+                let pair = |first: u64, second: u64| {
+                    vreinterpretq_u8_u64(vcombine_u64(vcreate_u64(first), vcreate_u64(second)))
+                };
+                uint8x16x2_t(pair(kmer, kmer >> 2), pair(kmer >> 4, kmer >> 6))
+            };
+            let (kmer, reverse) = (shifted(kmer), shifted(reverse));
+            let mask = vdupq_n_u32(shape.mask);
+            let mut least = vdupq_n_u32(u32::MAX);
+            for vector in 0..VECTORS {
+                let mmers = |from: uint8x16x2_t, bytes: &[u8; 16]| {
+                    let words = vqtbl2q_u8(from, vld1q_u8(bytes.as_ptr()));
+                    vandq_u32(vreinterpretq_u32_u8(words), mask)
+                };
+                let forward = mmers(kmer, &shape.forward[vector]);
+                let backward = mmers(reverse, &shape.backward[vector]);
+                let x = veorq_u32(vminq_u32(forward, backward), vdupq_n_u32(SEED));
+                let x = veorq_u32(x, vshrq_n_u32::<16>(x));
+                let x = vmulq_n_u32(x, C1);
+                let x = veorq_u32(x, vshrq_n_u32::<15>(x));
+                let x = vmulq_n_u32(x, C2);
+                let x = veorq_u32(x, vshrq_n_u32::<16>(x));
+                let past = vld1q_u32(shape.past[vector].as_ptr());
+                least = vminq_u32(least, vorrq_u32(x, past));
+            }
+            vminvq_u32(least)
+        }
+    }
 
     /// # Safety
     /// `bases` must be at most `BLOCK` long.
@@ -929,6 +1048,31 @@ mod tests {
         };
         let least = kmer.windows(m).map(value).min().unwrap();
         (least >> 1) as usize & (BINS - 1)
+    }
+
+    #[test]
+    fn the_bin_of_a_kmer_is_that_of_its_records() {
+        for k in 1..=32 {
+            let m = minimizer(k);
+            for seed in 0..60 {
+                let codes: Vec<u8> = sequence(k, 0, 1000 * k as u64 + seed)
+                    .iter()
+                    .map(|&base| crate::DNA_BASES[usize::from(base)])
+                    .collect();
+                let kmer = codes
+                    .iter()
+                    .fold(0, |kmer, &code| kmer << 2 | u64::from(code));
+                let reverse = crate::query::revcomp64(kmer, k);
+                let minimizers = Minimizers::new(k);
+                assert_eq!(minimizers.bin(kmer, reverse), bin_of(&codes, m), "k={k}");
+                assert_eq!(minimizers.bin(reverse, kmer), bin_of(&codes, m), "k={k}");
+                #[cfg(target_arch = "aarch64")]
+                assert_eq!(
+                    neon::least_hash(&minimizers, kmer, reverse),
+                    minimizers.least_hash(kmer, reverse)
+                );
+            }
+        }
     }
 
     #[test]

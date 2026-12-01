@@ -177,13 +177,7 @@ pub(crate) fn push_mixed_rows(
 /// `decode` is given where to write the key's `k` bases, and must write all of
 /// them and nothing else.
 #[inline(always)]
-unsafe fn push_row_with(
-    k: usize,
-    count: u64,
-    output: &mut Output<'_>,
-    decode: impl FnOnce(*mut u8),
-) -> io::Result<()> {
-    let buffer = output.buffer();
+unsafe fn push_row_with(k: usize, count: u64, buffer: &mut Vec<u8>, decode: impl FnOnce(*mut u8)) {
     let start = buffer.len();
     buffer.reserve(k + MAX_SUFFIX);
     // SAFETY: there is room for the bases and the longest suffix, and all
@@ -194,17 +188,23 @@ unsafe fn push_row_with(
         let length = push_suffix(at.add(k), count);
         buffer.set_len(start + k + length);
     }
-    output.added()
 }
 
 /// Append the row of a key in ASCII.
 #[inline(always)]
 pub(crate) fn push_row(key: &[u8], count: u64, output: &mut Output<'_>) -> io::Result<()> {
+    push_row_bytes(key, count, output.buffer());
+    output.added()
+}
+
+/// Append the row of a key in ASCII to some bytes.
+#[inline(always)]
+pub(crate) fn push_row_bytes(key: &[u8], count: u64, buffer: &mut Vec<u8>) {
     // SAFETY: exactly the key is written.
     unsafe {
-        push_row_with(key.len(), count, output, |at| {
+        push_row_with(key.len(), count, buffer, |at| {
             std::ptr::copy_nonoverlapping(key.as_ptr(), at, key.len());
-        })
+        });
     }
 }
 
@@ -219,7 +219,8 @@ pub(crate) fn push_wide_row<H: HighKey>(
 ) -> io::Result<()> {
     assert!(H::holds(k));
     // SAFETY: `write_dna` writes the bases of a key that has that many.
-    unsafe { push_row_with(k, count, output, |at| hi.write_dna(lo, k, at)) }
+    unsafe { push_row_with(k, count, output.buffer(), |at| hi.write_dna(lo, k, at)) };
+    output.added()
 }
 
 /// Messages from an encoder: a chunk, the end of a piece (`None`), or the

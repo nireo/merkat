@@ -9,6 +9,7 @@ crc32fast = "1.5"
 crossbeam-channel = "0.5"
 foldhash = "0.2.0"
 memchr = "2.8"
+memmap2 = "0.9.12"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

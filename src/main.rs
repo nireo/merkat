@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kbolt::database::{DatabaseInfo, Summary};
 use kbolt::input::{self, InputStats, Progress};
 use kbolt::{
-    CountFilter, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput, StrandMode,
+    CountFilter, Database, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput, StrandMode,
 };
 use output::OutputFile;
 
@@ -33,6 +33,9 @@ enum Command {
     Count(CountArgs),
     /// Write a kbolt database as TSV; errors may leave partial output
     Dump(DumpArgs),
+    /// Write the counts of some k-mers in a kbolt database, which is neither
+    /// loaded nor has to fit in memory
+    Query(QueryArgs),
     /// Write how many k-mers of a kbolt database were seen how many times
     Histogram(HistogramArgs),
 }
@@ -158,6 +161,30 @@ struct DumpArgs {
 }
 
 #[derive(Args)]
+struct QueryArgs {
+    /// Database file
+    database: PathBuf,
+    /// K-mers to look up [default: those of --file]
+    #[arg(value_name = "KMER")]
+    kmers: Vec<String>,
+    /// File with a k-mer at the start of every line; '-' means stdin
+    #[arg(short, long, default_value = "-", conflicts_with = "kmers")]
+    file: PathBuf,
+    /// TSV output file, with a count of 0 for k-mers that are not in the
+    /// database; '-' means stdout
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    /// Threads [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
+    /// Look up as many k-mers at a time as about this much memory is enough
+    /// for. More is faster if the database does not fit in memory
+    #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size, default_value = "1G")]
+    memory: u64,
+}
+
+#[derive(Args)]
 struct HistogramArgs {
     /// Database file; '-' means stdin
     #[arg(default_value = "-")]
@@ -258,6 +285,7 @@ fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
         Command::Count(args) => count(args),
         Command::Dump(args) => dump(args),
+        Command::Query(args) => query(args),
         Command::Histogram(args) => histogram(args),
     }
 }
@@ -313,21 +341,21 @@ fn about(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
     move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-/// A database that can be read in any order, or only from start to end.
-enum Database {
+/// A file that can be read in any order, or only from start to end.
+enum Source {
     File(File),
     Stream(Box<dyn Read + Send>),
 }
 
-fn open_database(path: &Path) -> io::Result<Database> {
+fn open(path: &Path) -> io::Result<Source> {
     if is_stdio(path) {
-        return Ok(Database::Stream(Box::new(io::stdin())));
+        return Ok(Source::Stream(Box::new(io::stdin())));
     }
     let file = File::open(path).map_err(about(path))?;
     Ok(if file.metadata().map_err(about(path))?.is_file() {
-        Database::File(file)
+        Source::File(file)
     } else {
-        Database::Stream(Box::new(file))
+        Source::Stream(Box::new(file))
     })
 }
 
@@ -339,11 +367,50 @@ fn dump(args: DumpArgs) -> io::Result<()> {
         .memory(args.resources.memory())
         .directory(args.resources.directory());
     let mut writer = LazyOutput::new(&args.output);
-    let written = match open_database(&args.input)? {
-        Database::File(file) => dump.write_file_tsv(&file, &mut writer),
-        Database::Stream(reader) => dump.write_tsv(reader, &mut writer),
+    let written = match open(&args.input)? {
+        Source::File(file) => dump.write_file_tsv(&file, &mut writer),
+        Source::Stream(reader) => dump.write_tsv(reader, &mut writer),
     };
     written.map_err(about(&args.input))?;
+    writer.flush()
+}
+
+fn query(args: QueryArgs) -> io::Result<()> {
+    let mut inputs = vec![args.database.clone()];
+    if args.kmers.is_empty() {
+        inputs.push(args.file.clone());
+    }
+    check_outputs(&inputs, &[&args.output])?;
+    let Source::File(database) = open(&args.database)? else {
+        let error = io::Error::other("k-mers can only be looked up in a file");
+        return Err(about(&args.database)(error));
+    };
+    let database = Database::of_file(database)
+        .map_err(about(&args.database))?
+        .with_threads(args.threads);
+    let mut writer = LazyOutput::new(&args.output);
+    if args.kmers.is_empty() {
+        let kmers: Box<dyn Read + Send> = match open(&args.file)? {
+            Source::File(file) => Box::new(file),
+            Source::Stream(reader) => reader,
+        };
+        database.write_counts(kmers, &mut writer, args.memory)?;
+    } else {
+        let (k, wrong) = (database.k(), |kmer: &&String| kmer.len() != database.k());
+        if let Some(kmer) = args.kmers.iter().find(wrong) {
+            return Err(io::Error::other(format!(
+                "{kmer}: expected a k-mer of length {k}"
+            )));
+        }
+        let counts = database.get_many(args.kmers.iter().map(|kmer| kmer.as_bytes()));
+        for (kmer, count) in args
+            .kmers
+            .iter()
+            .zip(counts.map_err(about(&args.database))?)
+        {
+            writeln!(writer, "{kmer}\t{count}")?;
+        }
+    }
     writer.flush()
 }
 
@@ -379,9 +446,9 @@ impl Write for LazyOutput<'_> {
 
 fn histogram(args: HistogramArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
-    let info = match open_database(&args.input)? {
-        Database::File(mut file) => DatabaseInfo::read(&mut file),
-        Database::Stream(reader) => DatabaseInfo::read_through(reader),
+    let info = match open(&args.input)? {
+        Source::File(mut file) => DatabaseInfo::read(&mut file),
+        Source::Stream(reader) => DatabaseInfo::read_through(reader),
     };
     let Summary {
         filter, histogram, ..

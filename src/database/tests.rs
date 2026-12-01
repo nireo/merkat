@@ -6,7 +6,7 @@ use crate::histogram::Tally;
 use crate::sink::Output;
 use crate::superkmer::BINS;
 use crate::table_wide::mix_lo;
-use crate::Counter;
+use crate::{Counter, Database};
 
 fn header(k: usize, canonical: bool, binning: Binning, bins: usize) -> DatabaseHeader {
     let strand = if canonical {
@@ -738,4 +738,11 @@ fn whole_keys_are_packed_and_unpacked() {
         unpack_bases(&packed[1..], &mut unpacked);
         assert_eq!(unpacked, bases);
     }
+}
+
+/// A database that may be looked things up in, of these bytes.
+pub(crate) fn opened(bytes: &[u8]) -> io::Result<Database> {
+    let file = crate::disk::TemporaryFile::create(&std::env::temp_dir())?;
+    (&*file).write_all(bytes)?;
+    Database::of_file(file.try_clone()?)
 }
