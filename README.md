@@ -71,19 +71,31 @@ All four tools report identical counts on these inputs.
 cargo install --path .
 
 kbolt count -k 31 reads.fastq.gz > counts.tsv
-kbolt count -k 31 -t 8 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
-kbolt count -k 31 -t 8 --format binary reads.fastq.gz -o counts.kbolt
-kbolt count -k 31 -t 8 --memory 4G reads.fastq.gz -o counts.tsv
-kbolt dump counts.kbolt > counts.tsv
+kbolt count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
+kbolt count -k 31 --format binary @samples.txt -o counts.kbolt
+kbolt count -k 31 --memory 4G -t 8 reads.fastq.gz -o counts.tsv
+kbolt count -k 21 --histogram reads.hist reads.fastq.gz
+kbolt dump --min-count 2 --sorted counts.kbolt > counts.tsv
+kbolt histogram counts.kbolt > counts.hist
 ```
 
 - Output is `KMER<TAB>COUNT` per line, in no particular order.
 - Reverse complements are combined by default; `--forward` counts each strand
   separately.
 - Format and compression are detected from the content. With no input files,
-  kbolt reads stdin.
-- `-t N` sets the number of counting threads. `--progress` and `--timings`
-  report on stderr.
+  kbolt reads stdin. An input `@FILE` stands for the files that FILE lists, one
+  per line.
+- `--min-count` and `--max-count` leave k-mers out of the output by how often
+  they were seen, and `--sorted` writes them in alphabetical order, in `count`
+  and in `dump` alike.
+- `--histogram FILE` writes how many k-mers were seen how many times, as
+  `COUNT<TAB>KMERS` rows, which GenomeScope reads. It is of all k-mers, also of
+  those the limits leave out. Without `--output` no k-mers are written. A
+  database (`--format binary`) holds its histogram, so `kbolt histogram` takes
+  no time; `--all` includes what was left out.
+- All cores are used unless `-t N` sets the number of counting threads.
+  `--progress` and `--timings` report on stderr, and `--summary FILE` writes
+  what was counted as JSON.
 - For k ≤ 32, `--memory SIZE` limits memory to about that much; the default is
   three quarters of the machine's (or of its container's or batch job's). The
   input is first split into bins, kept in memory up to half the limit and
@@ -117,7 +129,9 @@ normal `Counter`. `DiskCounter` takes input the same way but counts on disk
 within a memory limit and writes its result straight to a file. All three also
 support `add_file`, `add_files`, and `add_reader` for streaming plain or gzipped
 FASTA/FASTQ input, and `Counter` supports `get`, `get_many`, `histogram`,
-`top_k`, and filtered/packed export.
+`top_k`, and filtered/packed export. `Dump` exports a database on several
+threads, and `DatabaseInfo` reads what it holds, with its histogram, from the
+header and footer. The format is described in `src/database.rs`.
 
 ## Python and R bindings
 
@@ -231,6 +245,14 @@ bulk, one table at a time, so each table is pulled into the CPU cache once and
 updated there instead of missing the cache on every k-mer. Tables grow in small
 steps and are returned to the OS when outgrown, which keeps memory close to what
 the k-mers need. Beyond that, ordinary hash maps are used.
+
+A database holds k-mers in blocks of 256, in order of their hashes. Of a hash,
+the low bits are stored as they are and the rest in unary (an Elias-Fano code),
+which takes about two bits more than the logarithm of the gap between hashes; a
+count of one takes a bit, and others as many as suit the block. Encoding has no
+branches that depend on the data and adds up the histogram as it goes. Sections
+of blocks have checksums and do not depend on each other, so that a database
+is decoded on as many threads as there are.
 
 Gzip input is inflated by a decoder of its own (`src/gzip.rs`). Compressed reads
 are mostly short matches, so one table lookup gives up to three literals and the

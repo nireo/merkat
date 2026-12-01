@@ -12,7 +12,8 @@ counts is the ratio between two runs of the same round, of which the median is
 reported with the range that 95% of resampled medians fall in. A difference
 whose range includes 1 has not been shown.
 
-`{out}` stands for an output file, which is removed after every run. A case
+`{out}` stands for an output file, in a case or in a build, which is removed
+after every run. A case
 whose name ends in `!` is preceded by reading its inputs, so that they are in
 the system's cache however large the outputs are. `{bin}` in a case, or a
 build given as a whole command with `{args}`, can be used to compare different
@@ -100,7 +101,7 @@ def main():
         text = cases[case].replace("{out}", str(args.out))
         target = builds[build]
         if "{args}" in target:
-            return shlex.split(target.replace("{args}", text))
+            return shlex.split(target.replace("{args}", text).replace("{out}", str(args.out)))
         if "{bin}" in text:
             return shlex.split(text.replace("{bin}", str(Path(target).resolve())))
         return [str(Path(target).resolve()), *shlex.split(text)]
