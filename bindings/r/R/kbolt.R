@@ -233,7 +233,7 @@ kbolt_count_files_histogram <- function(
   )))
 }
 
-#' Vectorized lookup of k-mer counts
+#' Vectorized lookup of k-mer counts, in a counter or an open database
 #' @export
 kbolt_get <- function(counter, kmers) {
   kmers <- .check_character_vec(kmers, "kmers")
@@ -317,17 +317,29 @@ kbolt_read_binary <- function(path) {
   .unwrap(.Call(wrap__rust_kbolt_read_binary, path))
 }
 
-#' Open a .kbolt binary database for O(k)-memory streaming reads
+#' Open a .kbolt binary database to look k-mers up in
+#'
+#' The database is not loaded, so it may be larger than memory.
 #' @export
-kbolt_open_database <- function(path) {
+kbolt_open_database <- function(path, threads = 1) {
   path <- path.expand(.check_scalar_string(path, "path"))
-  .unwrap(.Call(wrap__rust_kbolt_open_database, path))
+  threads <- .check_scalar_numeric(threads, "threads")
+  .unwrap(.Call(wrap__rust_kbolt_open_database, path, threads))
 }
 
-#' Read metadata header from an open kbolt_database
+#' What a kbolt_database holds: k, strands, and how many k-mers of which counts
 #' @export
 kbolt_database_header <- function(db) {
   .unwrap(.Call(wrap__rust_kbolt_database_header, db))
+}
+
+#' The counts of all k-mers of a sequence, from its first on
+#'
+#' K-mers with other bases than A, C, G and T have a count of 0.
+#' @export
+kbolt_database_counts_along <- function(db, sequence) {
+  sequence <- .check_scalar_string(sequence, "sequence")
+  .unwrap(.Call(wrap__rust_kbolt_database_counts_along, db, sequence))
 }
 
 #' The k-mer count spectrum a kbolt_database has stored, as a data.frame
@@ -340,22 +352,41 @@ kbolt_database_histogram <- function(db, all_counted = FALSE) {
   .as_df(.unwrap(.Call(wrap__rust_kbolt_database_histogram, db, all_counted)))
 }
 
-#' Read up to n entries from a kbolt_database as a data.frame
+#' Read the next n entries of a kbolt_database, or fewer at its end, as a
+#' data.frame
 #' @export
 kbolt_database_read <- function(db, n = 100000) {
   n <- .check_scalar_numeric(n, "n")
   .as_df(.unwrap(.Call(wrap__rust_kbolt_database_read, db, n)))
 }
 
-#' Stream remaining entries of a kbolt_database directly to a TSV file
+#' Have kbolt_database_read start from the first entry again
 #' @export
-kbolt_database_write_tsv <- function(db, path) {
+kbolt_database_rewind <- function(db) {
+  .unwrap(.Call(wrap__rust_kbolt_database_rewind, db))
+  invisible(db)
+}
+
+#' Write the k-mers of a kbolt_database within limits on their counts to a TSV
+#' file, in alphabetical order if `sorted`
+#' @export
+kbolt_database_write_tsv <- function(db, path, min_count = 1, max_count = NULL, sorted = FALSE) {
   path <- path.expand(.check_scalar_string(path, "path"))
-  .unwrap(.Call(wrap__rust_kbolt_database_write_tsv, db, path))
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  max_count <- .check_optional_numeric(max_count, "max_count")
+  sorted <- .check_scalar_logical(sorted, "sorted")
+  .unwrap(.Call(wrap__rust_kbolt_database_write_tsv, db, path, min_count, max_count, sorted))
   invisible(path)
 }
 
-#' Close a kbolt_database reader
+#' Verify the checksums of a kbolt_database, which takes reading all of it
+#' @export
+kbolt_database_verify <- function(db) {
+  .unwrap(.Call(wrap__rust_kbolt_database_verify, db))
+  invisible(db)
+}
+
+#' Close a kbolt_database
 #' @export
 kbolt_database_close <- function(db) {
   .unwrap(.Call(wrap__rust_kbolt_database_close, db))
@@ -363,15 +394,27 @@ kbolt_database_close <- function(db) {
 }
 
 #' @export
+`[.kbolt_database` <- function(x, i) {
+  kbolt_get(x, i)
+}
+
+#' @export
+length.kbolt_database <- function(x) {
+  kbolt_database_header(x)$entries
+}
+
+#' @export
 print.kbolt_database <- function(x, ...) {
-  h <- kbolt_database_header(x)
-  cat(sprintf(
-    "<kbolt_database: k=%d, canonical=%s, entries=%.0f, order='%s', state='%s'>\n",
-    h$k,
-    if (h$canonical) "TRUE" else "FALSE",
-    h$entries,
-    h$order,
-    if (h$open) "open" else "closed"
-  ))
+  if (.unwrap(.Call(wrap__rust_kbolt_database_is_open, x))) {
+    h <- kbolt_database_header(x)
+    cat(sprintf(
+      "<kbolt_database: k=%d, canonical=%s, entries=%.0f>\n",
+      h$k,
+      if (h$canonical) "TRUE" else "FALSE",
+      h$entries
+    ))
+  } else {
+    cat("<kbolt_database: closed>\n")
+  }
   invisible(x)
 }

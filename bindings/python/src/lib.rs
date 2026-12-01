@@ -1,11 +1,13 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Seek, Write};
+use std::io::{BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use kbolt::database::{DatabaseInfo, DatabaseReader, KeyOrder};
+use kbolt::database::{DatabaseReader, Positioned};
 use kbolt::input::{self, Progress};
-use kbolt::{CountFilter, Counter, DiskCounter, InputStats, ParallelCounter, StrandMode};
+use kbolt::{
+    CountFilter, Counter, Database, DiskCounter, Dump, InputStats, ParallelCounter, StrandMode,
+};
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
     PyMemoryError, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
@@ -326,14 +328,6 @@ fn parse_memory_size(value: &Bound<'_, PyAny>) -> PyResult<u64> {
     ))
 }
 
-fn key_order_name(order: KeyOrder) -> &'static str {
-    match order {
-        KeyOrder::Unordered => "unordered",
-        KeyOrder::Hash => "hash",
-        KeyOrder::Kmer => "kmer",
-    }
-}
-
 fn py_bool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
 }
@@ -408,136 +402,353 @@ impl PyInputStats {
     }
 }
 
-/// Metadata header of a `.kbolt` binary count database.
-#[pyclass(name = "DatabaseHeader", module = "kbolt", frozen, eq, hash, get_all)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PyDatabaseHeader {
-    k: usize,
-    canonical: bool,
-    entries: u64,
-    order: String,
-    ascending: bool,
+/// The bytes of `counts`, as native-endian `uint64`.
+fn counts_buffer<'py>(
+    py: Python<'py>,
+    counts: PyResult<Vec<u64>>,
+) -> PyResult<Bound<'py, PyByteArray>> {
+    let counts = counts?;
+    let length = counts
+        .len()
+        .checked_mul(8)
+        .ok_or_else(|| PyMemoryError::new_err("query result buffer size overflow"))?;
+    PyByteArray::new_with(py, length, |bytes| {
+        for (bytes, count) in bytes.chunks_exact_mut(8).zip(counts) {
+            bytes.copy_from_slice(&count.to_ne_bytes());
+        }
+        Ok(())
+    })
 }
 
-impl From<&DatabaseInfo> for PyDatabaseHeader {
-    fn from(info: &DatabaseInfo) -> Self {
-        let header = info.header;
-        Self {
-            k: header.k,
-            canonical: header.strand == StrandMode::Canonical,
-            entries: info.summary.entries,
-            order: key_order_name(header.order).to_owned(),
-            ascending: header.ascending,
+/// The k-mers of an iterable, one after the other, and where each ends.
+fn extract_kmers(
+    py: Python<'_>,
+    kmers: &Bound<'_, PyAny>,
+    batch: usize,
+    mut look_up: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
+) -> PyResult<()> {
+    reject_single_sequence(kmers, "get_many()")?;
+    let (mut bytes, mut ends) = (Vec::new(), Vec::new());
+    for (index, item) in kmers.try_iter()?.enumerate() {
+        if index.is_multiple_of(SIGNAL_CHECK_STRIDE) {
+            py.check_signals()?;
+        }
+        let item = item?;
+        bytes.extend_from_slice(extract_seq_bytes(&item)?.as_slice());
+        ends.push(bytes.len());
+        if ends.len() >= batch {
+            look_up(&bytes, &ends)?;
+            bytes.clear();
+            ends.clear();
         }
     }
+    if !ends.is_empty() {
+        look_up(&bytes, &ends)?;
+    }
+    Ok(())
 }
 
-#[pymethods]
-impl PyDatabaseHeader {
-    fn __repr__(&self) -> String {
-        format!(
-            "DatabaseHeader(k={}, canonical={}, entries={}, order='{}', ascending={})",
-            self.k,
-            py_bool(self.canonical),
-            self.entries,
-            self.order,
-            py_bool(self.ascending)
-        )
+/// What lies between the `ends` in `bytes`.
+fn pieces<'a>(bytes: &'a [u8], ends: &'a [usize]) -> impl Iterator<Item = &'a [u8]> {
+    let mut start = 0;
+    ends.iter().map(move |&end| {
+        let piece = &bytes[start..end];
+        start = end;
+        piece
+    })
+}
+
+/// A `.kbolt` database that k-mers are looked up in without loading it, so it
+/// may be larger than memory. Can be used by several Python threads at a time.
+#[pyclass(name = "Database", module = "kbolt", frozen)]
+struct PyDatabase {
+    inner: Mutex<Option<Arc<Database>>>,
+    path: PathBuf,
+    threads: usize,
+}
+
+impl PyDatabase {
+    fn get_open(&self) -> PyResult<Arc<Database>> {
+        let inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
+        inner
+            .clone()
+            .ok_or_else(|| PyValueError::new_err("database is closed"))
+    }
+
+    fn count(&self, kmer: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let bytes = extract_seq_bytes(kmer)?;
+        self.get_open()?.get(bytes.as_slice()).map_err(map_io_error)
+    }
+
+    fn get_open_packed(&self) -> PyResult<Arc<Database>> {
+        let database = self.get_open()?;
+        if database.k() > 32 {
+            return Err(PyValueError::new_err("packed queries require k <= 32"));
+        }
+        Ok(database)
+    }
+
+    fn many_packed(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        let database = self.get_open_packed()?;
+        let keys = extract_packed_keys(keys)?;
+        py.detach(|| database.get_packed_many(&keys))
+            .map_err(map_io_error)
+    }
+
+    fn along(&self, py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        let database = self.get_open()?;
+        let bytes = extract_seq_bytes(sequence)?;
+        py.detach(|| database.counts_along(bytes.as_slice()))
+            .map_err(map_io_error)
+    }
+
+    fn iterate(&self, with_counts: bool) -> PyResult<PyDatabaseIterator> {
+        let reader = self.get_open()?.reader().map_err(map_io_error)?;
+        Ok(PyDatabaseIterator {
+            reader: Some(reader),
+            with_counts,
+        })
     }
 }
 
-/// Streaming reader for a `.kbolt` binary database (memory is O(k)).
-#[pyclass(name = "DatabaseReader", module = "kbolt")]
-struct PyDatabaseReader {
-    reader: Option<DatabaseReader<BufReader<File>>>,
-    header: PyDatabaseHeader,
-    info: DatabaseInfo,
-}
-
 #[pymethods]
-impl PyDatabaseReader {
+impl PyDatabase {
     #[new]
-    fn new(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
-        let (reader, info) = py
-            .detach(|| -> std::io::Result<_> {
-                let mut file = File::open(&path)?;
-                let info = DatabaseInfo::read(&mut file)?;
-                file.rewind()?;
-                let reader = DatabaseReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file))?;
-                Ok((reader, info))
-            })
-            .map_err(map_io_error)?;
-        let header = PyDatabaseHeader::from(&info);
+    #[pyo3(signature = (path, *, threads = 1))]
+    fn new(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<Self> {
+        if threads == 0 {
+            return Err(map_error(kbolt::Error::InvalidThreads));
+        }
+        let database = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
         Ok(Self {
-            reader: Some(reader),
-            header,
-            info,
+            inner: Mutex::new(Some(Arc::new(database.with_threads(threads)))),
+            path,
+            threads,
         })
     }
 
     #[getter]
-    fn header(&self) -> PyDatabaseHeader {
-        self.header.clone()
+    fn k(&self) -> PyResult<usize> {
+        Ok(self.get_open()?.k())
     }
 
     #[getter]
-    fn k(&self) -> usize {
-        self.header.k
+    fn canonical(&self) -> PyResult<bool> {
+        Ok(self.get_open()?.header().strand == StrandMode::Canonical)
     }
 
+    /// The least count of the k-mers that were kept.
     #[getter]
-    fn canonical(&self) -> bool {
-        self.header.canonical
+    fn min_count(&self) -> PyResult<u64> {
+        Ok(self.get_open()?.summary().filter.min_count)
     }
 
+    /// The largest count of the k-mers that were kept, or `None`.
     #[getter]
-    fn entries(&self) -> u64 {
-        self.header.entries
+    fn max_count(&self) -> PyResult<Option<u64>> {
+        Ok(self.get_open()?.summary().filter.max_count)
+    }
+
+    fn __len__(&self) -> PyResult<usize> {
+        usize::try_from(self.get_open()?.len())
+            .map_err(|_| PyOverflowError::new_err("too many k-mers"))
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Ok(!self.get_open()?.is_empty())
+    }
+
+    fn __contains__(&self, kmer: &Bound<'_, PyAny>) -> PyResult<bool> {
+        Ok(self.count(kmer)? > 0)
+    }
+
+    fn __getitem__(&self, kmer: &Bound<'_, PyAny>) -> PyResult<u64> {
+        self.count(kmer)
+    }
+
+    /// Look up a k-mer count, returning `default` (0 if omitted) if absent.
+    #[pyo3(signature = (kmer, default = GetDefault::Zero), text_signature = "(self, kmer, default=0)")]
+    fn get(
+        &self,
+        py: Python<'_>,
+        kmer: &Bound<'_, PyAny>,
+        default: GetDefault,
+    ) -> PyResult<Py<PyAny>> {
+        match (self.count(kmer)?, default) {
+            (0, GetDefault::Value(value)) => Ok(value),
+            (count, _) => Ok(count.into_pyobject(py)?.into_any().unbind()),
+        }
+    }
+
+    /// Look up many k-mers at once, returning a `list[int]` in input order.
+    /// This is much faster than one at a time, and if the database is not in
+    /// memory, the more the faster.
+    fn get_many(&self, py: Python<'_>, kmers: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        let database = self.get_open()?;
+        let mut results = Vec::new();
+        extract_kmers(py, kmers, usize::MAX, |bytes, ends| {
+            results = py
+                .detach(|| database.get_many(pieces(bytes, ends)))
+                .map_err(map_io_error)?;
+            Ok(())
+        })?;
+        Ok(results)
+    }
+
+    /// Look up a 2-bit packed k-mer (`k <= 32`). Raises `ValueError` if
+    /// `k > 32` or if `key` has nonzero bits above `2 * k`.
+    fn get_packed(&self, key: u64) -> PyResult<u64> {
+        let database = self.get_open_packed()?;
+        if database.k() < 32 && key >> (2 * database.k()) != 0 {
+            let message = format!("packed key out of range for k={}", database.k());
+            return Err(PyValueError::new_err(message));
+        }
+        database.get_packed(key).map_err(map_io_error)
+    }
+
+    /// Look up many 2-bit packed k-mers (`k <= 32`), as `Counter.get_packed_many`.
+    fn get_packed_many(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        self.many_packed(py, keys)
+    }
+
+    /// Look up many 2-bit packed k-mers (`k <= 32`), returning a raw
+    /// native-endian `uint64` `bytearray` (wrap with `numpy.frombuffer(..., dtype="uint64")`).
+    fn get_packed_many_buffer<'py>(
+        &self,
+        py: Python<'py>,
+        keys: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        counts_buffer(py, self.many_packed(py, keys))
+    }
+
+    /// The counts of all k-mers of a sequence, from its first on. K-mers with
+    /// other bases than A, C, G and T have none.
+    fn counts_along(&self, py: Python<'_>, sequence: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+        self.along(py, sequence)
+    }
+
+    /// The counts of all k-mers of a sequence, as a raw native-endian `uint64`
+    /// `bytearray` (wrap with `numpy.frombuffer(..., dtype="uint64")`).
+    fn counts_along_buffer<'py>(
+        &self,
+        py: Python<'py>,
+        sequence: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyByteArray>> {
+        counts_buffer(py, self.along(py, sequence))
     }
 
     /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs,
     /// which the database has stored; `all_counted` includes the k-mers that
     /// were counted but, by limits on their counts, left out.
     #[pyo3(signature = (*, all_counted = false))]
-    fn histogram(&self, all_counted: bool) -> Vec<(u64, u64)> {
-        let summary = &self.info.summary;
-        if all_counted {
+    fn histogram(&self, all_counted: bool) -> PyResult<Vec<(u64, u64)>> {
+        let database = self.get_open()?;
+        let summary = database.summary();
+        Ok(if all_counted {
             summary.histogram.rows().to_vec()
         } else {
             summary.histogram.filtered(summary.filter).rows().to_vec()
-        }
+        })
     }
 
-    /// Stream remaining entries directly to a TSV file without loading into RAM.
-    fn write_tsv(&mut self, py: Python<'_>, path: PathBuf) -> PyResult<()> {
-        let Some(reader) = self.reader.take() else {
-            return Err(PyValueError::new_err("database reader is closed"));
-        };
+    /// Iterate over all k-mers, in no particular order.
+    fn __iter__(&self) -> PyResult<PyDatabaseIterator> {
+        self.iterate(false)
+    }
+
+    /// Iterate over all `(kmer, count)` pairs, in no particular order.
+    fn items(&self) -> PyResult<PyDatabaseIterator> {
+        self.iterate(true)
+    }
+
+    /// Write the k-mers whose counts are within limits as headerless
+    /// `KMER<TAB>COUNT` rows, in alphabetical order if `sorted`.
+    #[pyo3(signature = (path, *, min_count = 1, max_count = None, sorted = false))]
+    fn write_tsv(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        min_count: u64,
+        max_count: Option<u64>,
+        sorted: bool,
+    ) -> PyResult<()> {
+        let database = self.get_open()?;
+        check_output_path(std::slice::from_ref(&self.path), &path)?;
+        let dump = Dump::new(self.threads)
+            .filter(make_filter(min_count, max_count))
+            .sorted(sorted);
         py.detach(|| -> std::io::Result<()> {
             let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path)?);
-            reader.write_tsv(&mut writer)?;
+            dump.write_file_tsv(database.file(), &mut writer)?;
             writer.flush()
         })
-        .map_err(map_io_error)?;
-        Ok(())
+        .map_err(map_io_error)
     }
 
-    fn close(&mut self) {
-        self.reader = None;
+    /// Verify the checksums of everything, which takes reading all of it.
+    /// Raises `OSError` if the database is damaged.
+    fn verify(&self, py: Python<'_>) -> PyResult<()> {
+        let database = self.get_open()?;
+        py.detach(|| database.verify()).map_err(map_io_error)
     }
 
+    fn close(&self) {
+        *self.inner.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_val: Option<&Bound<'_, PyAny>>,
+        _exc_tb: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
+    }
+
+    fn __repr__(&self) -> String {
+        match self.get_open() {
+            Ok(database) => format!(
+                "Database(k={}, canonical={}, len={})",
+                database.k(),
+                py_bool(database.header().strand == StrandMode::Canonical),
+                database.len()
+            ),
+            Err(_) => "Database(closed)".to_owned(),
+        }
+    }
+}
+
+/// Streams the entries of a `Database`.
+#[pyclass(name = "DatabaseIterator", module = "kbolt")]
+struct PyDatabaseIterator {
+    reader: Option<DatabaseReader<BufReader<Positioned<File>>>>,
+    with_counts: bool,
+}
+
+#[pymethods]
+impl PyDatabaseIterator {
     fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<(Py<PyString>, u64)>> {
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let Some(reader) = self.reader.as_mut() else {
             return Ok(None);
         };
         match reader.next_entry() {
             Ok(Some((kmer, count))) => {
-                let s = std::str::from_utf8(kmer).expect("k-mers are ASCII");
-                Ok(Some((PyString::new(py, s).unbind(), count)))
+                let kmer = std::str::from_utf8(kmer).expect("k-mers are ASCII");
+                let kmer = PyString::new(py, kmer);
+                Ok(Some(if self.with_counts {
+                    (kmer, count).into_pyobject(py)?.into_any().unbind()
+                } else {
+                    kmer.into_any().unbind()
+                }))
             }
             Ok(None) => {
                 self.reader = None;
@@ -548,35 +759,6 @@ impl PyDatabaseReader {
                 Err(map_io_error(error))
             }
         }
-    }
-
-    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
-    }
-
-    fn __exit__(
-        &mut self,
-        _exc_type: Option<&Bound<'_, PyAny>>,
-        _exc_val: Option<&Bound<'_, PyAny>>,
-        _exc_tb: Option<&Bound<'_, PyAny>>,
-    ) -> bool {
-        self.close();
-        false
-    }
-
-    fn __repr__(&self) -> String {
-        let state = if self.reader.is_some() {
-            "open"
-        } else {
-            "closed"
-        };
-        format!(
-            "DatabaseReader(k={}, canonical={}, entries={}, state='{}')",
-            self.header.k,
-            py_bool(self.header.canonical),
-            self.header.entries,
-            state
-        )
     }
 }
 
@@ -793,41 +975,11 @@ impl PyCounter {
 
     /// Look up many k-mers at once, returning a `list[int]` in input order.
     fn get_many(&self, py: Python<'_>, kmers: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-        reject_single_sequence(kmers, "get_many()")?;
         let mut results = Vec::new();
-        let mut buf = Vec::new();
-        let mut ends = Vec::with_capacity(QUERY_BATCH_ITEMS);
-        let flush = |buf: &mut Vec<u8>, ends: &mut Vec<usize>, results: &mut Vec<u64>| {
-            if ends.is_empty() {
-                return;
-            }
-            let chunk = py.detach(|| {
-                let mut start = 0;
-                let slices = ends.iter().map(|&end| {
-                    let slice = &buf[start..end];
-                    start = end;
-                    slice
-                });
-                self.inner.get_many(slices)
-            });
-            results.extend(chunk);
-            buf.clear();
-            ends.clear();
-        };
-
-        for (i, item) in kmers.try_iter()?.enumerate() {
-            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-                py.check_signals()?;
-            }
-            let item = item?;
-            let bytes = extract_seq_bytes(&item)?;
-            buf.extend_from_slice(bytes.as_slice());
-            ends.push(buf.len());
-            if ends.len() >= QUERY_BATCH_ITEMS {
-                flush(&mut buf, &mut ends, &mut results);
-            }
-        }
-        flush(&mut buf, &mut ends, &mut results);
+        extract_kmers(py, kmers, QUERY_BATCH_ITEMS, |bytes, ends| {
+            results.extend(py.detach(|| self.inner.get_many(pieces(bytes, ends))));
+            Ok(())
+        })?;
         Ok(results)
     }
 
@@ -1225,6 +1377,11 @@ fn count_files_to_disk(
             ));
         }
     };
+    if binary && sorted {
+        return Err(PyValueError::new_err(
+            "databases are not sorted; use Database.write_tsv(..., sorted=True)",
+        ));
+    }
     let memory_bytes = parse_memory_size(memory)?;
     let paths = extract_paths(paths)?;
     check_output_path(&paths, &output)?;
@@ -1371,10 +1528,11 @@ fn read_binary(py: Python<'_>, path: PathBuf) -> PyResult<PyCounter> {
     PyCounter::read_binary(py, path)
 }
 
-/// Open a `.kbolt` binary database for O(k)-memory streaming iteration.
+/// Open a `.kbolt` binary database to look k-mers up in, without loading it.
 #[pyfunction]
-fn open_database(py: Python<'_>, path: PathBuf) -> PyResult<PyDatabaseReader> {
-    PyDatabaseReader::new(py, path)
+#[pyo3(signature = (path, *, threads = 1))]
+fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDatabase> {
+    PyDatabase::new(py, path, threads)
 }
 
 #[pymodule]
@@ -1382,8 +1540,8 @@ fn _kbolt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyCounter>()?;
     m.add_class::<PyInputStats>()?;
-    m.add_class::<PyDatabaseHeader>()?;
-    m.add_class::<PyDatabaseReader>()?;
+    m.add_class::<PyDatabase>()?;
+    m.add_class::<PyDatabaseIterator>()?;
     m.add_function(wrap_pyfunction!(count_files, m)?)?;
     m.add_function(wrap_pyfunction!(count_files_to_disk, m)?)?;
     m.add_function(wrap_pyfunction!(count_files_histogram, m)?)?;

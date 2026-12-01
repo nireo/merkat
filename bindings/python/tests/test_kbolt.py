@@ -361,36 +361,59 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     with kbolt.open_database(bin_path) as db:
         assert db.k == 5
         assert db.canonical is True
-        assert db.entries == len(expected)
-        assert db.header.order == "hash"
-        assert db.header.ascending is True
-        assert hash(db.header) == hash(db.header)
-        assert (db.header == "other") is False
-        assert "canonical=True" in repr(db)
-        assert "canonical=True" in repr(db.header)
-        streamed = dict(db)
-        assert streamed == expected
+        assert (db.min_count, db.max_count) == (1, None)
+        assert len(db) == len(expected)
+        assert db
+        assert repr(db) == f"Database(k=5, canonical=True, len={len(expected)})"
+        assert dict(db.items()) == expected
+        assert set(db) == set(expected)
+        # Two iterators do not get in each other's way.
+        assert all(a == b for a, b in zip(db.items(), db.items(), strict=True))
+        db.verify()
 
-    # Closed DatabaseReader behavior.
-    db_closed = kbolt.DatabaseReader(bin_path)
+    # A closed database says so, but an iterator goes on.
+    db_closed = kbolt.Database(bin_path)
+    remaining = db_closed.items()
     db_closed.close()
-    assert list(db_closed) == []
-    with pytest.raises(ValueError, match="closed"):
-        db_closed.write_tsv(dumped_tsv)
+    db_closed.close()
+    assert dict(remaining) == expected
+    assert repr(db_closed) == "Database(closed)"
+    for use in (
+        lambda: db_closed["ACGTA"],
+        lambda: "ACGTA" in db_closed,
+        lambda: len(db_closed),
+        lambda: db_closed.items(),
+        lambda: db_closed.get_many(["ACGTA"]),
+        lambda: db_closed.write_tsv(dumped_tsv),
+    ):
+        with pytest.raises(ValueError, match="closed"):
+            use()
 
-    # A truncated database is refused at once.
-    trunc_path = tmp_path / "truncated.kbolt"
+    # A truncated or damaged database is refused, or found by verifying.
+    broken_path = tmp_path / "broken.kbolt"
     raw = bin_path.read_bytes()
-    trunc_path.write_bytes(raw[:-2])
+    broken_path.write_bytes(raw[:-2])
     with pytest.raises(OSError):
-        kbolt.open_database(trunc_path)
+        kbolt.open_database(broken_path)
+    broken_path.write_bytes(raw[:70] + bytes([raw[70] ^ 1]) + raw[71:])
+    with kbolt.open_database(broken_path) as db, pytest.raises(OSError):
+        db.verify()
 
-    with kbolt.DatabaseReader(bin_path) as db:
+    def rows(path: Path) -> list[tuple[str, int]]:
+        lines = path.read_text().splitlines()
+        return [(line.split("\t")[0], int(line.split("\t")[1])) for line in lines]
+
+    with kbolt.Database(bin_path, threads=2) as db:
         db.write_tsv(dumped_tsv)
-    assert {
-        line.split("\t")[0]: int(line.split("\t")[1])
-        for line in dumped_tsv.read_text().splitlines()
-    } == expected
+        assert dict(rows(dumped_tsv)) == expected
+        db.write_tsv(dumped_tsv, min_count=2, max_count=3, sorted=True)
+        limited = {kmer: count for kmer, count in expected.items() if 2 <= count <= 3}
+        assert rows(dumped_tsv) == sorted(limited.items())
+        with pytest.raises(ValueError, match="input"):
+            db.write_tsv(bin_path)
+    assert bin_path.read_bytes() == raw
+    with pytest.raises(ValueError):
+        kbolt.open_database(bin_path, threads=0)
 
     c_parallel.write_binary(bin_filt_path, min_count=2)
     loaded_filt = kbolt.read_binary(bin_filt_path)
@@ -407,13 +430,12 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         threads=2,
         temp_dir=tmp_path,
         format="binary",
-        sorted=True,
     )
     assert n_bin == len(expected)
     with kbolt.open_database(disk_bin) as db:
-        assert db.header.order == "kmer"
-        assert db.header.ascending is True
-        assert list(db) == sorted(expected.items())
+        assert dict(db.items()) == expected
+    with pytest.raises(ValueError, match="not sorted"):
+        kbolt.count_files_to_disk(fa, disk_bin, k=5, memory="64M", sorted=True)
 
     # The spectrum, from the database and without one, and limits on counts.
     spectrum: dict[int, int] = {}
@@ -429,10 +451,12 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     limited = {k: v for k, v in expected.items() if 2 <= v <= 3}
     assert n_limited == len(limited)
     with kbolt.open_database(disk_bin) as db:
-        assert db.entries == len(limited)
+        assert len(db) == len(limited)
+        assert (db.min_count, db.max_count) == (2, 3)
         assert db.histogram() == [row for row in rows if 2 <= row[0] <= 3]
         assert db.histogram(all_counted=True) == rows
-        assert dict(db) == limited
+        assert dict(db.items()) == limited
+        assert db.get_many(expected) == [limited.get(kmer, 0) for kmer in expected]
 
     n_tsv = kbolt.count_files_to_disk(
         [fa, fq_gz],
@@ -502,3 +526,82 @@ def test_validation_and_error_handling(tmp_path: Path) -> None:
         kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 5, memory="64M", readers=0)
     with pytest.raises(ValueError):
         kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 5, memory="64M", format="csv")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("k", [1, 5, 31, 32, 33, 64, 129])
+@pytest.mark.parametrize("canonical", [True, False])
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool) -> None:
+    records = ["acgtACGTtgcaTGCA" * 12, "A" * 160, "ACGTTN" * 30, "GATTACA" * 40]
+    expected = reference_counts(records, k, canonical)
+    path = tmp_path / "counts.kbolt"
+    if on_disk:
+        if k > 32:
+            return
+        fasta = tmp_path / "reads.fa"
+        fasta.write_text("".join(f">r\n{record}\n" for record in records))
+        kbolt.count_files_to_disk(fasta, path, k, memory="64M", canonical=canonical)
+    else:
+        kbolt.count_records(records, k, canonical=canonical).write_binary(path)
+
+    with kbolt.Database(path, threads=2) as db:
+        assert (db.k, db.canonical, len(db)) == (k, canonical, len(expected))
+        for kmer, count in expected.items():
+            assert kmer in db
+            assert db[kmer] == db[kmer.lower()] == db.get(kmer) == count
+            assert db[kmer.encode()] == db[bytearray(kmer.encode())] == count
+            assert db[revcomp(kmer)] == (count if canonical else expected.get(revcomp(kmer), 0))
+        for absent in ("N" * k, "", "A" * (k + 1)):
+            assert absent not in db
+            assert db[absent] == db.get(absent) == 0
+            assert db.get(absent, None) is None
+            assert db.get(absent, -1) == -1
+        kmers = list(expected) + ["N" * k, "", "A" * (k + 1)]
+        counts = list(expected.values()) + [0, 0, 0]
+        # More than are looked up one by one.
+        assert db.get_many(kmers * 200) == counts * 200
+        assert db.get_many(iter(kmers)) == counts
+        assert db.get_many([]) == []
+        with pytest.raises(TypeError):
+            db.get_many("ACGT")  # type: ignore[arg-type]
+        for record in records:
+            upper = record.upper()
+            along = [db[upper[i : i + k]] for i in range(len(upper) - k + 1)]
+            assert db.counts_along(record) == along
+            buffer = db.counts_along_buffer(record.encode())
+            assert memoryview(buffer).cast("Q").tolist() == along
+        assert db.counts_along("AC"[: k - 1]) == []
+
+        if k <= 32:
+            keys = [encode_2bit(kmer) for kmer in expected]
+            assert [db.get_packed(key) for key in keys] == list(expected.values())
+            assert db.get_packed_many(keys) == list(expected.values())
+            buffer = db.get_packed_many_buffer(array.array("Q", keys))
+            assert memoryview(buffer).cast("Q").tolist() == list(expected.values())
+            if k < 32:
+                with pytest.raises(ValueError):
+                    db.get_packed(1 << (2 * k))
+        else:
+            for use in (lambda: db.get_packed(0), lambda: db.get_packed_many([0])):
+                with pytest.raises(ValueError, match="k <= 32"):
+                    use()
+
+
+def test_database_is_shared_by_threads(tmp_path: Path) -> None:
+    sequence = "".join("ACGT"[hash((7, i)) % 4] for i in range(20_000))
+    path = tmp_path / "counts.kbolt"
+    counts = kbolt.count_records([sequence], 21)
+    counts.write_binary(path)
+    kmers = [sequence[i : i + 21] for i in range(len(sequence) - 20)]
+    expected = counts.get_many(kmers)
+    results: list[list[int]] = []
+    with kbolt.Database(path) as db:
+        threads = [
+            threading.Thread(target=lambda: results.append(db.get_many(kmers))) for _ in range(4)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert db.counts_along(sequence) == expected
+    assert results == [expected] * 4

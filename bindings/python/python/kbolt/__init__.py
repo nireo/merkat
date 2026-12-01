@@ -2,8 +2,7 @@
 
 from kbolt._kbolt import (
     Counter,
-    DatabaseHeader,
-    DatabaseReader,
+    Database,
     InputStats,
     __version__,
     count_files,
@@ -16,8 +15,7 @@ from kbolt._kbolt import (
 
 __all__ = [
     "Counter",
-    "DatabaseHeader",
-    "DatabaseReader",
+    "Database",
     "InputStats",
     "__version__",
     "count_files",

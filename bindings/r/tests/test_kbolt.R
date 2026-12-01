@@ -236,39 +236,86 @@ exp_ge2 <- exp_files[exp_files$count >= 2, , drop = FALSE]
 rownames(exp_ge2) <- NULL
 assert_equal(sort_df(as.data.frame(loaded_filt)), exp_ge2)
 
-# Streaming DatabaseReader (chunked read + header + close + write_tsv + truncated error)
-db <- kbolt_open_database(bin_path)
+# Databases: lookups, chunked reads, export, closing, damage
+db <- kbolt_open_database(bin_path, threads = 2)
 h <- kbolt_database_header(db)
 assert_equal(h$k, 5L)
 assert_true(h$canonical)
 assert_equal(h$entries, as.double(nrow(exp_files)))
-assert_equal(h$order, "hash")
-assert_true(h$ascending)
-assert_true(h$open)
-assert_true(grepl("state='open'", capture.output(print(db))))
+assert_equal(c(h$min_count, h$max_count), c(1, Inf))
+assert_equal(length(db), nrow(exp_files))
+assert_equal(capture.output(print(db)), sprintf("<kbolt_database: k=5, canonical=TRUE, entries=%d>", nrow(exp_files)))
+assert_equal(db[exp_files$kmer], exp_files$count)
+assert_equal(kbolt_get(db, tolower(exp_files$kmer)), exp_files$count)
+rc_kmers <- vapply(exp_files$kmer, revcomp, character(1), USE.NAMES = FALSE)
+assert_equal(db[rc_kmers], exp_files$count)
+bad <- db[c("NNNNN", "", "ACGTAC", NA_character_)]
+assert_equal(bad[1:3], c(0, 0, 0))
+assert_true(is.na(bad[4]))
+assert_equal(kbolt_database_counts_along(db, "ACGTACGTNACGTA"), db[substring("ACGTACGTNACGTA", 1:10, 5:14)])
+assert_equal(kbolt_database_counts_along(db, "ACGT"), numeric(0))
+kbolt_database_verify(db)
 
-chunks <- list()
-repeat {
-  chunk <- kbolt_database_read(db, n = 3)
-  if (nrow(chunk) == 0L) break
-  chunks[[length(chunks) + 1L]] <- chunk
+read_all <- function(db) {
+  chunks <- list()
+  repeat {
+    chunk <- kbolt_database_read(db, n = 3)
+    if (nrow(chunk) == 0L) break
+    chunks[[length(chunks) + 1L]] <- chunk
+  }
+  do.call(rbind, chunks)
 }
-streamed <- do.call(rbind, chunks)
-assert_equal(sort_df(streamed), exp_files)
-assert_true(!kbolt_database_header(db)$open)
+assert_equal(sort_df(read_all(db)), exp_files)
+assert_equal(nrow(kbolt_database_read(db)), 0L)
+kbolt_database_rewind(db)
+assert_equal(sort_df(read_all(db)), exp_files)
 
-db2 <- kbolt_open_database(bin_path)
-kbolt_database_write_tsv(db2, dumped_tsv)
-assert_error(kbolt_database_write_tsv(db2, dumped_tsv), "closed")
-dumped_df <- read.table(dumped_tsv, sep = "\t", col.names = c("kmer", "count"), stringsAsFactors = FALSE)
-dumped_df$count <- as.numeric(dumped_df$count)
-assert_equal(sort_df(dumped_df), exp_files)
+read_tsv <- function(path) {
+  df <- read.table(path, sep = "\t", col.names = c("kmer", "count"), stringsAsFactors = FALSE)
+  df$count <- as.numeric(df$count)
+  df
+}
+kbolt_database_write_tsv(db, dumped_tsv)
+assert_equal(sort_df(read_tsv(dumped_tsv)), exp_files)
+kbolt_database_write_tsv(db, dumped_tsv, min_count = 2, sorted = TRUE)
+assert_equal(read_tsv(dumped_tsv), exp_ge2)
+assert_error(kbolt_database_write_tsv(db, bin_path), "input")
 
-# Truncated database closes after raising error
-trunc_path <- file.path(tmp, "trunc.kbolt")
+kbolt_database_close(db)
+kbolt_database_close(db)
+assert_equal(capture.output(print(db)), "<kbolt_database: closed>")
+assert_error(db["ACGTA"], "closed")
+assert_error(kbolt_database_read(db), "closed")
+assert_error(kbolt_get(1, "ACGTA"), "kbolt_counter")
+assert_error(kbolt_open_database(bin_path, threads = 0))
+
+# All kinds of keys, and both strand modes
+for (k in c(1, 31, 32, 33, 64, 129)) {
+  for (canonical in c(TRUE, FALSE)) {
+    counter <- kbolt_counter(k, canonical = canonical)
+    kbolt_add_records(counter, records)
+    path <- file.path(tmp, "keys.kbolt")
+    kbolt_write_binary(counter, path)
+    db <- kbolt_open_database(path)
+    kmers <- as.data.frame(counter)$kmer
+    queries <- c(kmers, vapply(kmers, revcomp, character(1), USE.NAMES = FALSE))
+    assert_equal(db[queries], counter[queries], sprintf("k=%d canonical=%s", k, canonical))
+    seq <- records[1]
+    n <- nchar(seq) - k + 1
+    assert_equal(kbolt_database_counts_along(db, seq), counter[substring(seq, seq_len(n), seq_len(n) + k - 1)])
+    kbolt_database_close(db)
+  }
+}
+
+# A truncated or damaged database is refused, or found by verifying
+broken_path <- file.path(tmp, "broken.kbolt")
 raw_bytes <- readBin(bin_path, "raw", n = file.info(bin_path)$size)
-writeBin(raw_bytes[seq_len(length(raw_bytes) - 2L)], trunc_path)
-assert_error(kbolt_open_database(trunc_path))
+writeBin(raw_bytes[seq_len(length(raw_bytes) - 2L)], broken_path)
+assert_error(kbolt_open_database(broken_path))
+damaged <- raw_bytes
+damaged[71] <- xor(damaged[71], as.raw(1))
+writeBin(damaged, broken_path)
+assert_error(kbolt_database_verify(kbolt_open_database(broken_path)), "damaged")
 
 # Disk-backed counting (binary & sorted TSV, string & numeric memory)
 disk_bin <- file.path(tmp, "disk.kbolt")
@@ -280,15 +327,17 @@ n_bin <- kbolt_count_files_to_disk(
   memory = "64M",
   threads = 2,
   temp_dir = tmp,
-  format = "binary",
-  sorted = TRUE
+  format = "binary"
 )
 assert_equal(n_bin, as.double(nrow(exp_files)))
 db_disk <- kbolt_open_database(disk_bin)
-assert_equal(kbolt_database_header(db_disk)$order, "kmer")
-assert_true(kbolt_database_header(db_disk)$ascending)
-assert_equal(kbolt_database_read(db_disk, n = 100), exp_files)
+assert_equal(sort_df(kbolt_database_read(db_disk, n = 100)), exp_files)
+assert_equal(db_disk[exp_files$kmer], exp_files$count)
 kbolt_database_close(db_disk)
+assert_error(
+  kbolt_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", sorted = TRUE),
+  "not sorted"
+)
 
 # The spectrum, from the database and without one, and limits on counts.
 tab <- table(exp_files$count)
@@ -303,6 +352,8 @@ n_limited <- kbolt_count_files_to_disk(
 assert_equal(n_limited, as.double(sum(exp_files$count >= 2 & exp_files$count <= 3)))
 db_hist <- kbolt_open_database(disk_bin)
 assert_equal(kbolt_database_histogram(db_hist, all_counted = TRUE), rows)
+limits <- kbolt_database_header(db_hist)
+assert_equal(c(limits$min_count, limits$max_count), c(2, 3))
 kbolt_database_close(db_hist)
 
 n_tsv <- kbolt_count_files_to_disk(

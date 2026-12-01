@@ -1,11 +1,13 @@
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Seek, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use extendr_api::prelude::*;
-use kbolt::database::{DatabaseInfo, DatabaseReader, KeyOrder};
-use kbolt::{CountFilter, Counter, DiskCounter, Histogram, ParallelCounter, StrandMode};
+use kbolt::database::{DatabaseReader, Positioned};
+use kbolt::{
+    CountFilter, Counter, Database, DiskCounter, Dump, Histogram, ParallelCounter, StrandMode,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -14,12 +16,17 @@ const MIN_DISK_MEMORY: u64 = 64 << 20;
 
 struct RCounter(RefCell<Counter>);
 
-struct RDatabaseReader {
-    reader: Option<DatabaseReader<BufReader<File>>>,
-    info: DatabaseInfo,
-}
+/// A database, until it is closed.
+struct RDatabase(RefCell<Option<OpenDatabase>>);
 
-struct RDatabase(RefCell<RDatabaseReader>);
+struct OpenDatabase {
+    database: Database,
+    path: PathBuf,
+    threads: usize,
+    /// Reads what `kbolt_database_read` has not returned yet, once it has been
+    /// called.
+    reader: Option<DatabaseReader<BufReader<Positioned<File>>>>,
+}
 
 fn r_err(msg: impl ToString) -> String {
     msg.to_string()
@@ -149,11 +156,8 @@ fn borrow_counter(obj: &Robj) -> Result<&ExternalPtr<RCounter>> {
         .map_err(|_| r_err("expected a kbolt_counter object"))
 }
 
-fn wrap_database(reader: DatabaseReader<BufReader<File>>, info: DatabaseInfo) -> Robj {
-    let mut ptr = ExternalPtr::new(RDatabase(RefCell::new(RDatabaseReader {
-        reader: Some(reader),
-        info,
-    })));
+fn wrap_database(database: OpenDatabase) -> Robj {
+    let mut ptr = ExternalPtr::new(RDatabase(RefCell::new(Some(database))));
     ptr.set_class(["kbolt_database"])
         .expect("setting S3 class on ExternalPtr");
     ptr.into_robj()
@@ -164,12 +168,14 @@ fn borrow_database(obj: &Robj) -> Result<&ExternalPtr<RDatabase>> {
         .map_err(|_| r_err("expected a kbolt_database object"))
 }
 
-fn key_order_name(order: KeyOrder) -> &'static str {
-    match order {
-        KeyOrder::Unordered => "unordered",
-        KeyOrder::Hash => "hash",
-        KeyOrder::Kmer => "kmer",
-    }
+/// What `work` makes of an open database.
+fn with_database<T>(
+    obj: &Robj,
+    work: impl FnOnce(&mut OpenDatabase) -> Result<T>,
+) -> Result<T> {
+    let mut guard = borrow_database(obj)?.0.try_borrow_mut().map_err(r_err)?;
+    let database = guard.as_mut().ok_or_else(|| r_err("database is closed"))?;
+    work(database)
 }
 
 #[extendr]
@@ -334,6 +340,11 @@ fn rust_kbolt_count_files_to_disk(
         "tsv" => false,
         _ => return Err(r_err("format must be 'binary' or 'tsv'")),
     };
+    if binary && sorted {
+        return Err(r_err(
+            "databases are not sorted; use kbolt_database_write_tsv(..., sorted = TRUE)",
+        ));
+    }
     let memory_bytes = parse_memory_size(memory)?;
     let paths = parse_paths(paths)?;
     let output = parse_path(output, "output")?;
@@ -398,23 +409,28 @@ fn rust_kbolt_count_files_histogram(
 
 #[extendr]
 fn rust_kbolt_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
-    let ptr = borrow_counter(&counter)?;
-    let guard = ptr.0.try_borrow().map_err(r_err)?;
     let mut out = Doubles::new(kmers.len());
-    // Collect non-NA indices so we benefit from batched software prefetching.
-    let mut non_na_indices = Vec::with_capacity(kmers.len());
-    let mut non_na_slices: Vec<&[u8]> = Vec::with_capacity(kmers.len());
-    for (i, s) in kmers.iter().enumerate() {
-        if s.is_na() {
-            out.set_elt(i, Rfloat::na());
+    // They are looked up together, which is faster than one at a time.
+    let mut indices = Vec::with_capacity(kmers.len());
+    let mut present: Vec<&[u8]> = Vec::with_capacity(kmers.len());
+    for (index, kmer) in kmers.iter().enumerate() {
+        if kmer.is_na() {
+            out.set_elt(index, Rfloat::na());
         } else {
-            non_na_indices.push(i);
-            non_na_slices.push(s.as_bytes());
+            indices.push(index);
+            present.push(kmer.as_bytes());
         }
     }
-    let counts = guard.get_many(non_na_slices);
-    for (idx, count) in non_na_indices.into_iter().zip(counts) {
-        out.set_elt(idx, Rfloat::from(count as f64));
+    let counts = if counter.inherits("kbolt_database") {
+        with_database(&counter, |open| {
+            open.database.get_many(present).map_err(r_err)
+        })?
+    } else {
+        let guard = borrow_counter(&counter)?.0.try_borrow().map_err(r_err)?;
+        guard.get_many(present)
+    };
+    for (index, count) in indices.into_iter().zip(counts) {
+        out.set_elt(index, Rfloat::from(count as f64));
     }
     Ok(out)
 }
@@ -528,65 +544,72 @@ fn rust_kbolt_read_binary(path: &str) -> Result<Robj> {
 }
 
 #[extendr]
-fn rust_kbolt_open_database(path: &str) -> Result<Robj> {
+fn rust_kbolt_open_database(path: &str, threads: f64) -> Result<Robj> {
     let path = parse_path(path, "path")?;
-    let mut file = File::open(&path).map_err(r_err)?;
-    let info = DatabaseInfo::read(&mut file).map_err(r_err)?;
-    file.rewind().map_err(r_err)?;
-    let reader =
-        DatabaseReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file)).map_err(r_err)?;
-    Ok(wrap_database(reader, info))
+    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let database = Database::open(&path).map_err(r_err)?.with_threads(threads);
+    Ok(wrap_database(OpenDatabase {
+        database,
+        path,
+        threads,
+        reader: None,
+    }))
 }
 
 #[extendr]
 fn rust_kbolt_database_histogram(db: Robj, all_counted: bool) -> Result<List> {
-    let ptr = borrow_database(&db)?;
-    let guard = ptr.0.try_borrow().map_err(r_err)?;
-    let summary = &guard.info.summary;
-    Ok(if all_counted {
-        spectrum(&summary.histogram)
-    } else {
-        spectrum(&summary.histogram.filtered(summary.filter))
+    with_database(&db, |open| {
+        let summary = open.database.summary();
+        Ok(if all_counted {
+            spectrum(&summary.histogram)
+        } else {
+            spectrum(&summary.histogram.filtered(summary.filter))
+        })
     })
 }
 
 #[extendr]
 fn rust_kbolt_database_header(db: Robj) -> Result<List> {
-    let ptr = borrow_database(&db)?;
-    let guard = ptr.0.try_borrow().map_err(r_err)?;
-    let h = guard.info.header;
-    let k = i32::try_from(h.k).map_err(|_| r_err("k exceeds R integer range"))?;
-    Ok(list!(
-        k = k,
-        canonical = h.strand == StrandMode::Canonical,
-        entries = guard.info.summary.entries as f64,
-        order = key_order_name(h.order),
-        ascending = h.ascending,
-        open = guard.reader.is_some()
-    ))
+    with_database(&db, |open| {
+        let database = &open.database;
+        let k = i32::try_from(database.k()).map_err(|_| r_err("k exceeds R integer range"))?;
+        let filter = database.summary().filter;
+        Ok(list!(
+            k = k,
+            canonical = database.header().strand == StrandMode::Canonical,
+            entries = database.len() as f64,
+            min_count = filter.min_count as f64,
+            max_count = filter.max_count.map_or(f64::INFINITY, |count| count as f64)
+        ))
+    })
+}
+
+#[extendr]
+fn rust_kbolt_database_counts_along(db: Robj, sequence: &str) -> Result<Doubles> {
+    with_database(&db, |open| {
+        let counts = open.database.counts_along(sequence.as_bytes()).map_err(r_err)?;
+        Ok(Doubles::from_values(counts.into_iter().map(|count| count as f64)))
+    })
 }
 
 #[extendr]
 fn rust_kbolt_database_read(db: Robj, n: f64) -> Result<List> {
     let n = parse_usize_arg(n, "n", 0)?;
-    let ptr = borrow_database(&db)?;
-    let mut guard = ptr.0.try_borrow_mut().map_err(r_err)?;
-    let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
-    if let Some(reader) = guard.reader.as_mut() {
-        for _ in 0..n {
-            match reader.next_entry() {
-                Ok(Some((kmer, count))) => entries.push((kmer.to_vec(), count)),
-                Ok(None) => {
-                    guard.reader = None;
-                    break;
-                }
-                Err(error) => {
-                    guard.reader = None;
-                    return Err(r_err(error));
-                }
-            }
+    let entries = with_database(&db, |open| {
+        let reader = match &mut open.reader {
+            Some(reader) => reader,
+            none => none.insert(open.database.reader().map_err(r_err)?),
+        };
+        let mut entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        while entries.len() < n {
+            // (After the last there are none, however often it is asked.)
+            let Some((kmer, count)) = reader.next_entry().map_err(r_err)? else {
+                break;
+            };
+            entries.push((kmer.to_vec(), count));
         }
-    }
+        Ok(entries)
+    })?;
     let mut kmers = Strings::new(entries.len());
     let mut counts = Doubles::new(entries.len());
     for (i, (kmer, count)) in entries.into_iter().enumerate() {
@@ -598,23 +621,50 @@ fn rust_kbolt_database_read(db: Robj, n: f64) -> Result<List> {
 }
 
 #[extendr]
-fn rust_kbolt_database_write_tsv(db: Robj, path: &str) -> Result<()> {
+fn rust_kbolt_database_rewind(db: Robj) -> Result<()> {
+    with_database(&db, |open| {
+        open.reader = None;
+        Ok(())
+    })
+}
+
+#[extendr]
+fn rust_kbolt_database_write_tsv(
+    db: Robj,
+    path: &str,
+    min_count: f64,
+    max_count: Nullable<f64>,
+    sorted: bool,
+) -> Result<()> {
+    let filter = parse_filter(min_count, max_count)?;
     let path = parse_path(path, "path")?;
-    let ptr = borrow_database(&db)?;
-    let mut guard = ptr.0.try_borrow_mut().map_err(r_err)?;
-    let Some(reader) = guard.reader.take() else {
-        return Err(r_err("kbolt_database reader is closed"));
-    };
-    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path).map_err(r_err)?);
-    reader.write_tsv(&mut writer).map_err(r_err)?;
-    writer.flush().map_err(r_err)
+    with_database(&db, |open| {
+        check_output_path(std::slice::from_ref(&open.path), &path)?;
+        let file = File::create(&path).map_err(r_err)?;
+        let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+        Dump::new(open.threads)
+            .filter(filter)
+            .sorted(sorted)
+            .write_file_tsv(open.database.file(), &mut writer)
+            .map_err(r_err)?;
+        writer.flush().map_err(r_err)
+    })
+}
+
+#[extendr]
+fn rust_kbolt_database_verify(db: Robj) -> Result<()> {
+    with_database(&db, |open| open.database.verify().map_err(r_err))
+}
+
+#[extendr]
+fn rust_kbolt_database_is_open(db: Robj) -> Result<bool> {
+    let guard = borrow_database(&db)?.0.try_borrow().map_err(r_err)?;
+    Ok(guard.is_some())
 }
 
 #[extendr]
 fn rust_kbolt_database_close(db: Robj) -> Result<()> {
-    let ptr = borrow_database(&db)?;
-    let mut guard = ptr.0.try_borrow_mut().map_err(r_err)?;
-    guard.reader = None;
+    *borrow_database(&db)?.0.try_borrow_mut().map_err(r_err)? = None;
     Ok(())
 }
 
@@ -642,7 +692,11 @@ extendr_module! {
     fn rust_kbolt_open_database;
     fn rust_kbolt_database_header;
     fn rust_kbolt_database_histogram;
+    fn rust_kbolt_database_counts_along;
     fn rust_kbolt_database_read;
+    fn rust_kbolt_database_rewind;
     fn rust_kbolt_database_write_tsv;
+    fn rust_kbolt_database_verify;
+    fn rust_kbolt_database_is_open;
     fn rust_kbolt_database_close;
 }
