@@ -56,6 +56,10 @@ does not fit in memory.
 | In a batch, 8 threads | **12 ns** | |
 | Along reads, each | **45 ns** | 199 ns |
 
+The human database above is 46.8 GB, twice the memory of this machine. It opens
+at once, and looking up four million k-mers in it takes 6 seconds and 1 GB of
+memory.
+
 ## Usage
 
 ```sh
@@ -83,6 +87,10 @@ kbolt histogram counts.kbolt > counts.hist
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.
 - `--min-count` and `--max-count` filter the output, and `--sorted` sorts it.
 - `@files.txt` as an input reads the files listed in it, and `-` reads stdin.
+- `query` reads a k-mer from the start of every line, and writes a count of 0 for
+  those that are not there. Either strand finds a k-mer, unless it was counted
+  with `--forward`. Many at a time are much faster than one by one, and `-m` sets
+  how many if the database does not fit in memory.
 - All cores are used unless you set `-t`.
 - Memory is limited for k up to 32. Longer k-mers are counted in memory.
 
@@ -101,6 +109,21 @@ fn main() -> Result<(), kbolt::Error> {
     for (kmer, count) in counter.counts() {
         println!("{} {count}", String::from_utf8_lossy(&kmer)); // ACG 3
     }
+    Ok(())
+}
+```
+
+A database is searched without loading it:
+
+```rust
+use kbolt::Database;
+
+fn main() -> std::io::Result<()> {
+    let database = Database::open("counts.kbolt")?.with_threads(8);
+    let one = database.get(b"ACGTACGTACGTACGTACGTACGTACGTACG")?;
+    let many = database.get_many(["ACGT...", "TGCA..."].map(str::as_bytes))?;
+    let coverage = database.counts_along(b"ACGTACGT...")?; // every k-mer of a read
+    println!("{one} {many:?} {coverage:?}");
     Ok(())
 }
 ```
