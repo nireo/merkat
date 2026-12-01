@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 
 use crate::table::Mixer;
+use crate::table_wide::HighKey;
 use crate::{OUTPUT_CHUNK, decode_packed32};
 
 /// Where encoders put their output: straight into the buffer that is going to
@@ -170,25 +171,55 @@ pub(crate) fn push_mixed_rows(
     push_rows_with(keys, counts, k, output, |key| mixer.unmix(key))
 }
 
-/// Append the row of a key of any length, which `decode` writes the bases of.
+/// Append the row of a key of any length.
+///
+/// # Safety
+/// `decode` is given where to write the key's `k` bases, and must write all of
+/// them and nothing else.
 #[inline(always)]
-pub(crate) fn push_row(
+unsafe fn push_row_with(
     k: usize,
     count: u64,
     output: &mut Output<'_>,
-    decode: impl FnOnce(&mut [u8]),
+    decode: impl FnOnce(*mut u8),
 ) -> io::Result<()> {
     let buffer = output.buffer();
     let start = buffer.len();
-    buffer.resize(start + k, 0);
-    decode(&mut buffer[start..]);
-    buffer.reserve(MAX_SUFFIX);
-    // SAFETY: there is room for a suffix after the bases.
+    buffer.reserve(k + MAX_SUFFIX);
+    // SAFETY: there is room for the bases and the longest suffix, and all
+    // bytes up to the new length have been written.
     unsafe {
-        let length = push_suffix(buffer.as_mut_ptr().add(start + k), count);
+        let at = buffer.as_mut_ptr().add(start);
+        decode(at);
+        let length = push_suffix(at.add(k), count);
         buffer.set_len(start + k + length);
     }
     output.added()
+}
+
+/// Append the row of a key in ASCII.
+#[inline(always)]
+pub(crate) fn push_row(key: &[u8], count: u64, output: &mut Output<'_>) -> io::Result<()> {
+    // SAFETY: exactly the key is written.
+    unsafe {
+        push_row_with(key.len(), count, output, |at| {
+            std::ptr::copy_nonoverlapping(key.as_ptr(), at, key.len());
+        })
+    }
+}
+
+/// Append the row of a packed key of `k` bases, from 33 to 128.
+#[inline(always)]
+pub(crate) fn push_wide_row<H: HighKey>(
+    hi: H,
+    lo: u64,
+    k: usize,
+    count: u64,
+    output: &mut Output<'_>,
+) -> io::Result<()> {
+    assert!(H::holds(k));
+    // SAFETY: `write_dna` writes the bases of a key that has that many.
+    unsafe { push_row_with(k, count, output, |at| hi.write_dna(lo, k, at)) }
 }
 
 /// Messages from an encoder: a chunk, the end of a piece (`None`), or the
@@ -306,10 +337,7 @@ mod tests {
             let mut output = Output::new(Vec::new(), &mut write);
             push_rows(&keys, &counts, k, &mut output).unwrap();
             for (&key, &count) in keys.iter().zip(&counts) {
-                push_row(k, count, &mut output, |bases| {
-                    bases.copy_from_slice(&decode_packed32(key, k)[..k]);
-                })
-                .unwrap();
+                push_row(&decode_packed32(key, k)[..k], count, &mut output).unwrap();
             }
             output.finish().unwrap();
             let expected: String = keys

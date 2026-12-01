@@ -27,7 +27,7 @@ use crate::block::BLOCK;
 use crate::database::{self, DatabaseHeader, KeyOrder, SectionWriter, Summary};
 use crate::disk::Spill;
 use crate::histogram::Tallies;
-use crate::sink::{Output, push_row, push_rows, write_ordered};
+use crate::sink::{Output, push_row, push_rows, push_wide_row, write_ordered};
 use crate::table::{self, Buckets, PackedCounts};
 use crate::table_wide::{self, HighKey, PackedCountsWide};
 use crate::{CountFilter, Counter, Counts, dispatch_wide};
@@ -718,7 +718,7 @@ fn write_sorted_wide<H: HighKey>(
         bucket.sort_unstable_by(|a, b| a.0.cmp_key(a.1, b.0, b.1));
         if !binary {
             for (hi, lo, count) in bucket {
-                push_row(k, count, output, |dna| hi.decode_into(lo, dna))?;
+                push_wide_row(hi, lo, k, count, output)?;
             }
             return Ok(());
         }
@@ -832,7 +832,7 @@ impl Counter {
                 write_ordered(1, 1, writer, |_, output| {
                     if !binary {
                         return entries.iter().try_for_each(|(key, count)| {
-                            push_row(k, *count, output, |dna| dna.copy_from_slice(key))
+                            push_row(key, *count, output)
                         });
                     }
                     let mut sections = SectionWriter::new();

@@ -1082,7 +1082,7 @@ impl<R: Read> DatabaseReader<R> {
         };
         let mut output = Output::new(Vec::new(), &mut write);
         while let Some((key, count)) = self.next_entry()? {
-            push_row(key.len(), count, &mut output, |bases| bases.copy_from_slice(key))?;
+            push_row(key, count, &mut output)?;
         }
         output.finish().map(drop)
     }

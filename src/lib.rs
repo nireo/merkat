@@ -35,7 +35,7 @@ pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use database::Summary;
 pub use query::CountFilter;
 use histogram::Tally;
-use sink::{Output, push_mixed_rows, push_row, write_ordered};
+use sink::{Output, push_mixed_rows, push_row, push_wide_row, write_ordered};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};
 
@@ -241,7 +241,7 @@ impl WideCounts {
                     tally.add(count, 1);
                     if filter.matches(count) {
                         let (hi, lo) = counts.key(partition, l_rem, h);
-                        push_row(k, count, output, |dna| hi.decode_into(lo, dna))?;
+                        push_wide_row(hi, lo, k, count, output)?;
                     }
                 }
             }
@@ -388,6 +388,9 @@ pub struct Counter {
     strand: StrandMode,
     k: usize,
 }
+
+/// Records of long k-mers that are encoded as one piece of the output.
+const PIECE_RECORDS: usize = 32 * 1024;
 
 /// Bytes an output encoder buffers before handing a chunk to the writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
@@ -545,8 +548,11 @@ impl Counter {
                 .map(|first| OutputTable::Packed(counts, first, unit))
                 .collect(),
             Counts::Wide(counts) => {
+                // Few enough records that a piece is ready by the time it is
+                // written: the pieces that others encode meanwhile have to
+                // wait until then.
                 let len = counts.table_count();
-                let step = (len / (self.output_threads * 8).max(1)).clamp(1, 128);
+                let step = (PIECE_RECORDS * len / counts.len().max(1)).clamp(1, len.max(1));
                 (0..len)
                     .step_by(step)
                     .map(|first| OutputTable::Wide(counts, first, (len - first).min(step)))

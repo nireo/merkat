@@ -17,9 +17,10 @@ use crate::database::{
     DatabaseHeader, DatabaseInfo, HEADER_BYTES, KeyOrder, SECTION_HEADER, Section,
     SectionHeader, Sections, Summary, invalid, invalid_counts,
 };
-use crate::sink::{Output, push_mixed_rows, push_row, push_rows};
+use crate::sink::{Output, push_mixed_rows, push_row, push_rows, push_wide_row};
 use crate::sorted::{self, Batch, Sorter};
 use crate::table::key_bits;
+use crate::table_wide::HighKey;
 use crate::{CountFilter, Counter, Error, OUTPUT_CHUNK};
 
 /// Bytes of sections that a thread reads at a time.
@@ -410,7 +411,7 @@ impl Dump {
                     let keys = keys.chunks_exact(k.div_ceil(4));
                     keys.zip(records.counts).try_for_each(|(key, &count)| {
                         if self.filter.matches(count) {
-                            push_row(k, count, output, |bases| unpack_bases(key, bases))
+                            push_raw_row(key, k, count, output)
                         } else {
                             Ok(())
                         }
@@ -548,8 +549,34 @@ fn keep(
     kept
 }
 
+/// Append the row of a whole key of `k` bases.
+fn push_raw_row(key: &[u8], k: usize, count: u64, output: &mut Output<'_>) -> io::Result<()> {
+    match k {
+        ..=40 => push_wide(u16::read_le(key), k, count, output),
+        41..=48 => push_wide(u32::read_le(key), k, count, output),
+        49..=64 => push_wide(u64::read_le(key), k, count, output),
+        65..=96 => push_wide(<[u64; 2]>::read_le(key), k, count, output),
+        97..=128 => push_wide(<[u64; 3]>::read_le(key), k, count, output),
+        _ => {
+            let mut bases = vec![0; k];
+            unpack_bases(key, &mut bases);
+            push_row(&bases, count, output)
+        }
+    }
+}
+
+#[inline(always)]
+fn push_wide<H: HighKey>(
+    (hi, lo): (H, u64),
+    k: usize,
+    count: u64,
+    output: &mut Output<'_>,
+) -> io::Result<()> {
+    push_wide_row(hi, lo, k, count, output)
+}
+
 /// Write the bases of a whole key.
-pub(crate) fn unpack_bases(key: &[u8], bases: &mut [u8]) {
+fn unpack_bases(key: &[u8], bases: &mut [u8]) {
     // Four bases of a byte at a time, from the last.
     let mut at = bases.len();
     for &byte in key {

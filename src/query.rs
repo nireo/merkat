@@ -873,7 +873,7 @@ impl Counter {
                     for (key, &count) in counts {
                         tally.add(count, 1);
                         if filter.matches(count) {
-                            push_row(self.k, count, output, |dna| dna.copy_from_slice(key))?;
+                            push_row(key, count, output)?;
                         }
                     }
                 }

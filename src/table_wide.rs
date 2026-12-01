@@ -76,12 +76,49 @@ pub(crate) trait HighKey: Copy + Eq + Hash + Default + Send + Sync + 'static {
     fn push_le(self, lo: u64, key_bytes: usize, out: &mut Vec<u8>);
     /// Read `(self, lo)` from little-endian key bytes.
     fn read_le(bytes: &[u8]) -> (Self, u64);
+    /// Whether keys of `k` bases can be held.
+    fn holds(k: usize) -> bool;
+    /// Write the `k` bases of `(self, lo)` at `at` as uppercase ASCII DNA.
+    ///
+    /// # Safety
+    /// Keys of `k` bases can be held, and that many bytes are writable.
+    unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8);
     /// Decode `(self, lo)` of length `dna.len()` into uppercase ASCII DNA.
-    fn decode_into(self, lo: u64, dna: &mut [u8]);
+    #[inline(always)]
+    fn decode_into(self, lo: u64, dna: &mut [u8]) {
+        assert!(Self::holds(dna.len()));
+        // SAFETY: that has just been checked, and these bytes are written.
+        unsafe { self.write_dna(lo, dna.len(), dna.as_mut_ptr()) }
+    }
     /// Extract the top `bucket_bits` (`1..=16`) of `(self, lo)` for radix bucketing.
     fn top_bits(self, lo: u64, k: usize, bucket_bits: u32) -> usize;
     /// Lexicographic ordering of `(self, lo)` as unsigned base-4 integers.
     fn cmp_key(self, lo: u64, other_hi: Self, other_lo: u64) -> Ordering;
+}
+
+/// Write `k` bases, of which every word but the first holds 32, at `at`.
+///
+/// # Safety
+/// There are more than 32 bases for each word but the first, and at most 32
+/// more than that, and `k` bytes are writable.
+#[inline(always)]
+unsafe fn write_words<const WORDS: usize>(at: *mut u8, k: usize, words: [u64; WORDS]) {
+    let first = k - 32 * (WORDS - 1);
+    debug_assert!(WORDS > 1 && (1..=32).contains(&first));
+    for (index, &word) in words.iter().enumerate() {
+        let (start, bases) = match index {
+            0 => (0, first),
+            _ => (first + 32 * (index - 1), 32),
+        };
+        // SAFETY: 32 bytes are written from the start of each word, which is
+        // within the key, as there is another word after the first. What the
+        // first has beyond its bases is written over.
+        unsafe {
+            at.add(start)
+                .cast::<[u8; 32]>()
+                .write_unaligned(decode_packed32(word, bases));
+        }
+    }
 }
 
 macro_rules! impl_scalar_high_key {
@@ -110,12 +147,15 @@ macro_rules! impl_scalar_high_key {
             }
 
             #[inline(always)]
-            fn decode_into(self, lo: u64, dna: &mut [u8]) {
-                let split = dna.len() - 32;
-                let high = decode_packed32(u64::from(self), split);
-                let low = decode_packed32(lo, 32);
-                dna[..split].copy_from_slice(&high[..split]);
-                dna[split..].copy_from_slice(&low);
+            fn holds(k: usize) -> bool {
+                (33..=32 + 4 * ($buf_len - 8)).contains(&k)
+            }
+
+            #[inline(always)]
+            unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8) {
+                // SAFETY: there are 33 to 64 bases. The last 32 are written
+                // over what is left of the first.
+                unsafe { write_words(at, k, [u64::from(self), lo]) }
             }
 
             #[inline(always)]
@@ -161,14 +201,14 @@ impl HighKey for [u64; 2] {
     }
 
     #[inline(always)]
-    fn decode_into(self, lo: u64, dna: &mut [u8]) {
-        let split = dna.len() - 64;
-        let w2 = decode_packed32(self[1], split);
-        let w1 = decode_packed32(self[0], 32);
-        let w0 = decode_packed32(lo, 32);
-        dna[..split].copy_from_slice(&w2[..split]);
-        dna[split..split + 32].copy_from_slice(&w1);
-        dna[split + 32..].copy_from_slice(&w0);
+    fn holds(k: usize) -> bool {
+        (65..=96).contains(&k)
+    }
+
+    #[inline(always)]
+    unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { write_words(at, k, [self[1], self[0], lo]) }
     }
 
     #[inline(always)]
@@ -210,16 +250,14 @@ impl HighKey for [u64; 3] {
     }
 
     #[inline(always)]
-    fn decode_into(self, lo: u64, dna: &mut [u8]) {
-        let split = dna.len() - 96;
-        let w3 = decode_packed32(self[2], split);
-        let w2 = decode_packed32(self[1], 32);
-        let w1 = decode_packed32(self[0], 32);
-        let w0 = decode_packed32(lo, 32);
-        dna[..split].copy_from_slice(&w3[..split]);
-        dna[split..split + 32].copy_from_slice(&w2);
-        dna[split + 32..split + 64].copy_from_slice(&w1);
-        dna[split + 64..].copy_from_slice(&w0);
+    fn holds(k: usize) -> bool {
+        (97..=128).contains(&k)
+    }
+
+    #[inline(always)]
+    unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { write_words(at, k, [self[2], self[1], self[0], lo]) }
     }
 
     #[inline(always)]
