@@ -7,6 +7,7 @@ use std::path::Path;
 mod block;
 pub mod database;
 mod disk;
+mod dump;
 mod gzip;
 mod histogram;
 pub mod input;
@@ -25,6 +26,7 @@ mod table_wide;
 #[doc(hidden)]
 pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
+pub use dump::Dump;
 pub use histogram::Histogram;
 pub use input::InputStats;
 #[doc(hidden)]

@@ -7,8 +7,9 @@
 //! The **header** has 32 bytes: magic `KBOLTDB\0` (8 bytes), version (u16, 3),
 //! flags (u8: bit 0 = canonical, bit 1 = sections ascend), key order (u8, see
 //! below), a checksum of the header (u32), k (u64), and the seed of the hash
-//! (u64, zero unless keys are in hash order). Unknown versions, flags, or
-//! orders are rejected.
+//! (u64, zero unless keys are in hash order, and then 0x6b626f6c74207632, so
+//! that the same k-mer has the same hash in all databases). Unknown versions,
+//! flags, orders, or seeds are rejected.
 //!
 //! A **section** starts with 16 bytes: its number of records (u32, at least
 //! one), the number of bytes that follow (u32), and a checksum of those (u64).
@@ -94,7 +95,7 @@ const MAGIC: &[u8; 8] = b"KBOLTDB\0";
 const END_MAGIC: &[u8; 8] = b"KBOLTEND";
 /// The only version read or written.
 const VERSION: u16 = 3;
-const HEADER_BYTES: usize = 32;
+pub(crate) const HEADER_BYTES: usize = 32;
 pub(crate) const SECTION_HEADER: usize = 16;
 const END_BYTES: usize = 16;
 /// Blocks after which a writer closes a section.
@@ -163,7 +164,7 @@ pub(crate) struct SectionHeader {
 }
 
 impl SectionHeader {
-    fn new(header: &[u8; SECTION_HEADER]) -> Self {
+    pub(crate) fn new(header: &[u8; SECTION_HEADER]) -> Self {
         Self {
             records: u32::from_le_bytes(header[..4].try_into().unwrap()),
             bytes: u32::from_le_bytes(header[4..8].try_into().unwrap()),
@@ -464,9 +465,8 @@ impl DatabaseHeader {
         header
     }
 
-    /// Read and validate the header, and return it with the hash of its keys
-    /// (only meaningful for keys in hash order).
-    fn read(reader: &mut impl Read) -> io::Result<(Self, Mixer)> {
+    /// Read and validate the header.
+    fn read(reader: &mut impl Read) -> io::Result<Self> {
         let mut bytes = [0; HEADER_BYTES];
         // The magic and version first, so that other files are named as such
         // even when shorter than a header.
@@ -487,10 +487,10 @@ impl DatabaseHeader {
         let order = KeyOrder::from_byte(bytes[11])?;
         let seed = u64::from_le_bytes(bytes[24..].try_into().unwrap());
         if flags & !ALL_FLAGS != 0
-            || (order != KeyOrder::Hash && seed != 0)
+            || seed != if order == KeyOrder::Hash { table::SEED } else { 0 }
             || (order == KeyOrder::Unordered && flags & FLAG_ASCENDING != 0)
         {
-            return Err(invalid("unsupported database flags"));
+            return Err(invalid("unsupported database flags or hash"));
         }
         let k = usize::try_from(u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
             .map_err(|_| invalid("database k does not fit this platform"))?;
@@ -516,7 +516,12 @@ impl DatabaseHeader {
             order,
             ascending: flags & FLAG_ASCENDING != 0,
         };
-        Ok((header, Mixer::new(table::key_bits(k.min(32)), seed)))
+        Ok(header)
+    }
+
+    /// The hash of its keys, if they are in hash order.
+    pub(crate) fn mixer(&self) -> Mixer {
+        Mixer::new(table::key_bits(self.k.min(32)), table::SEED)
     }
 
     /// How the keys of its blocks are stored.
@@ -652,8 +657,13 @@ impl DatabaseInfo {
     /// Read the header and the footer of a database, and nothing between them.
     /// Leaves the reader where the sections start.
     pub fn read(reader: &mut (impl Read + Seek)) -> io::Result<Self> {
+        Ok(Self::read_with_footer(reader)?.0)
+    }
+
+    /// Do that, and return where the footer is, too.
+    pub(crate) fn read_with_footer(reader: &mut (impl Read + Seek)) -> io::Result<(Self, u64)> {
         let start = reader.stream_position()?;
-        let (header, _) = DatabaseHeader::read(reader)?;
+        let header = DatabaseHeader::read(reader)?;
         let incomplete = || invalid("incomplete database");
         let length = reader.seek(SeekFrom::End(0))? - start;
         let after_header = length
@@ -666,7 +676,7 @@ impl DatabaseInfo {
         if &end[8..] != END_MAGIC || footer > after_header + SECTION_HEADER as u64 {
             return Err(incomplete());
         }
-        reader.seek(SeekFrom::End(-(END_BYTES as i64) - footer as i64))?;
+        let footer_start = reader.seek(SeekFrom::End(-(END_BYTES as i64) - footer as i64))?;
         let mut section = [0; SECTION_HEADER];
         reader.read_exact(&mut section)?;
         let section = SectionHeader::new(&section);
@@ -678,7 +688,7 @@ impl DatabaseInfo {
         section.check(&bytes)?;
         let summary = Summary::from_bytes(&bytes)?;
         reader.seek(SeekFrom::Start(start + HEADER_BYTES as u64))?;
-        Ok(Self { header, summary })
+        Ok((Self { header, summary }, footer_start))
     }
 }
 
@@ -702,7 +712,6 @@ impl DatabaseInfo {
 pub(crate) struct Sections<R> {
     reader: R,
     pub(crate) header: DatabaseHeader,
-    pub(crate) mixer: Mixer,
     /// The header of the section that comes next.
     next: SectionHeader,
     /// Records of the sections so far.
@@ -713,13 +722,12 @@ pub(crate) struct Sections<R> {
 impl<R: Read> Sections<R> {
     /// Read and validate the header.
     pub(crate) fn new(mut reader: R) -> io::Result<Self> {
-        let (header, mixer) = DatabaseHeader::read(&mut reader)?;
+        let header = DatabaseHeader::read(&mut reader)?;
         let mut next = [0; SECTION_HEADER];
         reader.read_exact(&mut next)?;
         Ok(Self {
             reader,
             header,
-            mixer,
             next: SectionHeader::new(&next),
             records: 0,
             summary: None,
@@ -899,6 +907,7 @@ pub(crate) fn invalid_counts() -> io::Error {
 /// 100 KB, or a block of k-mers if that is more), not the entry count.
 pub struct DatabaseReader<R> {
     sections: Sections<R>,
+    mixer: Mixer,
     /// The current section's bytes, and how far it has been decoded.
     bytes: Vec<u8>,
     length: usize,
@@ -924,6 +933,7 @@ impl<R: Read> DatabaseReader<R> {
 
     fn with_sections(sections: Sections<R>) -> Self {
         Self {
+            mixer: sections.header.mixer(),
             sections,
             bytes: Vec::new(),
             length: 0,
@@ -1056,7 +1066,7 @@ impl<R: Read> DatabaseReader<R> {
     fn packed_key(&self) -> u64 {
         let value = self.values[self.position];
         match self.sections.header.order {
-            KeyOrder::Hash => self.sections.mixer.unmix(value),
+            KeyOrder::Hash => self.mixer.unmix(value),
             _ => value,
         }
     }
@@ -1614,7 +1624,7 @@ mod tests {
         let sum = checksum(0, &seeded[..HEADER_BYTES]) as u32;
         seeded[12..16].copy_from_slice(&sum.to_le_bytes());
         let error = read(&seeded).unwrap_err().to_string();
-        assert!(error.contains("flags"), "{error}");
+        assert!(error.contains("hash"), "{error}");
     }
 
     #[test]
