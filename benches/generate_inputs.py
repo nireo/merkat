@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the synthetic FASTQ inputs used by compare.py and pipeline.py.
+"""Generate the synthetic FASTQ inputs used by compare.py.
 
 Writes three files to target/read-profile/inputs (or --output):
 
