@@ -479,13 +479,18 @@ fn keep(
     kept_extra: &mut Vec<u8>,
 ) -> usize {
     let (least, most) = (filter.min_count, filter.max_count.unwrap_or(u64::MAX));
+    if size > 0 {
+        for (extra, &count) in extra.chunks_exact(size).zip(&decoded.counts[..n]) {
+            if count >= least && count <= most {
+                kept_extra.extend_from_slice(extra);
+            }
+        }
+    }
+    // Which records match is as good as random, so nothing branches on it.
     let mut kept = 0;
     for index in 0..n.min(MAX_RECORDS) {
         let count = decoded.counts[index];
         let matches = count >= least && count <= most;
-        if size > 0 && matches {
-            kept_extra.extend_from_slice(&extra[index * size..][..size]);
-        }
         decoded.values[kept] = decoded.values[index];
         decoded.counts[kept] = count;
         kept += usize::from(matches);

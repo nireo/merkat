@@ -625,7 +625,8 @@ impl<'a> Block<'a> {
                 while bits != 0 {
                     // The clear bits before this one.
                     let steps = 64 * word + bits.trailing_zeros() as usize - index;
-                    let above = (steps as u64) << (low / 2) << (low - low / 2);
+                    // (There are none if the low bits are all of them.)
+                    let above = (steps as u64) << (low % 64);
                     let value = above | field(lows, index, low);
                     values.add(index).write(value.wrapping_add(base));
                     index += 1;
