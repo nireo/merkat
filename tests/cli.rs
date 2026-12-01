@@ -359,6 +359,7 @@ fn dump_rejects_invalid_databases_and_identifies_input() {
     // A byte of the only block.
     let mut damaged = binary.clone();
     damaged[50] ^= 1;
+    let temp = TempDir::new();
     for input in [
         b"".to_vec(),
         b"not a database".to_vec(),
@@ -367,10 +368,25 @@ fn dump_rejects_invalid_databases_and_identifies_input() {
         version,
         damaged,
     ] {
-        let output = run(&["dump"], &input);
-        assert!(!output.status.success());
-        assert!(!output.stderr.is_empty());
+        for command in [&["dump"][..], &["dump", "--sorted"], &["histogram"]] {
+            let output = run(command, &input);
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(!output.stderr.is_empty());
+        }
+        // A file is read in another way.
+        let file = temp.file("damaged.kbolt", &input);
+        let output = run(&["dump", &file], b"");
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("damaged.kbolt"));
     }
+    // Of a file, the end is looked at first, so that one that is incomplete
+    // is refused before anything is written.
+    let keep = temp.file("keep.tsv", b"keep me\n");
+    let short = temp.file("short.kbolt", &binary[..binary.len() - 1]);
+    let output = run(&["dump", &short, "-o", &keep], b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete"));
+    assert_eq!(fs::read(keep).unwrap(), b"keep me\n");
     let temp = TempDir::new();
     let bad = temp.file("bad.kbolt", b"bad");
     let keep = temp.file("keep.tsv", b"keep me\n");
@@ -767,4 +783,246 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(message), "{arguments:?}: {stderr}");
     }
+}
+
+/// Reads of a small genome with errors, so that counts differ.
+fn reads(number: usize, length: usize) -> Vec<u8> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state >> 11
+    };
+    let genome: Vec<u8> = (0..3000).map(|_| b"ACGT"[(random() & 3) as usize]).collect();
+    let mut reads = Vec::new();
+    for _ in 0..number {
+        let start = random() as usize % (genome.len() - length);
+        reads.extend_from_slice(b">r\n");
+        for &base in &genome[start..start + length] {
+            let wrong = random() % 60 == 0;
+            reads.push(if wrong { b"ACGTN"[(random() % 5) as usize] } else { base });
+        }
+        reads.push(b'\n');
+    }
+    reads
+}
+
+/// The rows of a histogram.
+fn spectrum(text: &[u8]) -> BTreeMap<u64, u64> {
+    let text = std::str::from_utf8(text).unwrap();
+    text.lines()
+        .map(|line| {
+            let (count, kmers) = line.split_once('\t').unwrap();
+            (count.parse().unwrap(), kmers.parse().unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn histograms_are_the_same_from_every_source() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(300, 170));
+    let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
+    let (database, file) = (path("counts.kbolt"), path("counts.hist"));
+    for k in ["5", "21", "32", "40", "130"] {
+        let counts = table(&run(&["count", "-k", k, &input], b""));
+        let mut expected = BTreeMap::new();
+        for count in counts.values() {
+            *expected.entry(*count).or_insert(0) += 1;
+        }
+        assert!(expected.len() > 2, "k={k}");
+        // By itself, on stdout; with no k-mers written.
+        let only = run(&["count", "-k", k, "--histogram", "-", &input], b"");
+        assert_eq!(spectrum(&only.stdout), expected, "k={k}");
+        assert!(only.stdout.is_ascii() && only.stderr.is_empty());
+        for memory in [&[][..], &["-m", "64M"]] {
+            if !memory.is_empty() && k.parse::<usize>().unwrap() > 32 {
+                continue;
+            }
+            // Beside the k-mers, of which some are left out.
+            for limits in [&[][..], &["--min-count", "2", "--max-count", "9"]] {
+                for sorted in [&[][..], &["--sorted"]] {
+                    let common =
+                        [&["count", "-k", k, "--histogram", &file], memory, limits, sorted];
+                    let common = common.concat();
+                    let kept = |count: &u64| limits.is_empty() || (2..=9).contains(count);
+                    let mut written = counts.clone();
+                    written.retain(|_, count| kept(count));
+                    let mut within = expected.clone();
+                    within.retain(|count, _| kept(count));
+
+                    let tsv = run(&[&common[..], &["-o", "-", &input]].concat(), b"");
+                    assert_eq!(table(&tsv), written, "k={k} {common:?}");
+                    assert_eq!(spectrum(&fs::read(&file).unwrap()), expected);
+                    fs::remove_file(&file).unwrap();
+
+                    let binary = ["--format", "binary", "-o", &database, &input];
+                    assert!(run(&[&common[..], &binary].concat(), b"").status.success());
+                    assert_eq!(spectrum(&fs::read(&file).unwrap()), expected);
+                    assert_eq!(table(&run(&["dump", &database], b"")), written);
+                    let bytes = fs::read(&database).unwrap();
+                    for (args, rows) in [
+                        (&["histogram"][..], &within),
+                        (&["histogram", "--all"], &expected),
+                    ] {
+                        let of_file = run(&[args, &[&database]].concat(), b"");
+                        assert_eq!(spectrum(&of_file.stdout), *rows, "{args:?}");
+                        let of_pipe = run(args, &bytes);
+                        assert_eq!(of_pipe.stdout, of_file.stdout, "{args:?}");
+                    }
+                }
+            }
+        }
+    }
+    let small = run(&["count", "-k", "5", "--format", "binary", &input], b"").stdout;
+    let full = run(&["histogram", "--full", "--max-count", "30"], &small).stdout;
+    assert_eq!(spectrum(&full).keys().copied().max(), spectrum(&full).keys().copied().nth_back(0));
+    let rows: Vec<u64> = spectrum(&full).into_keys().collect();
+    assert!(rows.iter().enumerate().all(|(index, &count)| count == index as u64 + 1));
+    let some = run(&["histogram", "--min-count", "3", "--max-count", "30"], &small).stdout;
+    assert!(spectrum(&some).into_keys().all(|count| (3..=30).contains(&count)));
+    // No input is no rows.
+    let none = run(&["count", "-k", "5", "--histogram", "-"], b"");
+    assert!(none.status.success() && none.stdout.is_empty());
+}
+
+#[test]
+fn dump_filters_and_sorts_whatever_the_database_and_the_threads() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(400, 170));
+    let database = temp.0.join("counts.kbolt");
+    let database = database.to_str().unwrap();
+    for k in ["4", "21", "32", "40", "130"] {
+        let counts = table(&run(&["count", "-k", k, &input], b""));
+        for order in [&[][..], &["--sorted"]] {
+            let count = ["count", "-k", k, "--format", "binary", "-o", database, &input];
+            assert!(run(&[&count[..], order].concat(), b"").status.success());
+            let bytes = fs::read(database).unwrap();
+            let plain = run(&["dump", "-t", "1", database], b"");
+            assert_eq!(table(&plain), counts, "k={k}");
+            for (least, most) in [(1, None), (2, None), (1, Some(1)), (3, Some(8)), (9, Some(3))] {
+                let (least_text, most_text) = (format!("{least}"), format!("{}", most.unwrap_or(0)));
+                let mut args = vec!["dump", "--min-count", &least_text];
+                if most.is_some() {
+                    args.extend(["--max-count", &most_text]);
+                }
+                let matching = |count: &u64| *count >= least && most.is_none_or(|most| *count <= most);
+                let expected: Vec<_> = rows(&plain)
+                    .into_iter()
+                    .filter(|(_, count)| matching(count))
+                    .collect();
+                for threads in ["1", "2", "7"] {
+                    let args = [&args[..], &["-t", threads]].concat();
+                    // In the order of the database, from a file and a pipe.
+                    let of_file = run(&[&args[..], &[database]].concat(), b"");
+                    assert!(rows(&of_file) == expected, "k={k} {args:?}");
+                    assert!(run(&args, &bytes).stdout == of_file.stdout);
+                    // Sorted, in memory and mostly on disk.
+                    let mut in_order = expected.clone();
+                    in_order.sort();
+                    for memory in [&[][..], &["-m", "64M"]] {
+                        let sorted = [&args[..], &["--sorted"], memory].concat();
+                        let of_file = run(&[&sorted[..], &[database]].concat(), b"");
+                        assert!(rows(&of_file) == in_order, "k={k} {sorted:?}");
+                        assert!(run(&sorted, &bytes).stdout == of_file.stdout);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inputs_can_be_listed_in_files() {
+    let temp = TempDir::new();
+    let first = temp.file("first.fa", b">x\nACGTA\n");
+    let second = temp.file("second name.fa", &gzip(b">y\nACGTA\n"));
+    let list = temp.file("list", format!("{first}\r\n\n{second}").as_bytes());
+    let expected = table(&run(&["count", "-k", "3", &first, &second], b""));
+    let at = format!("@{list}");
+    assert_eq!(table(&run(&["count", "-k", "3", &at], b"")), expected);
+    let names = format!("{first}\n{second}\n");
+    assert_eq!(table(&run(&["count", "-k", "3", "@-"], names.as_bytes())), expected);
+    let three = table(&run(&["count", "-k", "3", &first, &at, "-"], b">z\nACG\n"));
+    assert_eq!(three["ACG"], 3 * expected["ACG"] / 2 + 1);
+    // Nothing listed is nothing counted, and a list must be there.
+    let empty = format!("@{}", temp.file("empty", b"\n"));
+    assert!(table(&run(&["count", "-k", "3", &empty], b"")).is_empty());
+    let missing = run(&["count", "-k", "3", "@/nonexistent/list"], b"");
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("/nonexistent/list"));
+    // A listed file must not be written to either.
+    let refused = run(&["count", "-k", "3", "-o", &first, &at], b"");
+    assert!(!refused.status.success());
+    assert_eq!(fs::read(&first).unwrap(), b">x\nACGTA\n");
+}
+
+#[test]
+fn summaries_say_what_was_counted() {
+    let temp = TempDir::new();
+    let input = temp.file("odd \"name\".fa", b">x\nACGTAAAAAA\n>y\nACGNT\n");
+    let path = temp.0.join("summary.json");
+    let path = path.to_str().unwrap();
+    for (k, written) in [("3", "4"), ("33", "0")] {
+        let output = run(&["count", "-k", k, "--summary", path, &input], b"");
+        assert!(output.status.success());
+        let text = fs::read_to_string(path).unwrap();
+        let fields: Vec<&str> = text.lines().map(str::trim).collect();
+        for field in [
+            &format!("\"k\": {k},"),
+            "\"canonical\": true,",
+            "\"records\": 2,",
+            "\"bases\": 15,",
+            &format!("\"written\": {written}"),
+            "\"max_count\": null,",
+        ] {
+            assert!(fields.contains(&field), "{field}: {text}");
+        }
+        assert!(text.contains("odd \\\"name\\\".fa\"]"), "{text}");
+    }
+    // ACG (and CGT) three times, GTA (TAC) once, TAA once, AAA four times.
+    let output = run(
+        &["count", "-k", "3", "--min-count", "2", "--histogram", path, "--summary", "-", &input],
+        b"",
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    for field in [
+        "\"total\": 9,",
+        "\"distinct\": 4,",
+        "\"unique\": 2,",
+        "\"max_count\": 4,",
+        "\"written\": 0",
+        "\"min_count\": 2,",
+        "\"output\": null,",
+    ] {
+        assert!(text.contains(field), "{field}: {text}");
+    }
+}
+
+#[test]
+fn outputs_must_differ_and_not_be_inputs() {
+    let temp = TempDir::new();
+    let input = temp.file("input.fa", b">x\nACGT\n");
+    let there = temp.file("there", b"keep me\n");
+    let new = temp.0.join("new");
+    let new = new.to_str().unwrap();
+    for args in [
+        &["--histogram", "-", "-o", "-"][..],
+        &["--histogram", "-", "--summary", "-"],
+        &["--histogram", &there, "-o", &there],
+        &["--histogram", new, "--summary", new],
+        &["--histogram", &input],
+        &["--summary", &input],
+    ] {
+        let output = run(&[&["count", "-k", "3", &input], args].concat(), b"");
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(fs::read(there).unwrap(), b"keep me\n");
+    assert_eq!(fs::read(&input).unwrap(), b">x\nACGT\n");
+    assert!(!temp.0.join("new").exists());
+    let discarded = ["--histogram", "/dev/null", "--summary", "/dev/null", "-o", "/dev/null"];
+    let output = run(&[&["count", "-k", "3", &input], &discarded[..]].concat(), b"");
+    #[cfg(unix)]
+    assert!(output.status.success());
 }

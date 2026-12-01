@@ -1,15 +1,18 @@
 mod output;
+mod summary;
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kbolt::database::DatabaseReader;
+use kbolt::database::{DatabaseInfo, Summary};
 use kbolt::input::{self, InputStats, Progress};
-use kbolt::{CountFilter, DiskCounter, ParallelCounter, ParallelInput, StrandMode};
+use kbolt::{
+    CountFilter, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput, StrandMode,
+};
 use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
@@ -26,23 +29,68 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Count k-mers; the distinct-k-mer table remains in memory
+    /// Count k-mers of FASTA or FASTQ files
     Count(CountArgs),
-    /// Stream a kbolt binary database as TSV; errors may leave partial output
-    Dump {
-        /// Binary database file; '-' means stdin
-        #[arg(default_value = "-")]
-        input: PathBuf,
-        /// TSV output file; '-' means stdout
-        #[arg(short, long, default_value = "-")]
-        output: PathBuf,
-    },
+    /// Write a kbolt database as TSV; errors may leave partial output
+    Dump(DumpArgs),
+    /// Write how many k-mers of a kbolt database were seen how many times
+    Histogram(HistogramArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Tsv,
     Binary,
+}
+
+/// Which k-mers to write, by how often they were seen.
+#[derive(Args)]
+struct FilterArgs {
+    /// Write only k-mers seen at least this many times
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: u64,
+    /// Write only k-mers seen at most this many times
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    max_count: Option<u64>,
+}
+
+impl FilterArgs {
+    fn filter(&self) -> CountFilter {
+        CountFilter {
+            min_count: self.min_count,
+            max_count: self.max_count,
+        }
+    }
+}
+
+/// What to do the work with.
+#[derive(Args)]
+struct ResourceArgs {
+    /// Counting workers; input readers run separately [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
+    /// Work within about this much memory, such as 4G or 500M, and keep what
+    /// does not fit in a temporary file (k <= 32) [default: three quarters of
+    /// the machine's memory]
+    #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
+    memory: Option<u64>,
+    /// Directory for temporary files, where they are needed [default: the
+    /// system's]
+    #[arg(long, value_name = "DIR")]
+    temp_dir: Option<PathBuf>,
+}
+
+impl ResourceArgs {
+    fn memory(&self) -> u64 {
+        self.memory
+            .unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY))
+    }
+
+    fn directory(&self) -> PathBuf {
+        self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
+    }
 }
 
 #[derive(Args)]
@@ -53,45 +101,87 @@ struct CountArgs {
     /// Count forward strands separately instead of canonicalizing
     #[arg(long)]
     forward: bool,
-    /// Counting workers; input readers run separately
-    #[arg(short = 't', long, default_value_t = 1, value_parser = parse_threads)]
-    threads: usize,
+    #[command(flatten)]
+    resources: ResourceArgs,
     /// Concurrent input-file readers (bounded by input count)
     #[arg(long, default_value_t = 2, value_parser = parse_threads)]
     readers: usize,
-    /// Count within about this much memory, such as 4G or 500M, and keep what
-    /// does not fit in a temporary file (k <= 32) [default: three quarters of
-    /// the machine's memory]
-    #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
-    memory: Option<u64>,
-    /// Directory for temporary files, where they are needed [default: the
-    /// system's]
-    #[arg(long, value_name = "DIR")]
-    temp_dir: Option<PathBuf>,
     /// Write k-mers in alphabetical order. Sorting takes one more pass over
     /// the distinct k-mers, and a second temporary file of 8 bytes each if
     /// they do not fit in memory
     #[arg(long)]
     sorted: bool,
-    /// Write only k-mers seen at least this many times
-    #[arg(long, value_name = "N", default_value_t = 1,
-          value_parser = clap::value_parser!(u64).range(1..))]
-    min_count: u64,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Write how many k-mers were seen how many times to this file ('-' means
+    /// stdout), of all k-mers, including those that the limits on their counts
+    /// leave out. Without --output, no k-mers are written
+    #[arg(long, value_name = "FILE")]
+    histogram: Option<PathBuf>,
+    /// Write what was counted, and how, to this file as JSON ('-' means stdout)
+    #[arg(long, value_name = "FILE")]
+    summary: Option<PathBuf>,
     /// Print the wall time of each phase on stderr
     #[arg(long)]
     timings: bool,
     /// Output encoding (binary files can be exported with 'kbolt dump')
     #[arg(long = "format", value_enum, default_value = "tsv")]
     format: OutputFormat,
-    /// Output file; '-' means stdout
-    #[arg(short, long, default_value = "-")]
-    output: PathBuf,
+    /// Output file; '-' means stdout [default: - unless there is a --histogram]
+    #[arg(short, long)]
+    output: Option<PathBuf>,
     /// Report periodic progress and a final summary on stderr
     #[arg(long)]
     progress: bool,
-    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin
+    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
+    /// '@FILE' the files that FILE lists, one per line
     #[arg(value_name = "INPUT", default_value = "-")]
     inputs: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct DumpArgs {
+    /// Database file; '-' means stdin
+    #[arg(default_value = "-")]
+    input: PathBuf,
+    /// TSV output file; '-' means stdout
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Write k-mers in alphabetical order, sorting them if the database is
+    /// not sorted
+    #[arg(long)]
+    sorted: bool,
+    #[command(flatten)]
+    resources: ResourceArgs,
+}
+
+#[derive(Args)]
+struct HistogramArgs {
+    /// Database file; '-' means stdin
+    #[arg(default_value = "-")]
+    input: PathBuf,
+    /// Output file; '-' means stdout
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    /// Leave out smaller counts
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    min_count: u64,
+    /// Leave out larger counts
+    #[arg(long, value_name = "N")]
+    max_count: Option<u64>,
+    /// Include the k-mers that were counted but, by the limits on their
+    /// counts, are not in the database
+    #[arg(long)]
+    all: bool,
+    /// Write a row for every count, also where there is no k-mer
+    #[arg(long)]
+    full: bool,
+}
+
+fn all_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 fn parse_threads(value: &str) -> Result<usize, String> {
@@ -167,25 +257,42 @@ fn count_files<'a>(
 fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
         Command::Count(args) => count(args),
-        Command::Dump { input, output } => dump(input, output),
+        Command::Dump(args) => dump(args),
+        Command::Histogram(args) => histogram(args),
     }
 }
 
-fn check_output(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
-    if output.as_os_str() == "-" {
+fn is_stdio(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// Refuse to write to any of the inputs, or to one file twice.
+fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
+    if outputs.iter().filter(|path| is_stdio(path)).count() > 1 {
+        return Err(io::Error::other("stdout ('-') may only be written to once"));
+    }
+    // Files that exist by what they are; those that do not are created only
+    // if they are named, so their names tell them apart. Devices may repeat.
+    let mut files = Vec::new();
+    for &output in outputs.iter().filter(|path| !is_stdio(path)) {
+        let path = match std::fs::canonicalize(output) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => output.to_owned(),
+            Err(error) => return Err(about(output)(error)),
+        };
+        if path.is_file() || !path.exists() {
+            if files.contains(&path) {
+                return Err(io::Error::other("outputs must not be the same file"));
+            }
+            files.push(path);
+        }
+    }
+    if !files.iter().any(|path| path.exists()) {
         return Ok(());
     }
-    let output_path = match std::fs::canonicalize(output) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for path in inputs {
-        if path.as_os_str() != "-"
-            && std::fs::canonicalize(path).map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-            })? == output_path
-        {
+    for path in inputs.iter().filter(|path| !is_stdio(path)) {
+        let input = std::fs::canonicalize(path).map_err(about(path))?;
+        if files.contains(&input) {
             return Err(io::Error::other("output must not be an input file"));
         }
     }
@@ -193,45 +300,170 @@ fn check_output(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
 }
 
 fn output_writer(output: &Path) -> io::Result<Box<dyn Write>> {
-    Ok(if output.as_os_str() == "-" {
-        Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout().lock()))
+    if is_stdio(output) {
+        let stdout = io::stdout().lock();
+        return Ok(Box::new(BufWriter::with_capacity(BUFFER_SIZE, stdout)));
+    }
+    let file = File::create(output).map_err(about(output))?;
+    Ok(Box::new(OutputFile::new(file)))
+}
+
+/// An error about the file at `path`.
+fn about(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// A database that can be read in any order, or only from start to end.
+enum Database {
+    File(File),
+    Stream(Box<dyn Read + Send>),
+}
+
+fn open_database(path: &Path) -> io::Result<Database> {
+    if is_stdio(path) {
+        return Ok(Database::Stream(Box::new(io::stdin())));
+    }
+    let file = File::open(path).map_err(about(path))?;
+    Ok(if file.metadata().map_err(about(path))?.is_file() {
+        Database::File(file)
     } else {
-        Box::new(OutputFile::new(File::create(output)?))
+        Database::Stream(Box::new(file))
     })
 }
 
-fn dump(input: PathBuf, output: PathBuf) -> io::Result<()> {
-    check_output(std::slice::from_ref(&input), &output)?;
-    let with_input = |error: io::Error| {
-        io::Error::new(error.kind(), format!("{}: {error}", input.display()))
+fn dump(args: DumpArgs) -> io::Result<()> {
+    check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
+    let dump = Dump::new(args.resources.threads)
+        .filter(args.filter.filter())
+        .sorted(args.sorted)
+        .memory(args.resources.memory())
+        .directory(args.resources.directory());
+    let mut writer = LazyOutput::new(&args.output);
+    let written = match open_database(&args.input)? {
+        Database::File(file) => dump.write_file_tsv(file, &mut writer),
+        Database::Stream(reader) => dump.write_tsv(reader, &mut writer),
     };
-    let source: Box<dyn Read> = if input.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
-    } else {
-        Box::new(File::open(&input).map_err(with_input)?)
-    };
-    let reader =
-        DatabaseReader::new(BufReader::with_capacity(BUFFER_SIZE, source)).map_err(with_input)?;
-    let mut writer = output_writer(&output).map_err(|error| {
-        io::Error::new(error.kind(), format!("{}: {error}", output.display()))
-    })?;
-    reader.write_tsv(&mut writer).map_err(with_input)?;
+    written.map_err(about(&args.input))?;
     writer.flush()
 }
 
-fn count(args: CountArgs) -> io::Result<()> {
-    if args.inputs.iter().filter(|path| path.as_os_str() == "-").count() > 1 {
+/// An output that is opened when something is written to it: errors found
+/// before that leave what is there untouched.
+struct LazyOutput<'a> {
+    path: &'a Path,
+    writer: Option<Box<dyn Write>>,
+}
+
+impl<'a> LazyOutput<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, writer: None }
+    }
+
+    fn open(&mut self) -> io::Result<&mut Box<dyn Write>> {
+        if self.writer.is_none() {
+            self.writer = Some(output_writer(self.path)?);
+        }
+        Ok(self.writer.as_mut().expect("it has just been opened"))
+    }
+}
+
+impl Write for LazyOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.open()?.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.open()?.flush()
+    }
+}
+
+fn histogram(args: HistogramArgs) -> io::Result<()> {
+    check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
+    let info = match open_database(&args.input)? {
+        Database::File(mut file) => DatabaseInfo::read(&mut file),
+        Database::Stream(reader) => DatabaseInfo::read_through(reader),
+    };
+    let Summary {
+        filter, histogram, ..
+    } = info.map_err(about(&args.input))?.summary;
+    let rows = CountFilter {
+        min_count: args.min_count,
+        max_count: args.max_count,
+    };
+    let histogram = if args.all {
+        histogram
+    } else {
+        histogram.filtered(filter)
+    };
+    write_histogram(&histogram.filtered(rows), args.full.then_some(rows), &args.output)
+}
+
+fn write_histogram(
+    histogram: &Histogram,
+    full: Option<CountFilter>,
+    output: &Path,
+) -> io::Result<()> {
+    let mut writer = output_writer(output)?;
+    match full {
+        Some(rows) => histogram.write_full_tsv(rows, &mut writer)?,
+        None => histogram.write_tsv(&mut writer)?,
+    }
+    writer.flush()
+}
+
+/// The inputs, with those of the lists among them.
+fn expand_lists(inputs: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for input in inputs {
+        let Some(list) = input.to_str().and_then(|name| name.strip_prefix('@')) else {
+            files.push(input);
+            continue;
+        };
+        let reader: Box<dyn Read> = if list == "-" {
+            Box::new(io::stdin())
+        } else {
+            Box::new(File::open(list).map_err(about(Path::new(list)))?)
+        };
+        for line in BufReader::new(reader).lines() {
+            let line = line.map_err(about(Path::new(list)))?;
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                files.push(PathBuf::from(line));
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn count(mut args: CountArgs) -> io::Result<()> {
+    args.inputs = expand_lists(std::mem::take(&mut args.inputs))?;
+    if args.inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
         return Err(io::Error::other("stdin ('-') may only be specified once"));
     }
-    // Open output only after all input has been read and validated.
-    check_output(&args.inputs, &args.output)?;
+    if args.output.is_none() && args.histogram.is_none() {
+        args.output = Some(PathBuf::from("-"));
+    }
+    let outputs = [&args.output, &args.histogram, &args.summary];
+    let outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
+    // Open outputs only after all input has been read and validated.
+    check_outputs(&args.inputs, &outputs)?;
     let started = Instant::now();
-    let (InputStats { records, bases }, distinct, timings) = if args.k <= 32 {
+    let counted = if args.k <= 32 {
         count_by_sorting(&args)?
     } else {
         count_in_tables(&args)?
     };
+    if let Some(path) = &args.histogram {
+        write_histogram(&counted.summary.histogram, None, path)?;
+    }
     let elapsed = started.elapsed().as_secs_f64();
+    if let Some(path) = &args.summary {
+        let mut writer = output_writer(path)?;
+        summary::write(&args, &counted, elapsed, &mut writer)?;
+        writer.flush()?;
+    }
+    let InputStats { records, bases } = counted.input;
+    let distinct = counted.summary.histogram.distinct();
     if args.progress {
         writeln!(
             io::stderr().lock(),
@@ -239,9 +471,15 @@ fn count(args: CountArgs) -> io::Result<()> {
         )?;
     }
     if args.timings {
+        let mut timings = String::from("timings:");
+        for (phase, seconds) in &counted.phases {
+            timings += &format!(" {phase}={seconds:.6}s");
+        }
         writeln!(
             io::stderr().lock(),
-            "timings: {timings} total={elapsed:.6}s distinct={distinct}"
+            "{timings} total={elapsed:.6}s kmers={} distinct={distinct} temporary_bytes={}",
+            counted.summary.histogram.total(),
+            counted.temporary_bytes,
         )?;
     }
     Ok(())
@@ -257,74 +495,104 @@ impl CountArgs {
     }
 }
 
-/// What was read, the number of distinct k-mers, and how long that took.
-type Counted = io::Result<(InputStats, u64, String)>;
+/// What was read and counted, and how long that took.
+struct Counted {
+    input: InputStats,
+    summary: Summary,
+    phases: Vec<(&'static str, f64)>,
+    temporary_bytes: u64,
+}
 
 /// k <= 32: input is split into bins, which are counted one at a time.
-fn count_by_sorting(args: &CountArgs) -> Counted {
+fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     let started = Instant::now();
-    let memory = args
-        .memory
-        .unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY));
-    let directory = args.temp_dir.clone().unwrap_or_else(std::env::temp_dir);
-    let counter = DiskCounter::new(args.k, args.strand(), args.threads, memory, &directory)?;
-    let stats = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let threads = args.resources.threads;
+    let counter = DiskCounter::new(
+        args.k,
+        args.strand(),
+        threads,
+        args.resources.memory(),
+        &args.resources.directory(),
+    )?;
+    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
     // The reader threads are done; give their cores to counting, unless there
     // should be just one thread.
-    let idle = if args.threads > 1 {
+    let idle = if threads > 1 {
         args.readers.min(args.inputs.len())
     } else {
         0
     };
+    let filter = args.filter.filter();
     let bins = counter
         .finish()?
-        .with_threads(args.threads + idle)
+        .with_threads(threads + idle)
         .sorted(args.sorted)
-        .filter(CountFilter::at_least(args.min_count))
+        .filter(filter)
         // Without a limit there is room to keep the output in order.
-        .ordered(args.memory.is_none());
+        .ordered(args.resources.memory.is_none());
     let splitting = started.elapsed();
-    let (kmers, temporary) = (bins.kmers(), bins.temporary_bytes());
-    let mut writer = output_writer(&args.output)?;
-    let summary = match args.format {
-        OutputFormat::Tsv => bins.write_tsv(&mut writer)?,
-        OutputFormat::Binary => bins.write_binary(&mut writer)?,
+    let temporary_bytes = bins.temporary_bytes();
+    let summary = match (&args.output, args.format) {
+        (None, _) => Summary::of(bins.histogram()?, filter),
+        (Some(output), format) => {
+            let mut writer = output_writer(output)?;
+            let summary = match format {
+                OutputFormat::Tsv => bins.write_tsv(&mut writer)?,
+                OutputFormat::Binary => bins.write_binary(&mut writer)?,
+            };
+            writer.flush()?;
+            summary
+        }
     };
-    writer.flush()?;
-    let timings = format!(
-        "splitting={:.6}s counting_and_output={:.6}s kmers={kmers} temporary_bytes={temporary}",
-        splitting.as_secs_f64(),
-        (started.elapsed() - splitting).as_secs_f64(),
-    );
-    Ok((stats, summary.entries, timings))
+    let counting = started.elapsed() - splitting;
+    Ok(Counted {
+        input,
+        summary,
+        phases: vec![
+            ("splitting", splitting.as_secs_f64()),
+            ("counting_and_output", counting.as_secs_f64()),
+        ],
+        temporary_bytes,
+    })
 }
 
 /// k > 32: every distinct k-mer is held in hash tables.
-fn count_in_tables(args: &CountArgs) -> Counted {
-    if args.memory.is_some() {
+fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
+    if args.resources.memory.is_some() {
         return Err(io::Error::other("--memory supports k from 1 to 32"));
     }
-    let counter = ParallelCounter::new(args.k, args.strand(), args.threads)
+    let counter = ParallelCounter::new(args.k, args.strand(), args.resources.threads)
         .map_err(io::Error::other)?;
-    let stats = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
     let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
     let output_started = Instant::now();
-    let filter = CountFilter::at_least(args.min_count);
-    let mut writer = output_writer(&args.output)?;
-    let summary = match (args.format, args.sorted) {
-        (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
-        (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
-        (OutputFormat::Binary, false) => counter.write_binary_filtered(filter, &mut writer)?,
-        (OutputFormat::Binary, true) => counter.write_binary_sorted(filter, &mut writer)?,
+    let filter = args.filter.filter();
+    let summary = match &args.output {
+        None => counter.summary(filter),
+        Some(output) => {
+            let mut writer = output_writer(output)?;
+            let summary = match (args.format, args.sorted) {
+                (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
+                (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
+                (OutputFormat::Binary, false) => {
+                    counter.write_binary_filtered(filter, &mut writer)?
+                }
+                (OutputFormat::Binary, true) => counter.write_binary_sorted(filter, &mut writer)?,
+            };
+            writer.flush()?;
+            summary
+        }
     };
-    writer.flush()?;
-    let timings = format!(
-        "counting={:.6}s finishing={:.6}s output={:.6}s",
-        phases.counting.as_secs_f64(),
-        phases.finishing.as_secs_f64(),
-        output_started.elapsed().as_secs_f64(),
-    );
-    Ok((stats, summary.entries, timings))
+    Ok(Counted {
+        input,
+        summary,
+        phases: vec![
+            ("counting", phases.counting.as_secs_f64()),
+            ("finishing", phases.finishing.as_secs_f64()),
+            ("output", output_started.elapsed().as_secs_f64()),
+        ],
+        temporary_bytes: 0,
+    })
 }
 
 /// Print the instruction-set extensions this binary was compiled to use that
