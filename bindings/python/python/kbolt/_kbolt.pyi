@@ -48,6 +48,7 @@ class DatabaseReader:
     def canonical(self) -> bool: ...
     @property
     def entries(self) -> int: ...
+    def histogram(self, *, all_counted: bool = False) -> list[tuple[int, int]]: ...
     def write_tsv(self, path: PathLike) -> None: ...
     def close(self) -> None: ...
     def __iter__(self) -> DatabaseReader: ...
@@ -182,7 +183,20 @@ def count_files_to_disk(
     temp_dir: PathLike | None = None,
     format: Literal["binary", "tsv"] = "binary",
     sorted: bool = False,
+    min_count: int = 1,
+    max_count: int | None = None,
 ) -> int: ...
+
+def count_files_histogram(
+    paths: PathLike | Iterable[PathLike],
+    k: int,
+    *,
+    memory: int | str,
+    canonical: bool = True,
+    threads: int = 1,
+    readers: int = 2,
+    temp_dir: PathLike | None = None,
+) -> list[tuple[int, int]]: ...
 
 def count_records(
     records: Iterable[SeqLike],

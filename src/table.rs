@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 
-use crate::Error;
+use crate::histogram::Tally;
+use crate::{CountFilter, Error};
 
 pub(crate) const C1: u64 = 0xbf58_476d_1ce4_e5b9;
 pub(crate) const C2: u64 = 0x94d0_49bb_1331_11eb;
@@ -1059,6 +1060,14 @@ impl Iterator for Entries<'_> {
     }
 }
 
+/// Space for the records of a partition.
+#[derive(Default)]
+pub(crate) struct PartitionScratch {
+    slots: Vec<u64>,
+    keys: Vec<u64>,
+    counts: Vec<u64>,
+}
+
 /// A complete partitioned counter for packed keys.
 pub(crate) struct PackedCounts {
     mixer: Mixer,
@@ -1201,10 +1210,38 @@ impl PackedCounts {
         })
     }
 
-    /// Recover the key from its mixed key.
-    #[inline(always)]
-    pub(crate) fn unmix(&self, mixed: u64) -> u64 {
-        self.mixer.unmix(mixed)
+    /// One partition's mixed keys and counts, as [`Self::sorted_partition`]
+    /// has them, of the entries whose counts match `filter`. The counts of all
+    /// are added to `tally`.
+    pub(crate) fn filtered_partition<'a>(
+        &self,
+        partition: usize,
+        filter: CountFilter,
+        tally: &mut Tally,
+        scratch: &'a mut PartitionScratch,
+    ) -> (&'a [u64], &'a [u64]) {
+        let PartitionScratch {
+            slots,
+            keys,
+            counts,
+        } = scratch;
+        keys.clear();
+        counts.clear();
+        for (mixed, count) in self.sorted_partition(partition, slots) {
+            keys.push(mixed);
+            counts.push(count);
+        }
+        tally.add_all(counts);
+        if !filter.is_all() {
+            let mut kept = 0;
+            for index in 0..keys.len() {
+                (keys[kept], counts[kept]) = (keys[index], counts[index]);
+                kept += usize::from(filter.matches(counts[kept]));
+            }
+            keys.truncate(kept);
+            counts.truncate(kept);
+        }
+        (keys, counts)
     }
 
     /// Iterate over every `(key, count)` pair.

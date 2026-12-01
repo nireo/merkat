@@ -303,7 +303,7 @@ fn binary_output_and_streaming_dump_match_tsv_for_all_modes() {
     for input in [b"".as_slice(), b">empty\n", b">short\nAC\n", b">n\nNNNN\n"] {
         let binary = run(&["count", "-k", "31", "--format", "binary"], input);
         assert!(binary.status.success());
-        assert_eq!(binary.stdout.len(), 40);
+        assert!(kbolt::Counter::read_binary(binary.stdout.as_slice()).unwrap().is_empty());
         assert!(table(&run(&["dump", "-"], &binary.stdout)).is_empty());
     }
 }
@@ -355,17 +355,17 @@ fn dump_rejects_invalid_databases_and_identifies_input() {
     let mut trailing = binary.clone();
     trailing.push(0);
     let mut version = binary.clone();
-    version[8] = 3;
-    // The last byte is the count; this is the encoding of zero.
-    let mut zero_count = binary.clone();
-    *zero_count.last_mut().unwrap() = 1;
+    version[8] = 2;
+    // A byte of the only block.
+    let mut damaged = binary.clone();
+    damaged[50] ^= 1;
     for input in [
         b"".to_vec(),
         b"not a database".to_vec(),
         binary[..binary.len() - 1].to_vec(),
         trailing,
         version,
-        zero_count,
+        damaged,
     ] {
         let output = run(&["dump"], &input);
         assert!(!output.status.success());

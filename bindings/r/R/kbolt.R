@@ -160,7 +160,9 @@ kbolt_count_files_to_disk <- function(
   readers = 2,
   temp_dir = NULL,
   format = c("binary", "tsv"),
-  sorted = FALSE
+  sorted = FALSE,
+  min_count = 1,
+  max_count = NULL
 ) {
   paths <- path.expand(.check_character_vec(paths, "paths"))
   output <- path.expand(.check_scalar_string(output, "output"))
@@ -176,6 +178,10 @@ kbolt_count_files_to_disk <- function(
   }
   format <- match.arg(format)
   sorted <- .check_scalar_logical(sorted, "sorted")
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  if (!is.null(max_count)) {
+    max_count <- .check_scalar_numeric(max_count, "max_count")
+  }
   .unwrap(.Call(
     wrap__rust_kbolt_count_files_to_disk,
     paths,
@@ -187,8 +193,44 @@ kbolt_count_files_to_disk <- function(
     readers,
     temp_dir,
     format,
-    sorted
+    sorted,
+    min_count,
+    max_count
   ))
+}
+
+#' Compute the k-mer count spectrum of files within a memory budget (k <= 32)
+#' @export
+kbolt_count_files_histogram <- function(
+  paths,
+  k,
+  memory,
+  canonical = TRUE,
+  threads = 1,
+  readers = 2,
+  temp_dir = NULL
+) {
+  paths <- path.expand(.check_character_vec(paths, "paths"))
+  k <- .check_scalar_numeric(k, "k")
+  if (length(memory) != 1L || is.na(memory) || !(is.character(memory) || is.numeric(memory))) {
+    stop("`memory` must be a single numeric byte count or size string such as '2G'", call. = FALSE)
+  }
+  canonical <- .check_scalar_logical(canonical, "canonical")
+  threads <- .check_scalar_numeric(threads, "threads")
+  readers <- .check_scalar_numeric(readers, "readers")
+  if (!is.null(temp_dir)) {
+    temp_dir <- path.expand(.check_scalar_string(temp_dir, "temp_dir"))
+  }
+  .as_df(.unwrap(.Call(
+    wrap__rust_kbolt_count_files_histogram,
+    paths,
+    k,
+    memory,
+    canonical,
+    threads,
+    readers,
+    temp_dir
+  )))
 }
 
 #' Vectorized lookup of k-mer counts
@@ -286,6 +328,16 @@ kbolt_open_database <- function(path) {
 #' @export
 kbolt_database_header <- function(db) {
   .unwrap(.Call(wrap__rust_kbolt_database_header, db))
+}
+
+#' The k-mer count spectrum a kbolt_database has stored, as a data.frame
+#'
+#' `all_counted` includes the k-mers that were counted but, by limits on their
+#' counts, left out of the database.
+#' @export
+kbolt_database_histogram <- function(db, all_counted = FALSE) {
+  all_counted <- .check_scalar_logical(all_counted, "all_counted")
+  .as_df(.unwrap(.Call(wrap__rust_kbolt_database_histogram, db, all_counted)))
 }
 
 #' Read up to n entries from a kbolt_database as a data.frame

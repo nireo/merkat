@@ -1009,7 +1009,7 @@ mod tests {
                         let reader = BufReader::with_capacity(size, Cursor::new(fixture));
                         count(reader, &mut counting).unwrap();
                         assert_eq!(counting.records, records.len() as u64);
-                        assert_eq!(counting.bases, records.iter().map(|r| r.len() as u64).sum());
+                        assert_eq!(counting.bases, records.iter().map(|r| r.len() as u64).sum::<u64>());
                         assert!(counting.serial_buffer().overlap.len() < k);
                         counting.finish().unwrap();
                         assert_eq!(counts(&counter), counts(&expected), "k={k}, buffer={size}");

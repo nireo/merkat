@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use extendr_api::prelude::*;
-use kbolt::database::{DatabaseHeader, DatabaseReader, KeyOrder};
-use kbolt::{CountFilter, Counter, DiskCounter, ParallelCounter, StrandMode};
+use kbolt::database::{DatabaseInfo, DatabaseReader, KeyOrder};
+use kbolt::{CountFilter, Counter, DiskCounter, Histogram, ParallelCounter, StrandMode};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -16,7 +16,7 @@ struct RCounter(RefCell<Counter>);
 
 struct RDatabaseReader {
     reader: Option<DatabaseReader<BufReader<File>>>,
-    header: DatabaseHeader,
+    info: DatabaseInfo,
 }
 
 struct RDatabase(RefCell<RDatabaseReader>);
@@ -149,11 +149,10 @@ fn borrow_counter(obj: &Robj) -> Result<&ExternalPtr<RCounter>> {
         .map_err(|_| r_err("expected a kbolt_counter object"))
 }
 
-fn wrap_database(reader: DatabaseReader<BufReader<File>>) -> Robj {
-    let header = reader.header();
+fn wrap_database(reader: DatabaseReader<BufReader<File>>, info: DatabaseInfo) -> Robj {
     let mut ptr = ExternalPtr::new(RDatabase(RefCell::new(RDatabaseReader {
         reader: Some(reader),
-        header,
+        info,
     })));
     ptr.set_class(["kbolt_database"])
         .expect("setting S3 class on ExternalPtr");
@@ -320,7 +319,10 @@ fn rust_kbolt_count_files_to_disk(
     temp_dir: Nullable<String>,
     format: &str,
     sorted: bool,
+    min_count: f64,
+    max_count: Nullable<f64>,
 ) -> Result<f64> {
+    let filter = parse_filter(min_count, max_count)?;
     let k = parse_usize_arg(k, "k", 1)?;
     if k > 32 {
         return Err(r_err("kbolt_count_files_to_disk supports k from 1 to 32"));
@@ -348,16 +350,50 @@ fn rust_kbolt_count_files_to_disk(
         .finish()
         .map_err(r_err)?
         .with_threads(threads + readers.min(paths.len()))
-        .sorted(sorted);
+        .sorted(sorted)
+        .filter(filter);
     let mut writer =
         BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&output).map_err(r_err)?);
-    let distinct = if binary {
+    let summary = if binary {
         bins.write_binary(&mut writer).map_err(r_err)?
     } else {
         bins.write_tsv(&mut writer).map_err(r_err)?
     };
     writer.flush().map_err(r_err)?;
-    Ok(distinct as f64)
+    Ok(summary.entries as f64)
+}
+
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+fn rust_kbolt_count_files_histogram(
+    paths: Strings,
+    k: f64,
+    memory: Robj,
+    canonical: bool,
+    threads: f64,
+    readers: f64,
+    temp_dir: Nullable<String>,
+) -> Result<List> {
+    let k = parse_usize_arg(k, "k", 1)?;
+    if k > 32 {
+        return Err(r_err("kbolt_count_files_histogram supports k from 1 to 32"));
+    }
+    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let readers = parse_usize_arg(readers, "readers", 1)?;
+    let memory_bytes = parse_memory_size(memory)?;
+    let paths = parse_paths(paths)?;
+    let directory = match temp_dir {
+        Nullable::Null => std::env::temp_dir(),
+        Nullable::NotNull(dir) => parse_path(&dir, "temp_dir")?,
+    };
+    let strand = strand_mode(canonical);
+    let counter = DiskCounter::new(k, strand, threads, memory_bytes, &directory).map_err(r_err)?;
+    counter.add_files(&paths, readers).map_err(r_err)?;
+    let bins = counter
+        .finish()
+        .map_err(r_err)?
+        .with_threads(threads + readers.min(paths.len()));
+    Ok(spectrum(&bins.histogram().map_err(r_err)?))
 }
 
 #[extendr]
@@ -387,14 +423,19 @@ fn rust_kbolt_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
 fn rust_kbolt_histogram(counter: Robj) -> Result<List> {
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
-    let hist = guard.histogram();
-    let mut counts = Doubles::new(hist.len());
-    let mut freqs = Doubles::new(hist.len());
-    for (i, (c, f)) in hist.into_iter().enumerate() {
-        counts.set_elt(i, Rfloat::from(c as f64));
-        freqs.set_elt(i, Rfloat::from(f as f64));
+    Ok(spectrum(&guard.histogram()))
+}
+
+/// The rows of a histogram, as columns.
+fn spectrum(histogram: &Histogram) -> List {
+    let rows = histogram.rows();
+    let mut counts = Doubles::new(rows.len());
+    let mut freqs = Doubles::new(rows.len());
+    for (i, &(count, kmers)) in rows.iter().enumerate() {
+        counts.set_elt(i, Rfloat::from(count as f64));
+        freqs.set_elt(i, Rfloat::from(kmers as f64));
     }
-    Ok(list!(count = counts, frequency = freqs))
+    list!(count = counts, frequency = freqs)
 }
 
 #[extendr]
@@ -489,22 +530,36 @@ fn rust_kbolt_read_binary(path: &str) -> Result<Robj> {
 #[extendr]
 fn rust_kbolt_open_database(path: &str) -> Result<Robj> {
     let path = parse_path(path, "path")?;
-    let file = File::open(&path).map_err(r_err)?;
+    let mut file = File::open(&path).map_err(r_err)?;
+    let info = DatabaseInfo::read(&mut file).map_err(r_err)?;
+    file.rewind().map_err(r_err)?;
     let reader =
         DatabaseReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file)).map_err(r_err)?;
-    Ok(wrap_database(reader))
+    Ok(wrap_database(reader, info))
+}
+
+#[extendr]
+fn rust_kbolt_database_histogram(db: Robj, all_counted: bool) -> Result<List> {
+    let ptr = borrow_database(&db)?;
+    let guard = ptr.0.try_borrow().map_err(r_err)?;
+    let summary = &guard.info.summary;
+    Ok(if all_counted {
+        spectrum(&summary.histogram)
+    } else {
+        spectrum(&summary.histogram.filtered(summary.filter))
+    })
 }
 
 #[extendr]
 fn rust_kbolt_database_header(db: Robj) -> Result<List> {
     let ptr = borrow_database(&db)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
-    let h = guard.header;
+    let h = guard.info.header;
     let k = i32::try_from(h.k).map_err(|_| r_err("k exceeds R integer range"))?;
     Ok(list!(
         k = k,
         canonical = h.strand == StrandMode::Canonical,
-        entries = h.entries as f64,
+        entries = guard.info.summary.entries as f64,
         order = key_order_name(h.order),
         ascending = h.ascending,
         open = guard.reader.is_some()
@@ -575,6 +630,7 @@ extendr_module! {
     fn rust_kbolt_count_files;
     fn rust_kbolt_count_records;
     fn rust_kbolt_count_files_to_disk;
+    fn rust_kbolt_count_files_histogram;
     fn rust_kbolt_get;
     fn rust_kbolt_histogram;
     fn rust_kbolt_top_k;
@@ -585,6 +641,7 @@ extendr_module! {
     fn rust_kbolt_read_binary;
     fn rust_kbolt_open_database;
     fn rust_kbolt_database_header;
+    fn rust_kbolt_database_histogram;
     fn rust_kbolt_database_read;
     fn rust_kbolt_database_write_tsv;
     fn rust_kbolt_database_close;

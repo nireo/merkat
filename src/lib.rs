@@ -4,15 +4,18 @@ use std::hash::{BuildHasher, Hash};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+mod block;
 pub mod database;
 mod disk;
 mod gzip;
+mod histogram;
 pub mod input;
 mod memory;
 mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
 mod query;
+mod sink;
 mod sortcount;
 mod sorted;
 mod superkmer;
@@ -20,13 +23,17 @@ mod table;
 mod table_wide;
 
 #[doc(hidden)]
-pub use disk::{TemporaryFile, bypass_cache};
+pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
+pub use histogram::Histogram;
 pub use input::InputStats;
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
+pub use database::Summary;
 pub use query::CountFilter;
+use histogram::Tally;
+use sink::{Output, push_mixed_rows, push_row, write_ordered};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};
 
@@ -213,23 +220,32 @@ impl WideCounts {
 
     fn write_tsv_range(
         &self,
-        first: usize,
-        tables: usize,
+        partitions: std::ops::Range<usize>,
         k: usize,
-        writer: &mut dyn Write,
+        filter: CountFilter,
+        tally: &mut Tally,
+        output: &mut Output<'_>,
     ) -> io::Result<()> {
         fn encode<H: HighKey>(
             counts: &PackedCountsWide<H>,
-            first: usize,
-            tables: usize,
+            partitions: std::ops::Range<usize>,
             k: usize,
-            writer: &mut dyn Write,
+            filter: CountFilter,
+            tally: &mut Tally,
+            output: &mut Output<'_>,
         ) -> io::Result<()> {
-            let entries =
-                (first..first + tables).flat_map(|partition| counts.partition_entries(partition));
-            write_packed_tsv(entries, k, writer, |(hi, lo), dna| hi.decode_into(lo, dna))
+            for partition in partitions {
+                for (l_rem, h, count) in counts.tables()[partition].iter() {
+                    tally.add(count, 1);
+                    if filter.matches(count) {
+                        let (hi, lo) = counts.key(partition, l_rem, h);
+                        push_row(k, count, output, |dna| hi.decode_into(lo, dna))?;
+                    }
+                }
+            }
+            Ok(())
         }
-        dispatch_wide!(self, c => encode(c, first, tables, k, writer))
+        dispatch_wide!(self, c => encode(c, partitions, k, filter, tally, output))
     }
 
     fn decoded_entries(&self, k: usize) -> Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> {
@@ -374,39 +390,6 @@ pub struct Counter {
 /// Bytes an output encoder buffers before handing a chunk to the writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
 
-/// Messages from an output encoder: a chunk, the end of a table (`None`), or
-/// the encoder's own error.
-type EncodedChunk = io::Result<Option<Vec<u8>>>;
-
-// An in-memory writer that streams fixed-size chunks to the output thread.
-// The final chunk of a table is followed by `None`.
-struct ChunkSink<'a> {
-    buffer: Vec<u8>,
-    sender: &'a crossbeam_channel::Sender<EncodedChunk>,
-    recycled: &'a crossbeam_channel::Receiver<Vec<u8>>,
-}
-
-impl ChunkSink<'_> {
-    fn send(&mut self) -> io::Result<()> {
-        let replacement = self.recycled.try_recv().unwrap_or_default();
-        let chunk = std::mem::replace(&mut self.buffer, replacement);
-        // A disconnected receiver means the writer stopped after an error;
-        // it reports that error itself.
-        self.sender
-            .send(Ok(Some(chunk)))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-    }
-
-    fn finish(mut self) -> io::Result<()> {
-        if !self.buffer.is_empty() {
-            self.send()?;
-        }
-        self.sender
-            .send(Ok(None))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-    }
-}
-
 /// One independently encodable piece of a counter's output.
 #[derive(Clone, Copy)]
 enum OutputTable<'a> {
@@ -417,20 +400,6 @@ enum OutputTable<'a> {
     Wide(&'a WideCounts, usize, usize),
     /// One byte-string map for k > 128.
     Bytes(&'a HashMap<Vec<u8>, u64, foldhash::fast::RandomState>),
-}
-
-impl Write for ChunkSink<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.buffer.extend_from_slice(bytes);
-        if self.buffer.len() >= OUTPUT_CHUNK {
-            self.send()?;
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 impl Counter {
@@ -566,7 +535,7 @@ impl Counter {
         &self,
         writer: &mut dyn Write,
         unit: usize,
-        encode: impl Fn(OutputTable<'_>, &mut dyn Write) -> io::Result<()> + Sync,
+        encode: impl Fn(OutputTable<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         let tables: Vec<OutputTable<'_>> = match &self.counts {
             Counts::Packed(counts) => (0..counts.tables().len())
@@ -587,7 +556,7 @@ impl Counter {
             self.output_threads,
             tables.len(),
             writer,
-            |index, writer| encode(tables[index], writer),
+            |index, output| encode(tables[index], output),
         )
     }
 
@@ -661,31 +630,8 @@ impl Counter {
     /// borrowed from the table. No per-row heap allocation is needed. Wrap files
     /// or stdout in a [`io::BufWriter`] to batch writes. This method does not flush
     /// the writer; write failures may leave partial output.
-    pub fn write_tsv(&self, mut writer: impl Write) -> io::Result<()> {
-        self.write_tables(&mut writer, 1, |table, writer| match table {
-            OutputTable::Packed(counts, first, tables) => {
-                let mut slots = Vec::new();
-                for partition in first..first + tables {
-                    let entries = counts
-                        .sorted_partition(partition, &mut slots)
-                        .map(|(mixed, count)| (counts.unmix(mixed), count));
-                    write_packed64_tsv(entries, self.k, writer)?;
-                }
-                Ok(())
-            }
-            OutputTable::Wide(counts, first, tables) => {
-                counts.write_tsv_range(first, tables, self.k, writer)
-            }
-            OutputTable::Bytes(counts) => {
-                // A u64 has at most 20 decimal digits, plus a tab and newline.
-                let mut suffix = [0; 22];
-                for (key, &count) in counts {
-                    writer.write_all(key)?;
-                    writer.write_all(format_count(count, &mut suffix))?;
-                }
-                Ok(())
-            }
-        })
+    pub fn write_tsv(&self, writer: impl Write) -> io::Result<Summary> {
+        self.write_tsv_filtered(CountFilter::default(), writer)
     }
 
     /// Iterate over distinct uppercase DNA keys and their counts, in unspecified order.
@@ -721,67 +667,6 @@ impl Counter {
     }
 }
 
-/// Encode `items` pieces with `encode`, writing their bytes in order.
-///
-/// With more than one piece and thread, pieces are encoded concurrently on
-/// up to `threads` scoped threads. Each encoder streams bounded chunks
-/// through its own small queue, and the calling thread writes them in order,
-/// so buffered output stays proportional to the thread count (about 17 MiB
-/// per encoder) rather than the size of a piece.
-pub(crate) fn write_ordered(
-    threads: usize,
-    items: usize,
-    writer: &mut dyn Write,
-    encode: impl Fn(usize, &mut dyn Write) -> io::Result<()> + Sync,
-) -> io::Result<()> {
-    let threads = threads.min(items);
-    if threads <= 1 {
-        return (0..items).try_for_each(|item| encode(item, &mut *writer));
-    }
-    std::thread::scope(|scope| {
-        let (recycle, recycled) = crossbeam_channel::unbounded::<Vec<u8>>();
-        let mut streams = Vec::with_capacity(threads);
-        for first in 0..threads {
-            // Each encoder may run this many chunks ahead of the writer;
-            // enough to keep the writer fed without buffering excessive output.
-            let (sender, receiver) = crossbeam_channel::bounded(4);
-            streams.push(receiver);
-            let (encode, recycled) = (&encode, recycled.clone());
-            std::thread::Builder::new()
-                .name(format!("output-{first}"))
-                .spawn_scoped(scope, move || {
-                    // Encoder `first` owns pieces first, first + threads, ...
-                    for item in (first..items).step_by(threads) {
-                        let mut sink = ChunkSink {
-                            buffer: recycled.try_recv().unwrap_or_default(),
-                            sender: &sender,
-                            recycled: &recycled,
-                        };
-                        if let Err(error) = encode(item, &mut sink).and_then(|()| sink.finish()) {
-                            // Forward the encoder's own error; this fails
-                            // harmlessly if the writer already stopped.
-                            let _ = sender.send(Err(error));
-                            return;
-                        }
-                    }
-                })?;
-        }
-        drop(recycled);
-        for index in 0..items {
-            // Returning early drops every receiver, releasing blocked encoders.
-            while let Some(mut chunk) = streams[index % threads]
-                .recv()
-                .map_err(|_| io::Error::other("output encoder failed"))??
-            {
-                writer.write_all(&chunk)?;
-                chunk.clear();
-                let _ = recycle.send(chunk);
-            }
-        }
-        Ok(())
-    })
-}
-
 fn merge_counts<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
     target: &mut HashMap<K, u64, S>,
     source: HashMap<K, u64, S>,
@@ -794,62 +679,6 @@ fn merge_counts<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
         *count = count.checked_add(delta).ok_or(Error::CountOverflow)?;
     }
     Ok(())
-}
-
-// Assemble many rows directly in one buffer, avoiding a small memcpy and writer
-// call for every distinct key.
-fn write_packed_tsv<K>(
-    entries: impl Iterator<Item = (K, u64)>,
-    k: usize,
-    writer: &mut (impl Write + ?Sized),
-    decode: impl Fn(K, &mut [u8]),
-) -> io::Result<()> {
-    let mut batch = [0; 16 * 1024];
-    let mut offset = 0;
-    for (key, count) in entries {
-        if offset + k + 22 > batch.len() {
-            writer.write_all(&batch[..offset])?;
-            offset = 0;
-        }
-        decode(key, &mut batch[offset..offset + k]);
-        offset = push_count(&mut batch, offset + k, count);
-    }
-    writer.write_all(&batch[..offset])
-}
-
-/// `write_packed_tsv` for keys of at most 32 bases, decoding a whole key at
-/// once. Each row first stores 32 decoded bytes; the count then overwrites
-/// any bases beyond k.
-fn write_packed64_tsv(
-    entries: impl Iterator<Item = (u64, u64)>,
-    k: usize,
-    writer: &mut (impl Write + ?Sized),
-) -> io::Result<()> {
-    let mut batch = [0; 16 * 1024];
-    let mut offset = 0;
-    for (key, count) in entries {
-        if offset + 32 + 22 > batch.len() {
-            writer.write_all(&batch[..offset])?;
-            offset = 0;
-        }
-        batch[offset..offset + 32].copy_from_slice(&decode_packed32(key, k));
-        offset = push_count(&mut batch, offset + k, count);
-    }
-    writer.write_all(&batch[..offset])
-}
-
-/// Write `\tCOUNT\n` at `offset`, returning the end. Needs 22 bytes of room.
-#[inline(always)]
-fn push_count(batch: &mut [u8], offset: usize, count: u64) -> usize {
-    // Most k-mers in large references occur fewer than ten times.
-    if count < 10 {
-        batch[offset..offset + 3].copy_from_slice(&[b'\t', b'0' + count as u8, b'\n']);
-        return offset + 3;
-    }
-    let mut suffix = [0; 22];
-    let suffix = format_count(count, &mut suffix);
-    batch[offset..offset + suffix.len()].copy_from_slice(suffix);
-    offset + suffix.len()
 }
 
 /// Decode the k <= 32 bases of a packed key into the first k bytes of the

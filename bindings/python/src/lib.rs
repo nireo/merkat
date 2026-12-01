@@ -1,9 +1,9 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Write};
+use std::io::{BufReader, BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use kbolt::database::{DatabaseHeader, DatabaseReader, KeyOrder};
+use kbolt::database::{DatabaseInfo, DatabaseReader, KeyOrder};
 use kbolt::input::{self, Progress};
 use kbolt::{CountFilter, Counter, DiskCounter, InputStats, ParallelCounter, StrandMode};
 use pyo3::buffer::PyUntypedBuffer;
@@ -419,12 +419,13 @@ struct PyDatabaseHeader {
     ascending: bool,
 }
 
-impl From<DatabaseHeader> for PyDatabaseHeader {
-    fn from(header: DatabaseHeader) -> Self {
+impl From<&DatabaseInfo> for PyDatabaseHeader {
+    fn from(info: &DatabaseInfo) -> Self {
+        let header = info.header;
         Self {
             k: header.k,
             canonical: header.strand == StrandMode::Canonical,
-            entries: header.entries,
+            entries: info.summary.entries,
             order: key_order_name(header.order).to_owned(),
             ascending: header.ascending,
         }
@@ -450,22 +451,27 @@ impl PyDatabaseHeader {
 struct PyDatabaseReader {
     reader: Option<DatabaseReader<BufReader<File>>>,
     header: PyDatabaseHeader,
+    info: DatabaseInfo,
 }
 
 #[pymethods]
 impl PyDatabaseReader {
     #[new]
     fn new(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
-        let reader = py
+        let (reader, info) = py
             .detach(|| -> std::io::Result<_> {
-                let file = File::open(&path)?;
-                DatabaseReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file))
+                let mut file = File::open(&path)?;
+                let info = DatabaseInfo::read(&mut file)?;
+                file.rewind()?;
+                let reader = DatabaseReader::new(BufReader::with_capacity(IO_BUFFER_SIZE, file))?;
+                Ok((reader, info))
             })
             .map_err(map_io_error)?;
-        let header = PyDatabaseHeader::from(reader.header());
+        let header = PyDatabaseHeader::from(&info);
         Ok(Self {
             reader: Some(reader),
             header,
+            info,
         })
     }
 
@@ -487,6 +493,19 @@ impl PyDatabaseReader {
     #[getter]
     fn entries(&self) -> u64 {
         self.header.entries
+    }
+
+    /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs,
+    /// which the database has stored; `all_counted` includes the k-mers that
+    /// were counted but, by limits on their counts, left out.
+    #[pyo3(signature = (*, all_counted = false))]
+    fn histogram(&self, all_counted: bool) -> Vec<(u64, u64)> {
+        let summary = &self.info.summary;
+        if all_counted {
+            summary.histogram.rows().to_vec()
+        } else {
+            summary.histogram.filtered(summary.filter).rows().to_vec()
+        }
     }
 
     /// Stream remaining entries directly to a TSV file without loading into RAM.
@@ -876,7 +895,7 @@ impl PyCounter {
 
     /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs.
     fn histogram(&self, py: Python<'_>) -> Vec<(u64, u64)> {
-        py.detach(|| self.inner.histogram())
+        py.detach(|| self.inner.histogram().rows().to_vec())
     }
 
     /// Return up to `n` most abundant `(kmer, count)` pairs (count descending,
@@ -1169,7 +1188,7 @@ fn count_files(
 /// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 32`) and
 /// write the result straight to `output`, returning the distinct k-mer count.
 #[pyfunction]
-#[pyo3(signature = (paths, output, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None, format = "binary", sorted = false))]
+#[pyo3(signature = (paths, output, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None, format = "binary", sorted = false, min_count = 1, max_count = None))]
 #[allow(clippy::too_many_arguments)]
 fn count_files_to_disk(
     py: Python<'_>,
@@ -1183,6 +1202,8 @@ fn count_files_to_disk(
     temp_dir: Option<PathBuf>,
     format: &str,
     sorted: bool,
+    min_count: u64,
+    max_count: Option<u64>,
 ) -> PyResult<u64> {
     if threads == 0 {
         return Err(map_error(kbolt::Error::InvalidThreads));
@@ -1218,15 +1239,59 @@ fn count_files_to_disk(
         let bins = counter
             .finish()?
             .with_threads(threads + readers.min(paths.len()))
-            .sorted(sorted);
+            .sorted(sorted)
+            .filter(make_filter(min_count, max_count));
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&output)?);
-        let distinct = if binary {
+        let summary = if binary {
             bins.write_binary(&mut writer)?
         } else {
             bins.write_tsv(&mut writer)?
         };
         writer.flush()?;
-        Ok(distinct)
+        Ok(summary.entries)
+    });
+    finish_with_signal(result, interrupted)
+}
+
+/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 32`) and
+/// return only their count spectrum, as sorted `(count, frequency)` pairs.
+#[pyfunction]
+#[pyo3(signature = (paths, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None))]
+#[allow(clippy::too_many_arguments)]
+fn count_files_histogram(
+    py: Python<'_>,
+    paths: &Bound<'_, PyAny>,
+    k: usize,
+    memory: &Bound<'_, PyAny>,
+    canonical: bool,
+    threads: usize,
+    readers: usize,
+    temp_dir: Option<PathBuf>,
+) -> PyResult<Vec<(u64, u64)>> {
+    if threads == 0 {
+        return Err(map_error(kbolt::Error::InvalidThreads));
+    }
+    if readers == 0 {
+        return Err(PyValueError::new_err("readers must be greater than zero"));
+    }
+    if !(1..=32).contains(&k) {
+        return Err(PyValueError::new_err(
+            "count_files_histogram supports k from 1 to 32",
+        ));
+    }
+    let memory_bytes = parse_memory_size(memory)?;
+    let paths = extract_paths(paths)?;
+    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
+    let interrupted = Mutex::new(None);
+    let result = py.detach(|| -> std::io::Result<_> {
+        let cb = signal_progress_callback(&interrupted);
+        let strand = strand_mode(canonical);
+        let counter = DiskCounter::new(k, strand, threads, memory_bytes, &directory)?;
+        input::count_parallel_files(|| counter.input(), &paths, readers, Some(&cb))?;
+        let bins = counter
+            .finish()?
+            .with_threads(threads + readers.min(paths.len()));
+        Ok(bins.histogram()?.rows().to_vec())
     });
     finish_with_signal(result, interrupted)
 }
@@ -1321,6 +1386,7 @@ fn _kbolt(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDatabaseReader>()?;
     m.add_function(wrap_pyfunction!(count_files, m)?)?;
     m.add_function(wrap_pyfunction!(count_files_to_disk, m)?)?;
+    m.add_function(wrap_pyfunction!(count_files_histogram, m)?)?;
     m.add_function(wrap_pyfunction!(count_records, m)?)?;
     m.add_function(wrap_pyfunction!(read_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_database, m)?)?;

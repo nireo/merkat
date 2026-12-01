@@ -1,7 +1,7 @@
 mod output;
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,11 +9,10 @@ use std::time::Instant;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use kbolt::database::DatabaseReader;
 use kbolt::input::{self, InputStats, Progress};
-use kbolt::{DiskCounter, ParallelCounter, ParallelInput, StrandMode, TemporaryFile};
+use kbolt::{CountFilter, DiskCounter, ParallelCounter, ParallelInput, StrandMode};
 use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
-const COPY_SIZE: usize = 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -281,45 +280,23 @@ fn count_by_sorting(args: &CountArgs) -> Counted {
         .finish()?
         .with_threads(args.threads + idle)
         .sorted(args.sorted)
-        .min_count(args.min_count)
+        .filter(CountFilter::at_least(args.min_count))
         // Without a limit there is room to keep the output in order.
         .ordered(args.memory.is_none());
     let splitting = started.elapsed();
     let (kmers, temporary) = (bins.kmers(), bins.temporary_bytes());
-    let to_stdout = args.output.as_os_str() == "-";
-    let distinct = match args.format {
-        OutputFormat::Tsv => {
-            let mut writer = output_writer(&args.output)?;
-            let distinct = bins.write_tsv(&mut writer)?;
-            writer.flush()?;
-            distinct
-        }
-        OutputFormat::Binary if to_stdout => {
-            // The header, which holds the number of entries, is written last.
-            let file = TemporaryFile::create(&directory)?;
-            let mut writer = OutputFile::new(file.try_clone()?);
-            let distinct = bins.write_binary(&mut writer)?;
-            writer.flush()?;
-            (&*file).rewind()?;
-            let mut reader = BufReader::with_capacity(COPY_SIZE, &*file);
-            let mut stdout = io::stdout().lock();
-            io::copy(&mut reader, &mut stdout)?;
-            stdout.flush()?;
-            distinct
-        }
-        OutputFormat::Binary => {
-            let mut writer = OutputFile::new(File::create(&args.output)?);
-            let distinct = bins.write_binary(&mut writer)?;
-            writer.flush()?;
-            distinct
-        }
+    let mut writer = output_writer(&args.output)?;
+    let summary = match args.format {
+        OutputFormat::Tsv => bins.write_tsv(&mut writer)?,
+        OutputFormat::Binary => bins.write_binary(&mut writer)?,
     };
+    writer.flush()?;
     let timings = format!(
         "splitting={:.6}s counting_and_output={:.6}s kmers={kmers} temporary_bytes={temporary}",
         splitting.as_secs_f64(),
         (started.elapsed() - splitting).as_secs_f64(),
     );
-    Ok((stats, distinct, timings))
+    Ok((stats, summary.entries, timings))
 }
 
 /// k > 32: every distinct k-mer is held in hash tables.
@@ -327,25 +304,19 @@ fn count_in_tables(args: &CountArgs) -> Counted {
     if args.memory.is_some() {
         return Err(io::Error::other("--memory supports k from 1 to 32"));
     }
-    if args.min_count > 1 && args.sorted {
-        return Err(io::Error::other(
-            "--min-count with --sorted supports k from 1 to 32",
-        ));
-    }
     let counter = ParallelCounter::new(args.k, args.strand(), args.threads)
         .map_err(io::Error::other)?;
     let stats = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
     let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
     let output_started = Instant::now();
-    let filter = kbolt::CountFilter::at_least(args.min_count);
-    let distinct = counter.len_filtered(filter) as u64;
+    let filter = CountFilter::at_least(args.min_count);
     let mut writer = output_writer(&args.output)?;
-    match (args.format, args.sorted) {
+    let summary = match (args.format, args.sorted) {
         (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
-        (OutputFormat::Tsv, true) => counter.write_tsv_sorted(&mut writer)?,
+        (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
         (OutputFormat::Binary, false) => counter.write_binary_filtered(filter, &mut writer)?,
-        (OutputFormat::Binary, true) => counter.write_binary_sorted(&mut writer)?,
-    }
+        (OutputFormat::Binary, true) => counter.write_binary_sorted(filter, &mut writer)?,
+    };
     writer.flush()?;
     let timings = format!(
         "counting={:.6}s finishing={:.6}s output={:.6}s",
@@ -353,7 +324,7 @@ fn count_in_tables(args: &CountArgs) -> Counted {
         phases.finishing.as_secs_f64(),
         output_started.elapsed().as_secs_f64(),
     );
-    Ok((stats, distinct, timings))
+    Ok((stats, summary.entries, timings))
 }
 
 /// Print the instruction-set extensions this binary was compiled to use that

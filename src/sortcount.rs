@@ -20,9 +20,10 @@
 
 use std::io;
 
-use crate::Error;
+use crate::histogram::Tally;
 use crate::superkmer::{MAX_RUN, record_bytes};
 use crate::table::{Buckets, Mixer, key_bits};
+use crate::{CountFilter, Error};
 
 /// Bytes after the last record of a block that must be readable: a record's
 /// bases are read as three words whatever its length.
@@ -359,22 +360,24 @@ impl Updates {
         Ok(())
     }
 
-    /// Visit every distinct k-mer seen at least `min_count` times, as arrays
-    /// of mixed keys and of their counts, in ascending order of the keys, and
-    /// drop all updates. Returns the number visited.
+    /// Visit every distinct k-mer whose count matches `filter`, as arrays of
+    /// mixed keys and of their counts, in ascending order of the keys, and
+    /// drop all updates. The counts of all are added to `tally`, if there is
+    /// one.
     pub(crate) fn drain(
         &mut self,
-        min_count: u64,
+        filter: CountFilter,
+        mut tally: Option<&mut Tally>,
         mut visit: impl FnMut(&[u64], &[u64]) -> io::Result<()>,
-    ) -> io::Result<u64> {
+    ) -> io::Result<()> {
         self.heavy.sort_unstable();
         let mut heavy = &self.heavy[..];
-        let mut distinct = 0;
         for (index, group) in self.groups.iter().enumerate() {
             let stored = &self.arena[index * self.room..group.next];
             let base = (index as u64) << self.low_bits;
             let scratch = &mut self.scratch;
-            let mut found = scratch.count(stored, &self.overflow[index], base, self.weight_bits);
+            let overflow = &self.overflow[index];
+            let mut found = scratch.count::<true>(stored, overflow, base, self.weight_bits);
             if found == 0 {
                 continue;
             }
@@ -389,14 +392,33 @@ impl Updates {
                     .checked_add(weight)
                     .ok_or_else(|| io::Error::other(Error::CountOverflow))?;
             }
-            if min_count > 1 {
-                found = scratch.keep(found, min_count);
+            if let Some(tally) = &mut tally {
+                tally.add_all(&scratch.counts[..found]);
+            }
+            if !filter.is_all() {
+                found = scratch.keep(found, filter);
             }
             visit(&scratch.keys[..found], &scratch.counts[..found])?;
-            distinct += found as u64;
         }
         self.clear();
-        Ok(distinct)
+        Ok(())
+    }
+
+    /// Add the counts of all distinct k-mers to `tally`, and drop all updates.
+    pub(crate) fn tally(&mut self, tally: &mut Tally) -> io::Result<()> {
+        if !self.heavy.is_empty() {
+            // Which keys these belong to has to be known.
+            return self.drain(CountFilter::default(), Some(tally), |_, _| Ok(()));
+        }
+        for (index, group) in self.groups.iter().enumerate() {
+            let stored = &self.arena[index * self.room..group.next];
+            let scratch = &mut self.scratch;
+            let overflow = &self.overflow[index];
+            let found = scratch.count::<false>(stored, overflow, 0, self.weight_bits);
+            tally.add_all(&scratch.counts[..found]);
+        }
+        self.clear();
+        Ok(())
     }
 }
 
@@ -410,9 +432,15 @@ fn grow(values: &mut Vec<u64>, length: usize) {
 
 impl GroupScratch {
     /// Sort the updates of `stored` and `overflow` and sum those with equal
-    /// keys. Leaves the distinct keys, with `base` added to each, in `keys`
-    /// and their counts in `counts`, and returns their number.
-    fn count(&mut self, stored: &[u64], overflow: &[u64], base: u64, weight_bits: u32) -> usize {
+    /// keys. Leaves the distinct keys (if `KEYS`), with `base` added to each,
+    /// in `keys` and their counts in `counts`, and returns their number.
+    fn count<const KEYS: bool>(
+        &mut self,
+        stored: &[u64],
+        overflow: &[u64],
+        base: u64,
+        weight_bits: u32,
+    ) -> usize {
         let updates = if overflow.is_empty() {
             stored
         } else {
@@ -444,7 +472,9 @@ impl GroupScratch {
             // SAFETY: at most one entry has been kept for each of the
             // updates before this one, so `found` is below their number.
             unsafe {
-                *keys.get_unchecked_mut(found) = base | (update >> weight_bits);
+                if KEYS {
+                    *keys.get_unchecked_mut(found) = base | (update >> weight_bits);
+                }
                 *counts.get_unchecked_mut(found) = total;
             }
             found += usize::from((update ^ next) >> weight_bits != 0);
@@ -460,15 +490,17 @@ impl GroupScratch {
         found
     }
 
-    /// Keep only those of the first `found` keys with at least `min_count`
-    /// occurrences. Returns how many there are.
-    fn keep(&mut self, found: usize, min_count: u64) -> usize {
+    /// Keep only those of the first `found` keys whose counts match `filter`.
+    /// Returns how many there are.
+    fn keep(&mut self, found: usize, filter: CountFilter) -> usize {
+        let (least, most) = (filter.min_count, filter.max_count.unwrap_or(u64::MAX));
         let mut kept = 0;
+        let (keys, counts) = (&mut self.keys[..found], &mut self.counts[..found]);
         for index in 0..found {
-            let (key, count) = (self.keys[index], self.counts[index]);
-            self.keys[kept] = key;
-            self.counts[kept] = count;
-            kept += usize::from(count >= min_count);
+            let (key, count) = (keys[index], counts[index]);
+            keys[kept] = key;
+            counts[kept] = count;
+            kept += usize::from(count >= least && count <= most);
         }
         kept
     }
@@ -809,11 +841,11 @@ mod tests {
         (block, records, kmers)
     }
 
-    fn drained(updates: &mut Updates, min_count: u64, counts: &mut BTreeMap<u64, u64>) {
+    fn drained(updates: &mut Updates, filter: CountFilter, counts: &mut BTreeMap<u64, u64>) {
         let mixer = updates.mixer();
         let mut previous = None;
         updates
-            .drain(min_count, |keys, values| {
+            .drain(filter, None, |keys, values| {
                 for (&key, &count) in keys.iter().zip(values) {
                     assert!(previous.is_none_or(|previous| previous < key));
                     previous = Some(key);
@@ -883,7 +915,7 @@ mod tests {
                                 updates.add_block(&block).unwrap();
                                 assert_eq!(updates.added(), kmers);
                             }
-                            drained(&mut updates, 1, &mut counts);
+                            drained(&mut updates, CountFilter::default(), &mut counts);
                         }
                         assert!(
                             counts == expected,
@@ -895,7 +927,7 @@ mod tests {
                 updates.set_pass(0, 1);
                 updates.add_block(&block).unwrap();
                 let mut frequent = BTreeMap::new();
-                drained(&mut updates, 3, &mut frequent);
+                drained(&mut updates, CountFilter::at_least(3), &mut frequent);
                 expected.retain(|_, count| *count >= 3);
                 assert!(frequent == expected, "k={k} {strand:?}");
             }

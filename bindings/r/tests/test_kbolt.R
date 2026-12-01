@@ -268,10 +268,7 @@ assert_equal(sort_df(dumped_df), exp_files)
 trunc_path <- file.path(tmp, "trunc.kbolt")
 raw_bytes <- readBin(bin_path, "raw", n = file.info(bin_path)$size)
 writeBin(raw_bytes[seq_len(length(raw_bytes) - 2L)], trunc_path)
-db_trunc <- kbolt_open_database(trunc_path)
-assert_error(kbolt_database_read(db_trunc, n = 100))
-assert_true(!kbolt_database_header(db_trunc)$open)
-assert_equal(nrow(kbolt_database_read(db_trunc, n = 100)), 0L)
+assert_error(kbolt_open_database(trunc_path))
 
 # Disk-backed counting (binary & sorted TSV, string & numeric memory)
 disk_bin <- file.path(tmp, "disk.kbolt")
@@ -292,6 +289,21 @@ assert_equal(kbolt_database_header(db_disk)$order, "kmer")
 assert_true(kbolt_database_header(db_disk)$ascending)
 assert_equal(kbolt_database_read(db_disk, n = 100), exp_files)
 kbolt_database_close(db_disk)
+
+# The spectrum, from the database and without one, and limits on counts.
+tab <- table(exp_files$count)
+rows <- data.frame(count = as.numeric(names(tab)), frequency = as.numeric(tab))
+db_hist <- kbolt_open_database(disk_bin)
+assert_equal(kbolt_database_histogram(db_hist), rows)
+kbolt_database_close(db_hist)
+assert_equal(kbolt_count_files_histogram(c(fa, fq_gz), k = 5, memory = "64M", threads = 2), rows)
+n_limited <- kbolt_count_files_to_disk(
+  c(fa, fq_gz), output = disk_bin, k = 5, memory = "64M", min_count = 2, max_count = 3
+)
+assert_equal(n_limited, as.double(sum(exp_files$count >= 2 & exp_files$count <= 3)))
+db_hist <- kbolt_open_database(disk_bin)
+assert_equal(kbolt_database_histogram(db_hist, all_counted = TRUE), rows)
+kbolt_database_close(db_hist)
 
 n_tsv <- kbolt_count_files_to_disk(
   c(fa, fq_gz),

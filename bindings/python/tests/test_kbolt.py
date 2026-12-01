@@ -378,15 +378,12 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="closed"):
         db_closed.write_tsv(dumped_tsv)
 
-    # Truncated database closes cleanly after raising on first error.
+    # A truncated database is refused at once.
     trunc_path = tmp_path / "truncated.kbolt"
     raw = bin_path.read_bytes()
     trunc_path.write_bytes(raw[:-2])
-    db_trunc = kbolt.open_database(trunc_path)
     with pytest.raises(OSError):
-        list(db_trunc)
-    assert list(db_trunc) == []
-    assert "state='closed'" in repr(db_trunc)
+        kbolt.open_database(trunc_path)
 
     with kbolt.DatabaseReader(bin_path) as db:
         db.write_tsv(dumped_tsv)
@@ -417,6 +414,25 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         assert db.header.order == "kmer"
         assert db.header.ascending is True
         assert list(db) == sorted(expected.items())
+
+    # The spectrum, from the database and without one, and limits on counts.
+    spectrum: dict[int, int] = {}
+    for count in expected.values():
+        spectrum[count] = spectrum.get(count, 0) + 1
+    rows = sorted(spectrum.items())
+    with kbolt.open_database(disk_bin) as db:
+        assert db.histogram() == db.histogram(all_counted=True) == rows
+    assert kbolt.count_files_histogram([fa, fq_gz], 5, memory="64M", threads=2) == rows
+    n_limited = kbolt.count_files_to_disk(
+        [fa, fq_gz], disk_bin, k=5, memory="64M", min_count=2, max_count=3
+    )
+    limited = {k: v for k, v in expected.items() if 2 <= v <= 3}
+    assert n_limited == len(limited)
+    with kbolt.open_database(disk_bin) as db:
+        assert db.entries == len(limited)
+        assert db.histogram() == [row for row in rows if 2 <= row[0] <= 3]
+        assert db.histogram(all_counted=True) == rows
+        assert dict(db) == limited
 
     n_tsv = kbolt.count_files_to_disk(
         [fa, fq_gz],

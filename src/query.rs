@@ -2,23 +2,22 @@
 //! iteration/export on [`Counter`].
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::io::{self, Write};
 
+use crate::database::Summary;
+use crate::histogram::{Histogram, Tallies, Tally};
 use crate::table::PackedCounts;
 use crate::table_wide::{HighKey, PackedCountsWide};
 use crate::{
     Counter, Counts, DNA_BASES, OutputTable, StrandMode, WideCounts, decode_packed, dispatch_wide,
-    format_count, write_packed_tsv, write_packed64_tsv,
+    push_mixed_rows, push_row,
 };
 
 /// Prefetch distance for batched queries.
 const QUERY_AHEAD: usize = 16;
 /// Queries encoded and routed per prefetch batch.
 const QUERY_CHUNK: usize = 256;
-/// Counts below this threshold accumulate in a direct-indexed array when
-/// computing histograms.
-const DIRECT_HISTOGRAM: usize = 4096;
 
 /// Inclusive count bounds used to filter k-mer iteration and export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +84,7 @@ impl CountFilter {
 
 /// Reverse complement of a packed `k`-mer (`1 <= k <= 32`).
 #[inline(always)]
-fn revcomp64(key: u64, k: usize) -> u64 {
+pub(crate) fn revcomp64(key: u64, k: usize) -> u64 {
     debug_assert!((1..=32).contains(&k));
     let mut x = !key;
     x = ((x & 0x3333_3333_3333_3333) << 2) | ((x >> 2) & 0x3333_3333_3333_3333);
@@ -300,54 +299,6 @@ fn get_many_wide<'a, H: HighKey>(
         }
     }
     out
-}
-
-/// Accumulator for a k-mer count histogram.
-struct HistAcc {
-    direct: Vec<u64>,
-    large: HashMap<u64, u64, foldhash::fast::RandomState>,
-}
-
-impl HistAcc {
-    fn new() -> Self {
-        Self {
-            direct: vec![0; DIRECT_HISTOGRAM],
-            large: HashMap::default(),
-        }
-    }
-
-    #[inline(always)]
-    fn add(&mut self, count: u64) {
-        if count < DIRECT_HISTOGRAM as u64 {
-            self.direct[count as usize] += 1;
-        } else {
-            *self.large.entry(count).or_insert(0) += 1;
-        }
-    }
-
-    fn merge(&mut self, other: Self) {
-        for (dst, src) in self.direct.iter_mut().zip(other.direct) {
-            *dst += src;
-        }
-        for (count, freq) in other.large {
-            *self.large.entry(count).or_insert(0) += freq;
-        }
-    }
-
-    fn into_sorted(self) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
-        for (count, freq) in self.direct.into_iter().enumerate().skip(1) {
-            if freq > 0 {
-                out.push((count as u64, freq));
-            }
-        }
-        if !self.large.is_empty() {
-            let mut large: Vec<(u64, u64)> = self.large.into_iter().collect();
-            large.sort_unstable_by_key(|&(count, _)| count);
-            out.extend(large);
-        }
-        out
-    }
 }
 
 fn parallel_reduce<T: Send>(
@@ -602,13 +553,12 @@ impl Counter {
         Some(out)
     }
 
-    /// Compute the k-mer count histogram (spectrum): a sorted list of
-    /// `(count, frequency)` pairs giving how many distinct k-mers occurred
-    /// `count` times.
+    /// Compute the k-mer count histogram (spectrum): how many distinct k-mers
+    /// occurred how many times.
     ///
     /// Scans table counts directly without unmixing or decoding keys, using
     /// multiple threads when this counter was built by [`crate::ParallelCounter`].
-    pub fn histogram(&self) -> Vec<(u64, u64)> {
+    pub fn histogram(&self) -> Histogram {
         let acc = match &self.counts {
             Counts::Packed(counts) => {
                 let tables = counts.tables();
@@ -616,32 +566,32 @@ impl Counter {
                     self.output_threads,
                     tables.len(),
                     |start, end| {
-                        let mut acc = HistAcc::new();
+                        let mut acc = Tally::default();
                         for table in &tables[start..end] {
-                            table.for_each_count(|count| acc.add(count));
+                            table.for_each_count(|count| acc.add(count, 1));
                         }
                         acc
                     },
-                    HistAcc::merge,
+                    Tally::merge,
                 )
             }
             Counts::Wide(counts) => {
                 fn hist_wide<H: HighKey>(
                     counts: &PackedCountsWide<H>,
                     threads: usize,
-                ) -> Option<HistAcc> {
+                ) -> Option<Tally> {
                     let tables = counts.tables();
                     parallel_reduce(
                         threads,
                         tables.len(),
                         |start, end| {
-                            let mut acc = HistAcc::new();
+                            let mut acc = Tally::default();
                             for table in &tables[start..end] {
-                                table.for_each_count(|count| acc.add(count));
+                                table.for_each_count(|count| acc.add(count, 1));
                             }
                             acc
                         },
-                        HistAcc::merge,
+                        Tally::merge,
                     )
                 }
                 dispatch_wide!(counts, c => hist_wide(c, self.output_threads))
@@ -652,19 +602,25 @@ impl Counter {
                     self.output_threads,
                     maps.len(),
                     |start, end| {
-                        let mut acc = HistAcc::new();
+                        let mut acc = Tally::default();
                         for map in &maps[start..end] {
                             for &count in map.values() {
-                                acc.add(count);
+                                acc.add(count, 1);
                             }
                         }
                         acc
                     },
-                    HistAcc::merge,
+                    Tally::merge,
                 )
             }
         };
-        acc.map_or_else(Vec::new, HistAcc::into_sorted)
+        acc.map_or_else(Histogram::default, Tally::finish)
+    }
+
+    /// The counts there are, and how many k-mers have those that match
+    /// `filter`.
+    pub fn summary(&self, filter: CountFilter) -> Summary {
+        Summary::of(self.histogram(), filter)
     }
 
     /// Return the number of distinct k-mers whose count satisfies `filter`.
@@ -896,62 +852,44 @@ impl Counter {
         &self,
         filter: CountFilter,
         mut writer: impl Write,
-    ) -> io::Result<()> {
-        if filter.is_all() {
-            return self.write_tsv(writer);
-        }
-        if filter.is_empty() || self.is_empty() {
-            return Ok(());
-        }
-        self.write_tables(&mut writer, 1, |table, writer| match table {
-            OutputTable::Packed(counts, first, tables) => {
-                let mut slots = Vec::new();
-                for partition in first..first + tables {
-                    let entries = counts
-                        .sorted_partition(partition, &mut slots)
-                        .filter(|&(_, count)| filter.matches(count))
-                        .map(|(mixed, count)| (counts.unmix(mixed), count));
-                    write_packed64_tsv(entries, self.k, writer)?;
-                }
-                Ok(())
-            }
-            OutputTable::Wide(counts, first, tables) => {
-                fn encode_wide<H: HighKey>(
-                    counts: &PackedCountsWide<H>,
-                    first: usize,
-                    tables: usize,
-                    k: usize,
-                    filter: CountFilter,
-                    writer: &mut dyn Write,
-                ) -> io::Result<()> {
-                    let entries = (first..first + tables).flat_map(|partition| {
-                        counts.tables()[partition]
-                            .iter()
-                            .filter(move |&(_, _, count)| filter.matches(count))
-                            .map(move |(l_rem, h, count)| (counts.key(partition, l_rem, h), count))
-                    });
-                    write_packed_tsv(entries, k, writer, |(hi, lo), dna| hi.decode_into(lo, dna))
-                }
-                dispatch_wide!(counts, c => encode_wide(c, first, tables, self.k, filter, writer))
-            }
-            OutputTable::Bytes(counts) => {
-                let mut suffix = [0; 22];
-                for (key, &count) in counts {
-                    if filter.matches(count) {
-                        writer.write_all(key)?;
-                        writer.write_all(format_count(count, &mut suffix))?;
+    ) -> io::Result<Summary> {
+        let tallies = Tallies::default();
+        self.write_tables(&mut writer, 1, |table, output| {
+            let mut tally = tallies.take();
+            match table {
+                OutputTable::Packed(counts, first, tables) => {
+                    let mut scratch = Default::default();
+                    for partition in first..first + tables {
+                        let (keys, found) =
+                            counts.filtered_partition(partition, filter, &mut tally, &mut scratch);
+                        push_mixed_rows(keys, found, self.k, counts.mixer(), output)?;
                     }
                 }
-                Ok(())
+                OutputTable::Wide(counts, first, tables) => {
+                    let partitions = first..first + tables;
+                    counts.write_tsv_range(partitions, self.k, filter, &mut tally, output)?;
+                }
+                OutputTable::Bytes(counts) => {
+                    for (key, &count) in counts {
+                        tally.add(count, 1);
+                        if filter.matches(count) {
+                            push_row(self.k, count, output, |dna| dna.copy_from_slice(key))?;
+                        }
+                    }
+                }
             }
-        })
+            tallies.put(tally);
+            Ok(())
+        })?;
+        Ok(Summary::of(tallies.finish(), filter))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap};
 
+    use crate::histogram::DIRECT;
     use crate::{ParallelCounter, database::DatabaseReader};
 
     use super::*;
@@ -1112,7 +1050,7 @@ mod tests {
     fn histogram_top_k_and_filters_match_reference_for_all_backends() {
         let mut sequence = Vec::new();
         // Repeat segments different numbers of times so we get varied counts
-        // including counts above DIRECT_HISTOGRAM.
+        // including counts above DIRECT.
         let motifs = [
             b"ACGTACGTACGTACGT".repeat(10),
             b"TGCATGCATGCATGCA".repeat(10),
@@ -1123,8 +1061,8 @@ mod tests {
                 sequence.push(motif.clone());
             }
         }
-        // Add a high-count homopolymer exceeding DIRECT_HISTOGRAM.
-        sequence.push(vec![b'A'; DIRECT_HISTOGRAM + 200]);
+        // Add a high-count homopolymer exceeding DIRECT.
+        sequence.push(vec![b'A'; DIRECT + 200]);
 
         for &k in &[3, 31, 32, 33, 49, 65, 97, 129] {
             for threads in [1, 3] {
@@ -1150,7 +1088,7 @@ mod tests {
                     *expected_hist.entry(count).or_insert(0) += 1;
                 }
                 let expected_hist: Vec<(u64, u64)> = expected_hist.into_iter().collect();
-                assert_eq!(counter.histogram(), expected_hist, "k={k}, threads={threads}");
+                assert_eq!(counter.histogram().rows(), expected_hist, "k={k}, threads={threads}");
 
                 // Top-k check (including 0, partial, and > len).
                 assert!(counter.top_k(0).is_empty());
@@ -1213,12 +1151,14 @@ mod tests {
                     let mut bin = Vec::new();
                     counter.write_binary_filtered(filter, &mut bin).unwrap();
                     let mut reader = DatabaseReader::new(bin.as_slice()).unwrap();
-                    assert_eq!(reader.header().entries, expected_filtered.len() as u64);
                     let mut parsed_bin = BTreeMap::new();
                     while let Some((key, count)) = reader.next_entry().unwrap() {
                         parsed_bin.insert(key.to_vec(), count);
                     }
                     assert_eq!(parsed_bin, expected_filtered, "bin filter k={k}");
+                    let summary = reader.summary().unwrap();
+                    assert_eq!(summary.entries, expected_filtered.len() as u64);
+                    assert_eq!(summary.histogram, counter.histogram());
                 }
             }
         }
