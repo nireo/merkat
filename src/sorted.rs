@@ -23,8 +23,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Condvar, Mutex};
 
-use crate::block::BLOCK;
-use crate::database::{self, DatabaseHeader, KeyOrder, SectionWriter, Summary};
+use crate::database::Summary;
 use crate::disk::Spill;
 use crate::histogram::Tallies;
 use crate::sink::{Output, push_row, push_rows, push_wide_row, write_ordered};
@@ -46,6 +45,8 @@ const MAX_BUCKET_BITS: u32 = 16;
 /// Bits a record should have for its count where the key leaves a choice:
 /// counts below 255 then need nothing more.
 const COUNT_BITS: u32 = 8;
+/// Rows that are made at a time.
+const ROWS: usize = 256;
 /// Bytes of a bucket collected before they are moved on.
 const MIN_BLOCK: usize = 4 * 1024;
 const MAX_BLOCK: usize = 256 * 1024;
@@ -634,7 +635,6 @@ fn write_sorted_wide<H: HighKey>(
     tallies: &Tallies,
     threads: usize,
     writer: &mut dyn Write,
-    binary: bool,
 ) -> io::Result<()> {
     let total = counts.len() as u64;
     if total == 0 {
@@ -709,31 +709,20 @@ fn write_sorted_wide<H: HighKey>(
             .try_for_each(|worker| worker.join().map_err(poisoned)?)
     })?;
 
-    let key_bytes = k.div_ceil(4);
     write_ordered(threads, num_buckets, writer, |bucket_index, output| {
         let mut bucket = std::mem::take(&mut *buckets[bucket_index].lock().map_err(poisoned)?);
-        if bucket.is_empty() {
-            return Ok(());
-        }
         bucket.sort_unstable_by(|a, b| a.0.cmp_key(a.1, b.0, b.1));
-        if !binary {
-            for (hi, lo, count) in bucket {
-                push_wide_row(hi, lo, k, count, output)?;
-            }
-            return Ok(());
-        }
-        let mut sections = SectionWriter::new();
         for (hi, lo, count) in bucket {
-            sections.add_key(count, output, |keys| hi.push_le(lo, key_bytes, keys))?;
+            push_wide_row(hi, lo, k, count, output)?;
         }
-        sections.finish(output).map(drop)
+        Ok(())
     })
 }
 
 /// Write the entries of packed keys, sorted, as rows of text.
 pub(crate) fn tsv_rows(k: usize) -> impl Fn(Sorted<'_>, &mut Output<'_>) -> io::Result<()> + Sync {
     move |mut entries, output| {
-        let (mut keys, mut counts) = ([0; BLOCK], [0; BLOCK]);
+        let (mut keys, mut counts) = ([0; ROWS], [0; ROWS]);
         loop {
             let mut found = 0;
             for ((key, count), entry) in keys.iter_mut().zip(&mut counts).zip(entries.by_ref()) {
@@ -746,16 +735,6 @@ pub(crate) fn tsv_rows(k: usize) -> impl Fn(Sorted<'_>, &mut Output<'_>) -> io::
             push_rows(&keys[..found], &counts[..found], k, output)?;
         }
     }
-}
-
-/// Write the entries of packed keys, sorted, as sections of a database in
-/// k-mer order.
-pub(crate) fn binary_sections(entries: Sorted<'_>, output: &mut Output<'_>) -> io::Result<()> {
-    let mut sections = SectionWriter::new();
-    for (key, count) in entries {
-        sections.add_one(key, count, output)?;
-    }
-    sections.finish(output).map(drop)
 }
 
 impl Counter {
@@ -771,34 +750,10 @@ impl Counter {
         filter: CountFilter,
         mut writer: impl Write,
     ) -> io::Result<Summary> {
-        self.write_sorted(filter, &mut writer, false)
+        self.write_sorted(filter, &mut writer)
     }
 
-    /// Write a database (see [`crate::database`]) in ascending order of the
-    /// k-mers; otherwise as [`Counter::write_tsv_sorted`].
-    pub fn write_binary_sorted(
-        self,
-        filter: CountFilter,
-        mut writer: impl Write,
-    ) -> io::Result<Summary> {
-        let header = DatabaseHeader {
-            k: self.k,
-            strand: self.strand,
-            order: KeyOrder::Kmer,
-            ascending: true,
-        };
-        database::write_header(&mut writer, header)?;
-        let summary = self.write_sorted(filter, &mut writer, true)?;
-        database::write_footer(&mut writer, &summary)?;
-        Ok(summary)
-    }
-
-    fn write_sorted(
-        self,
-        filter: CountFilter,
-        writer: &mut dyn Write,
-        binary: bool,
-    ) -> io::Result<Summary> {
+    fn write_sorted(self, filter: CountFilter, writer: &mut dyn Write) -> io::Result<Summary> {
         let tallies = Tallies::default();
         let Counter {
             counts,
@@ -810,15 +765,11 @@ impl Counter {
             Counts::Packed(counts) => {
                 let sorter = Sorter::in_memory(table::key_bits(k), counts.len() as u64);
                 sorter.consume(counts, filter, &tallies, threads)?;
-                if binary {
-                    sorter.write(threads, writer, binary_sections)?;
-                } else {
-                    sorter.write(threads, writer, tsv_rows(k))?;
-                }
+                sorter.write(threads, writer, tsv_rows(k))?;
             }
             Counts::Wide(counts) => {
                 dispatch_wide!(counts, c => {
-                    write_sorted_wide(c, k, filter, &tallies, threads, writer, binary)
+                    write_sorted_wide(c, k, filter, &tallies, threads, writer)
                 })?;
             }
             Counts::Bytes(counts) => {
@@ -830,16 +781,9 @@ impl Counter {
                 entries.retain(|&(_, count)| filter.matches(count));
                 entries.sort_unstable();
                 write_ordered(1, 1, writer, |_, output| {
-                    if !binary {
-                        return entries.iter().try_for_each(|(key, count)| {
-                            push_row(key, *count, output)
-                        });
-                    }
-                    let mut sections = SectionWriter::new();
-                    for (key, count) in &entries {
-                        sections.add_key(*count, output, |keys| database::pack_bases(key, keys))?;
-                    }
-                    sections.finish(output).map(drop)
+                    entries
+                        .iter()
+                        .try_for_each(|(key, count)| push_row(key, *count, output))
                 })?;
             }
         }
@@ -850,7 +794,6 @@ impl Counter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::DatabaseReader;
     use crate::{ParallelCounter, StrandMode};
 
     struct Random(u64);
@@ -1063,31 +1006,13 @@ mod tests {
                         })
                         .collect();
                     assert!(rows == expected, "k={k} {strand:?}");
-
-                    let mut binary = Vec::new();
-                    counter(parallel).write_binary_sorted(every, &mut binary).unwrap();
-                    let mut reader = DatabaseReader::new(binary.as_slice()).unwrap();
-                    let header = reader.header();
-                    assert_eq!((header.order, header.ascending), (KeyOrder::Kmer, true));
-                    let mut entries = Vec::new();
-                    while let Some((key, count)) = reader.next_entry().unwrap() {
-                        entries.push((key.to_vec(), count));
-                    }
-                    assert!(entries == expected, "k={k} {strand:?}");
-                    let loaded = Counter::read_binary(binary.as_slice()).unwrap();
-                    let mut loaded: Vec<_> = loaded.counts().collect();
-                    loaded.sort();
-                    assert!(loaded == expected, "k={k} {strand:?}");
                 }
             }
         }
-        // Nothing to sort is no rows, and a database of no entries.
-        let empty = || Counter::new(31, StrandMode::Canonical).unwrap();
-        let (mut tsv, mut binary) = (Vec::new(), Vec::new());
-        let every = CountFilter::default();
-        empty().write_tsv_sorted(every, &mut tsv).unwrap();
-        empty().write_binary_sorted(every, &mut binary).unwrap();
+        // Nothing to sort is no rows.
+        let empty = Counter::new(31, StrandMode::Canonical).unwrap();
+        let mut tsv = Vec::new();
+        empty.write_tsv_sorted(CountFilter::default(), &mut tsv).unwrap();
         assert!(tsv.is_empty());
-        assert!(Counter::read_binary(binary.as_slice()).unwrap().is_empty());
     }
 }

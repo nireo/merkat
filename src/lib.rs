@@ -23,18 +23,18 @@ mod superkmer;
 mod table;
 mod table_wide;
 
+pub use database::Summary;
 #[doc(hidden)]
 pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
 pub use dump::Dump;
 pub use histogram::Histogram;
+use histogram::Tally;
 pub use input::InputStats;
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
-pub use database::Summary;
 pub use query::CountFilter;
-use histogram::Tally;
 use sink::{Output, push_mixed_rows, push_row, push_wide_row, write_ordered};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};
@@ -398,9 +398,8 @@ const OUTPUT_CHUNK: usize = 1024 * 1024;
 /// One independently encodable piece of a counter's output.
 #[derive(Clone, Copy)]
 enum OutputTable<'a> {
-    /// Consecutive partitions of compact 64-bit packed tables: the first, and how
-    /// many.
-    Packed(&'a PackedCounts, usize, usize),
+    /// A partition of compact 64-bit packed tables.
+    Packed(&'a PackedCounts, usize),
     /// Consecutive partitions of compact wide tables: the first, and how many.
     Wide(&'a WideCounts, usize, usize),
     /// One byte-string map for k > 128.
@@ -535,17 +534,15 @@ impl Counter {
     }
 
     /// Encode every table with `encode`, writing the bytes in table order;
-    /// see [`write_ordered`]. Packed tables are encoded `unit` at a time.
+    /// see [`write_ordered`].
     fn write_tables(
         &self,
         writer: &mut dyn Write,
-        unit: usize,
         encode: impl Fn(OutputTable<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         let tables: Vec<OutputTable<'_>> = match &self.counts {
             Counts::Packed(counts) => (0..counts.tables().len())
-                .step_by(unit)
-                .map(|first| OutputTable::Packed(counts, first, unit))
+                .map(|table| OutputTable::Packed(counts, table))
                 .collect(),
             Counts::Wide(counts) => {
                 // Few enough records that a piece is ready by the time it is
@@ -566,14 +563,6 @@ impl Counter {
             writer,
             |index, output| encode(tables[index], output),
         )
-    }
-
-    /// The partitions of packed tables that a serial counter would hold in
-    /// one: the unit in which a database is written, so that its bytes do
-    /// not depend on how many partitions (and threads) counted it.
-    fn serial_partition(&self, counts: &PackedCounts) -> usize {
-        let serial = table::partition_bits(table::key_bits(self.k), PACKED_PARTITION_BITS);
-        (counts.tables().len() >> serial).max(1)
     }
 
     /// Return the k-mer length of this counter.

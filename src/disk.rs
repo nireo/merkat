@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::database::{self, DatabaseHeader, KeyOrder, SectionWriter, Summary};
+use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWriter, Summary};
 use crate::histogram::{Histogram, Tallies};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::sink::{Output, push_mixed_rows};
@@ -945,7 +945,7 @@ impl DiskCounts {
     /// writing any.
     pub fn histogram(self) -> io::Result<Histogram> {
         let tallies = Tallies::default();
-        self.count(&mut io::sink(), 0, |updates, _| {
+        self.count(&mut io::sink(), 0, |_, updates, _| {
             let mut tally = tallies.take();
             updates.tally(&mut tally)?;
             tallies.put(tally);
@@ -962,7 +962,7 @@ impl DiskCounts {
             return self.count_sorted(&mut writer, sorted::tsv_rows(k));
         }
         let tallies = Tallies::default();
-        self.count(&mut writer, 0, |updates, output| {
+        self.count(&mut writer, 0, |_, updates, output| {
             let mixer = updates.mixer();
             let mut tally = tallies.take();
             updates.drain(filter, Some(&mut tally), |keys, counts| {
@@ -974,55 +974,58 @@ impl DiskCounts {
         Ok(Summary::of(tallies.finish(), filter))
     }
 
-    /// Count every bin and write a database (see [`crate::database`]), each
-    /// bin in hash order. Does not flush; failures may leave partial output.
-    ///
-    /// After [`DiskCounts::sorted`] the database is in k-mer order
-    /// throughout instead.
+    /// Count every bin and write a database (see [`crate::database`]). Does not
+    /// flush; failures may leave partial output. Databases are in an order of
+    /// their own, so this fails after [`DiskCounts::sorted`].
     pub fn write_binary(self, mut writer: impl Write) -> io::Result<Summary> {
-        let order = if self.sorted {
-            KeyOrder::Kmer
-        } else {
-            KeyOrder::Hash
-        };
+        if self.sorted {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "databases are not sorted; dump them sorted instead",
+            ));
+        }
+        let filter = self.filter;
         let header = DatabaseHeader {
             k: self.k,
             strand: self.strand,
-            order,
-            ascending: self.sorted,
+            binning: Binning::Minimizer,
+            bins: BINS as u32,
         };
-        database::write_header(&mut writer, header)?;
-        let summary = if self.sorted {
-            self.count_sorted(&mut writer, sorted::binary_sections)?
-        } else {
-            self.write_sections(&mut writer)?
-        };
-        database::write_footer(&mut writer, &summary)?;
-        Ok(summary)
-    }
-
-    fn write_sections(&self, writer: &mut dyn Write) -> io::Result<Summary> {
-        let filter = self.filter;
+        let mut writer = DatabaseWriter::new(&mut writer, header)?;
         let tallies = Tallies::default();
-        self.count(writer, 0, |updates, output| {
+        self.count(&mut writer, 0, |bin, updates, output| {
+            let (pass, passes) = updates.pass();
+            let parts = u16::try_from(pass).ok().zip(u16::try_from(passes).ok());
+            let (pass, passes) =
+                parts.ok_or_else(|| io::Error::other("too little memory for a database"))?;
+            let group = Group {
+                pass,
+                passes,
+                added_bits: updates.group_bits(),
+                ..Group::of_bin(&header, bin as u32)
+            };
             let mut tally = tallies.take();
             if filter.is_all() {
                 // Encoding the counts comes by what there is to tally.
-                let mut sections = SectionWriter::with_tally(tally);
-                updates.drain(filter, None, |keys, counts| sections.add(keys, counts, output))?;
+                let mut sections = SectionWriter::new(group, Some(tally));
+                updates.drain(filter, None, |keys, counts| {
+                    sections.add(keys, counts, &[], output)
+                })?;
                 let tally = sections.finish(output)?;
                 tally.into_iter().for_each(|tally| tallies.put(tally));
             } else {
-                let mut sections = SectionWriter::new();
+                let mut sections = SectionWriter::new(group, None);
                 updates.drain(filter, Some(&mut tally), |keys, counts| {
-                    sections.add(keys, counts, output)
+                    sections.add(keys, counts, &[], output)
                 })?;
                 sections.finish(output)?;
                 tallies.put(tally);
             }
             Ok(())
         })?;
-        Ok(Summary::of(tallies.finish(), filter))
+        let summary = Summary::of(tallies.finish(), filter);
+        writer.finish(&summary)?;
+        Ok(summary)
     }
 
     /// Count every bin into a sorter, then write its buckets, each as
@@ -1057,7 +1060,7 @@ impl DiskCounts {
             (sorter, self.memory / 8)
         };
         let tallies = Tallies::default();
-        self.count(writer, reserved, |updates, _| {
+        self.count(writer, reserved, |_, updates, _| {
             let mixer = updates.mixer();
             let mut tally = tallies.take();
             let mut batch = sorted::Batch::default();
@@ -1130,7 +1133,7 @@ impl DiskCounts {
         let (mixer, layout, partitions) = PackedCounts::shape(self.k, bits);
         let slots: Vec<Mutex<TableSlots>> = (0..partitions).map(|_| Mutex::default()).collect();
         let failed = || io::Error::other(Error::WorkerFailed);
-        let counted = self.count(&mut io::sink(), 0, |updates, _| {
+        let counted = self.count(&mut io::sink(), 0, |_, updates, _| {
             updates.drain(CountFilter::default(), None, |keys, counts| {
                 // Keys ascend, so those of a table follow each other.
                 let table_of = |key: u64| (key >> layout.remainder_bits) as usize;
@@ -1186,14 +1189,15 @@ impl DiskCounts {
         (bin.open.capacity() + held) as u64
     }
 
-    /// Count bins on `threads` threads, encoding each with `encode`, which
-    /// drains a bin's updates, and writing the encoded chunks, in no
-    /// particular order, from this thread.
+    /// Count bins on `threads` threads, encoding each with `encode`, which is
+    /// given its number and drains its updates (of one pass, if there are
+    /// several), and writing the encoded chunks, in no particular order, from
+    /// this thread.
     fn count(
         &self,
         writer: &mut dyn Write,
         extra_reserved: u64,
-        encode: impl Fn(&mut Updates, &mut Output<'_>) -> io::Result<()> + Sync,
+        encode: impl Fn(usize, &mut Updates, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         // An eighth of the memory, between the threads, merges equal records.
         // The largest bin, counted first, sets how much of that is used.
@@ -1312,7 +1316,7 @@ impl DiskCounts {
         budget: &Budget,
         progress: &Progress,
         merger_bytes: u64,
-        encode: &(impl Fn(&mut Updates, &mut Output<'_>) -> io::Result<()> + Sync),
+        encode: &(impl Fn(usize, &mut Updates, &mut Output<'_>) -> io::Result<()> + Sync),
         sender: &crossbeam_channel::Sender<BinChunk>,
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
@@ -1403,7 +1407,7 @@ impl DiskCounts {
                     merger.finish(updates).map_err(io::Error::other)?;
                     share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
                 }
-                encode(updates, &mut output)?;
+                encode(index, updates, &mut output)?;
             }
             buffer = output.finish()?;
             send(None)?;
@@ -1580,7 +1584,7 @@ mod tests {
         let before = counts.temporary_bytes();
         let mut tsv = Vec::new();
         counts
-            .count(&mut tsv, 0, |updates, output| {
+            .count(&mut tsv, 0, |_, updates, output| {
                 let mixer = updates.mixer();
                 updates.drain(CountFilter::default(), None, |keys, counts| {
                     push_mixed_rows(keys, counts, k, mixer, output)
@@ -1623,21 +1627,6 @@ mod tests {
                         })
                         .collect();
                     assert!(rows == expected, "k={k} {strand:?} memory={memory}");
-
-                    let mut database = Vec::new();
-                    let written = on_disk(&records, k, strand, memory)
-                        .sorted(true)
-                        .write_binary(&mut database)
-                        .unwrap();
-                    assert_eq!(written, summary);
-                    let mut reader = database::DatabaseReader::new(database.as_slice()).unwrap();
-                    let header = reader.header();
-                    assert_eq!((header.order, header.ascending), (KeyOrder::Kmer, true));
-                    let mut entries = Vec::new();
-                    while let Some((key, count)) = reader.next_entry().unwrap() {
-                        entries.push((key.to_vec(), count));
-                    }
-                    assert!(entries == expected, "k={k} {strand:?} memory={memory}");
                 }
             }
         }
@@ -1654,6 +1643,10 @@ mod tests {
         assert_eq!(summary, all_of(&expected));
         let loaded = Counter::read_binary(database.as_slice()).unwrap();
         assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+        // Databases are not sorted.
+        let counts = on_disk(&records, 31, StrandMode::Canonical, 1 << 30);
+        let error = counts.sorted(true).write_binary(Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("not sorted"), "{error}");
     }
 
     #[test]
@@ -1693,6 +1686,9 @@ mod tests {
                     );
 
                     let mut database = Vec::new();
+                    if sorted {
+                        continue;
+                    }
                     assert_eq!(counts().write_binary(&mut database).unwrap(), summary);
                     let loaded = Counter::read_binary(database.as_slice()).unwrap();
                     assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);

@@ -12,15 +12,15 @@ use std::sync::Mutex;
 
 use crossbeam_channel as channel;
 
-use crate::block::{BLOCK, Keys, SLACK};
+use crate::block::{MAX_RECORDS, SLACK};
 use crate::database::{
-    DatabaseHeader, DatabaseInfo, HEADER_BYTES, KeyOrder, SECTION_HEADER, Section,
-    SectionHeader, Sections, Summary, invalid, invalid_counts,
+    DatabaseHeader, Decoded, HEADER_BYTES, Keys, Kind, PART_HEADER, PartHeader, Positioned,
+    Section, Sections, Summary, Tail, invalid, unpack_bases,
 };
-use crate::sink::{Output, push_mixed_rows, push_row, push_rows, push_wide_row};
+use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row};
 use crate::sorted::{self, Batch, Sorter};
 use crate::table::key_bits;
-use crate::table_wide::HighKey;
+use crate::table_wide::{HighKey, unmix_lo};
 use crate::{CountFilter, Counter, Error, OUTPUT_CHUNK};
 
 /// Bytes of sections that a thread reads at a time.
@@ -46,7 +46,7 @@ pub struct Dump {
 struct Run {
     bytes: Vec<u8>,
     /// Where each starts in the bytes, and its header.
-    sections: Vec<(usize, SectionHeader)>,
+    sections: Vec<(usize, PartHeader)>,
     /// Where the bytes are, if they have not been read: the offset in the
     /// file, and their number.
     unread: Option<(u64, usize)>,
@@ -89,7 +89,6 @@ impl<R: Read + Send> Source for Sections<R> {
 }
 
 /// The sections of a file, of which only the headers are read in turn.
-#[cfg(any(unix, windows))]
 struct FileSections<'a> {
     file: &'a File,
     summary: Summary,
@@ -99,41 +98,32 @@ struct FileSections<'a> {
     records: u64,
 }
 
-#[cfg(any(unix, windows))]
-fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
-    let mut done = 0;
-    while done < bytes.len() {
-        match crate::pargz::read_at(file, &mut bytes[done..], offset + done as u64) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(read) => done += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
 impl Source for FileSections<'_> {
     fn find(&mut self, run: &mut Run) -> io::Result<()> {
-        let start = self.at;
+        // Directories are passed over, between sections or before them.
+        let mut start = self.at;
         while self.at < self.end && ((self.at - start) as usize) < READ {
-            let mut header = [0; SECTION_HEADER];
-            read_exact_at(self.file, &mut header, self.at)?;
-            let header = SectionHeader::new(&header);
-            let next = self.at + (SECTION_HEADER + header.bytes as usize) as u64;
-            if header.records == 0 || next > self.end {
+            let mut header = [0; PART_HEADER];
+            Positioned::read_exact_at(self.file, &mut header, self.at)?;
+            let header = PartHeader::read(&header)?;
+            let next = self.at + (PART_HEADER + header.bytes as usize) as u64;
+            if next > self.end || !matches!(header.kind, Kind::Section | Kind::Directory) {
                 return Err(invalid("database section beyond the end of the database"));
             }
-            let bytes = (self.at - start) as usize + SECTION_HEADER;
-            run.sections.push((bytes, header));
-            self.records += u64::from(header.records);
+            if header.kind == Kind::Section {
+                if run.sections.is_empty() {
+                    start = self.at;
+                }
+                let contents = (self.at - start) as usize + PART_HEADER;
+                run.sections.push((contents, header));
+                self.records += u64::from(header.records);
+                run.unread = Some((start, (next - start) as usize));
+            }
             self.at = next;
         }
         if run.sections.is_empty() && self.records != self.summary.entries {
             return Err(invalid("database has another number of records than it says"));
         }
-        run.unread = Some((start, (self.at - start) as usize));
         Ok(())
     }
 
@@ -145,7 +135,7 @@ impl Source for FileSections<'_> {
         if run.bytes.len() < length + SLACK {
             run.bytes.resize(length + SLACK, 0);
         }
-        read_exact_at(file, &mut run.bytes[..length], offset)
+        Positioned::read_exact_at(file, &mut run.bytes[..length], offset)
     }
 
     fn summary(&self) -> Option<Summary> {
@@ -181,9 +171,6 @@ impl<S: Source> Turns<S> {
     }
 }
 
-/// The first and last value of some sections, if they have values.
-type Ends = Option<(u64, u64)>;
-
 impl Dump {
     /// Export on `threads` threads, at least one.
     pub fn new(threads: usize) -> Self {
@@ -203,11 +190,10 @@ impl Dump {
         self
     }
 
-    /// Write k-mers in ascending order (A < C < G < T), as the database
-    /// already is if it was written so. Otherwise they are sorted, for
-    /// k <= 32 in about the memory that [`Self::memory`] allows, with the
-    /// rest in a temporary file of 8 bytes per k-mer, and for longer k all in
-    /// memory.
+    /// Write k-mers in ascending order (A < C < G < T). They are sorted for
+    /// that, for k <= 32 in about the memory that [`Self::memory`] allows, with
+    /// the rest in a temporary file of 8 bytes per k-mer, and for longer k all
+    /// in memory.
     pub fn sorted(mut self, sorted: bool) -> Self {
         self.sorted = sorted;
         self
@@ -242,53 +228,37 @@ impl Dump {
     ) -> io::Result<Summary> {
         let sections = Sections::new(reader)?;
         let header = sections.header;
-        if !self.has_to_sort(header) || header.k <= 32 {
-            return self.write(header, sections, None, &mut writer);
+        if !self.sorted {
+            return self.write_rows(header, sections, None, &mut writer);
+        }
+        if header.k <= 32 {
+            return self.sort(header, sections, None, &mut writer);
         }
         let (counter, summary) = Counter::read_sections(sections, self.threads)?;
         counter.write_tsv_sorted(self.filter, writer)?;
         Ok(summary)
     }
 
-    /// Do the same for a file, which threads can read at the same time. The
-    /// file's position changes.
-    pub fn write_file_tsv(&self, mut file: File, mut writer: impl Write) -> io::Result<Summary> {
-        let (info, footer) = DatabaseInfo::read_with_footer(&mut file)?;
-        let dump = self.clone().entries(info.summary.entries);
-        io::Seek::rewind(&mut file)?;
-        if cfg!(not(any(unix, windows))) || (self.has_to_sort(info.header) && info.header.k > 32) {
-            return dump.write_tsv(file, writer);
+    /// Do the same for a file, which threads can read at the same time. Its
+    /// position does not matter, and does not change on Unix.
+    pub fn write_file_tsv(&self, file: &File, mut writer: impl Write) -> io::Result<Summary> {
+        let tail = Tail::read(&mut Positioned::new(file), false)?;
+        let (header, summary) = (tail.info.header, tail.info.summary);
+        let dump = self.clone().entries(summary.entries);
+        if self.sorted && header.k > 32 {
+            return dump.write_tsv(Positioned::new(file), writer);
         }
-        #[cfg(any(unix, windows))]
-        {
-            let source = FileSections {
-                file: &file,
-                summary: info.summary,
-                at: HEADER_BYTES as u64,
-                end: footer,
-                records: 0,
-            };
-            dump.write(info.header, source, Some(&file), &mut writer)
-        }
-        #[cfg(not(any(unix, windows)))]
-        unreachable!()
-    }
-
-    fn has_to_sort(&self, header: DatabaseHeader) -> bool {
-        self.sorted && !(header.order == KeyOrder::Kmer && header.ascending)
-    }
-
-    fn write<S: Source>(
-        &self,
-        header: DatabaseHeader,
-        source: S,
-        file: Option<&File>,
-        writer: &mut dyn Write,
-    ) -> io::Result<Summary> {
-        if self.has_to_sort(header) {
-            self.sort(header, source, file, writer)
+        let source = FileSections {
+            file,
+            summary,
+            at: HEADER_BYTES as u64,
+            end: tail.index_at,
+            records: 0,
+        };
+        if self.sorted {
+            dump.sort(header, source, Some(file), &mut writer)
         } else {
-            self.write_rows(header, source, file, writer)
+            dump.write_rows(header, source, Some(file), &mut writer)
         }
     }
 
@@ -314,9 +284,9 @@ impl Dump {
             ended: false,
         });
         let (state, consume, finish, turns_ref) = (&state, &consume, &finish, &turns);
-        std::thread::scope(|scope| {
+        std::thread::scope(|scope| -> io::Result<()> {
             let (sender, receiver) =
-                channel::bounded::<io::Result<(usize, Vec<u8>, Ends)>>(2 * self.threads);
+                channel::bounded::<io::Result<(usize, Vec<u8>)>>(2 * self.threads);
             let (recycle, recycled) = channel::unbounded::<Vec<u8>>();
             // What threads may be ahead of what has been written. A thread
             // takes a ticket before its turn, so that the sections to be
@@ -334,6 +304,7 @@ impl Dump {
                         let thread = || -> io::Result<()> {
                             let mut own = state();
                             let mut run = Run::default();
+                            let mut decoded = Decoded::new();
                             // (Disconnected tickets: the writer has stopped.)
                             while tickets.recv().is_ok() {
                                 let found = turns_ref.lock().map_err(|_| failed())?.find(&mut run);
@@ -343,11 +314,12 @@ impl Dump {
                                 // All of it goes to the writer at once.
                                 let mut keep = |_: &mut Vec<u8>| Ok(());
                                 let mut output = Output::new(std::mem::take(&mut text), &mut keep);
-                                let ends = decode_run(&run, header, self.filter, |records| {
+                                let decoded = &mut decoded;
+                                decode_run(&run, header, self.filter, decoded, |records| {
                                     consume(&mut own, records, &mut output)
                                 })?;
                                 text = std::mem::take(output.buffer());
-                                if sender.send(Ok((turn, text, ends))).is_err() {
+                                if sender.send(Ok((turn, text))).is_err() {
                                     break;
                                 }
                             }
@@ -361,19 +333,12 @@ impl Dump {
             drop((sender, recycled, tickets));
             let mut waiting = BTreeMap::new();
             let mut turn = 0;
-            let mut previous = None;
             // Returning early drops the receiver and the tickets, which stops
             // the threads.
             for made in &receiver {
-                let (made, text, ends) = made?;
-                waiting.insert(made, (text, ends));
-                while let Some((mut text, ends)) = waiting.remove(&turn) {
-                    if let Some((first, last)) = ends.filter(|_| header.ascending) {
-                        if previous.is_some_and(|previous| previous >= first) {
-                            return Err(invalid("database keys out of order"));
-                        }
-                        previous = Some(last);
-                    }
+                let (made, text) = made?;
+                waiting.insert(made, text);
+                while let Some(mut text) = waiting.remove(&turn) {
                     writer.write_all(&text)?;
                     text.clear();
                     let _ = recycle.send(text);
@@ -395,26 +360,27 @@ impl Dump {
         writer: &mut dyn Write,
     ) -> io::Result<Summary> {
         let (k, mixer) = (header.k, header.mixer());
-        let hashed = header.order == KeyOrder::Hash;
         self.decode(
             header,
             source,
             file,
             writer,
             || (),
-            |(), records, output| match records.keys {
-                RecordKeys::Values(values) if hashed => {
-                    push_mixed_rows(values, records.counts, k, mixer, output)
-                }
-                RecordKeys::Values(values) => push_rows(values, records.counts, k, output),
-                RecordKeys::Raw(keys) => {
-                    let keys = keys.chunks_exact(k.div_ceil(4));
+            |(), records, output| match header.keys() {
+                Keys::Packed => push_mixed_rows(records.values, records.counts, k, mixer, output),
+                Keys::Wide => match k {
+                    ..=40 => push_wide_rows::<u16>(&records, k, output),
+                    41..=48 => push_wide_rows::<u32>(&records, k, output),
+                    49..=64 => push_wide_rows::<u64>(&records, k, output),
+                    65..=96 => push_wide_rows::<[u64; 2]>(&records, k, output),
+                    _ => push_wide_rows::<[u64; 3]>(&records, k, output),
+                },
+                Keys::Whole => {
+                    let mut bases = vec![0; k];
+                    let keys = records.extra.chunks_exact(k.div_ceil(4));
                     keys.zip(records.counts).try_for_each(|(key, &count)| {
-                        if self.filter.matches(count) {
-                            push_raw_row(key, k, count, output)
-                        } else {
-                            Ok(())
-                        }
+                        unpack_bases(key, &mut bases);
+                        push_row(&bases, count, output)
                     })
                 }
             },
@@ -436,7 +402,6 @@ impl Dump {
         } else {
             Sorter::on_disk(bits, entries, self.memory, self.threads, &self.directory)?
         };
-        let hashed = header.order == KeyOrder::Hash;
         let summary = self.decode(
             header,
             source,
@@ -444,13 +409,10 @@ impl Dump {
             writer,
             Batch::default,
             |batch, records, _| {
-                let RecordKeys::Values(values) = records.keys else {
-                    return Err(invalid("expected a database of k <= 32"));
-                };
-                values.iter().zip(records.counts).try_for_each(|(&value, &count)| {
-                    let key = if hashed { mixer.unmix(value) } else { value };
-                    sorter.push(batch, key, count)
-                })
+                let records = records.values.iter().zip(records.counts);
+                records
+                    .into_iter()
+                    .try_for_each(|(&value, &count)| sorter.push(batch, mixer.unmix(value), count))
             },
             |mut batch| sorter.flush(&mut batch),
         )?;
@@ -459,132 +421,92 @@ impl Dump {
     }
 }
 
-/// The keys of records: values, or the bytes of whole keys.
-enum RecordKeys<'a> {
-    Values(&'a [u64]),
-    Raw(&'a [u8]),
-}
-
-/// Records of a block. Those with values are the ones that match a filter;
-/// of those with whole keys, the rest are still to be left out.
+/// Records of a block that match a filter.
 struct Records<'a> {
-    keys: RecordKeys<'a>,
+    values: &'a [u64],
     counts: &'a [u64],
+    extra: &'a [u8],
 }
 
 /// Verify and decode sections, and call `visit` with the records of every
-/// block that match `filter`. Returns the ends of the sections.
+/// block that match `filter`.
 fn decode_run(
     run: &Run,
     database: DatabaseHeader,
     filter: CountFilter,
+    decoded: &mut Decoded,
     mut visit: impl FnMut(Records<'_>) -> io::Result<()>,
-) -> io::Result<Ends> {
-    let (keys, k) = (database.keys(), database.k);
-    let mut ends: Ends = None;
-    let (mut values, mut counts) = ([0; BLOCK], [0; BLOCK]);
-    for (start, header) in &run.sections {
-        let length = header.bytes as usize;
-        let bytes = &run.bytes[*start..];
-        header.check(&bytes[..length])?;
-        let section = Section::new(bytes, length, header.records as usize, keys)?;
-        // Within a section keys ascend; over several, if the database does,
-        // which is for the writer to find.
-        let mut previous = None;
-        for index in 0..section.blocks() {
-            let block = section.block(index)?;
-            if keys != Keys::Values {
-                let n = block.counts(&mut counts).ok_or_else(invalid_counts)?;
-                visit(Records {
-                    keys: RecordKeys::Raw(block.raw()),
-                    counts: &counts[..n],
-                })?;
-                continue;
-            }
+) -> io::Result<()> {
+    let size = database.extra();
+    let mut kept_extra = Vec::new();
+    for &(start, header) in &run.sections {
+        let bytes = &run.bytes[start..];
+        header.check(&bytes[..header.bytes as usize])?;
+        let mut section = Section::new(&database, header, bytes)?;
+        while let Some((block, base)) = section.next()? {
             // Where only counts of one are, and those are left out, there is
             // nothing to decode.
             if filter.min_count > 1 && block.only_ones() {
                 continue;
             }
-            let mut n =
-                section.values(index, &block, key_bits(k), &mut previous, &mut values)?;
-            if ends.is_none() {
-                ends = Some((values[0], values[0]));
-            }
-            if block.counts(&mut counts) != Some(n) {
-                return Err(invalid_counts());
-            }
+            let n = decoded.decode(&block, base)?;
+            let mut extra = block.extra();
+            let mut kept = n;
             if !filter.is_all() {
-                n = keep(&mut values, &mut counts, n, filter);
+                kept_extra.clear();
+                kept = keep(decoded, n, filter, extra, size, &mut kept_extra);
+                extra = &kept_extra;
             }
             visit(Records {
-                keys: RecordKeys::Values(&values[..n]),
-                counts: &counts[..n],
+                values: &decoded.values[..kept],
+                counts: &decoded.counts[..kept],
+                extra,
             })?;
         }
-        if let (Some((_, last)), Some(previous)) = (&mut ends, previous) {
-            *last = previous;
-        }
     }
-    Ok(ends)
+    Ok(())
 }
 
 /// Keep only those of the first `n` records whose counts match `filter`, and
 /// return how many there are.
 #[inline(always)]
 fn keep(
-    values: &mut [u64; BLOCK],
-    counts: &mut [u64; BLOCK],
+    decoded: &mut Decoded,
     n: usize,
     filter: CountFilter,
+    extra: &[u8],
+    size: usize,
+    kept_extra: &mut Vec<u8>,
 ) -> usize {
     let (least, most) = (filter.min_count, filter.max_count.unwrap_or(u64::MAX));
     let mut kept = 0;
-    for index in 0..n {
-        let count = counts[index];
-        values[kept] = values[index];
-        counts[kept] = count;
-        kept += usize::from(count >= least && count <= most);
+    for index in 0..n.min(MAX_RECORDS) {
+        let count = decoded.counts[index];
+        let matches = count >= least && count <= most;
+        if size > 0 && matches {
+            kept_extra.extend_from_slice(&extra[index * size..][..size]);
+        }
+        decoded.values[kept] = decoded.values[index];
+        decoded.counts[kept] = count;
+        kept += usize::from(matches);
     }
     kept
 }
 
-/// Append the row of a whole key of `k` bases.
-fn push_raw_row(key: &[u8], k: usize, count: u64, output: &mut Output<'_>) -> io::Result<()> {
-    match k {
-        ..=40 => push_wide(u16::read_le(key), k, count, output),
-        41..=48 => push_wide(u32::read_le(key), k, count, output),
-        49..=64 => push_wide(u64::read_le(key), k, count, output),
-        65..=96 => push_wide(<[u64; 2]>::read_le(key), k, count, output),
-        97..=128 => push_wide(<[u64; 3]>::read_le(key), k, count, output),
-        _ => {
-            let mut bases = vec![0; k];
-            unpack_bases(key, &mut bases);
-            push_row(&bases, count, output)
-        }
-    }
-}
-
-#[inline(always)]
-fn push_wide<H: HighKey>(
-    (hi, lo): (H, u64),
+/// Append the rows of keys of 33 to 128 bases.
+fn push_wide_rows<H: HighKey>(
+    records: &Records<'_>,
     k: usize,
-    count: u64,
     output: &mut Output<'_>,
 ) -> io::Result<()> {
-    push_wide_row(hi, lo, k, count, output)
-}
-
-/// Write the bases of a whole key.
-fn unpack_bases(key: &[u8], bases: &mut [u8]) {
-    // Four bases of a byte at a time, from the last.
-    let mut at = bases.len();
-    for &byte in key {
-        for index in 0..at.min(4) {
-            bases[at - 1 - index] = b"ACGT"[usize::from(byte >> (2 * index) & 3)];
-        }
-        at = at.saturating_sub(4);
-    }
+    let extra = records.extra.chunks_exact((2 * k - 64).div_ceil(8));
+    let records = records.values.iter().zip(records.counts).zip(extra);
+    records
+        .into_iter()
+        .try_for_each(|((&value, &count), extra)| {
+            let hi = H::from_extra(extra);
+            push_wide_row(hi, unmix_lo(hi, value), k, count, output)
+        })
 }
 
 const _: () = assert!(READ < OUTPUT_CHUNK);

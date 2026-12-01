@@ -487,6 +487,27 @@ pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (
     }
 }
 
+/// Hint that the cache line at `pointer` will soon be read.
+#[inline(always)]
+pub(crate) fn prefetch_read<T>(pointer: *const T) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a prefetch is a hint; it never faults or changes memory.
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{0}]",
+            in(reg) pointer,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above; SSE is part of the x86_64 baseline.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = pointer;
+}
+
 /// Hint that the cache line at `pointer` will soon be written.
 #[inline(always)]
 pub(crate) fn prefetch<T>(pointer: *const T) {

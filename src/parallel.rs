@@ -1293,7 +1293,12 @@ mod tests {
                     .unwrap()
                     .write_tsv(&mut dumped)
                     .unwrap();
-                assert_eq!(tsv, dumped);
+                let rows = |tsv: &[u8]| {
+                    let mut rows: Vec<_> = tsv.split(|&byte| byte == b'\n').map(Vec::from).collect();
+                    rows.sort();
+                    rows
+                };
+                assert!(rows(&tsv) == rows(&dumped));
                 let mut plain = Counter::new(k, strand).unwrap();
                 plain.merge(result).unwrap();
                 assert_eq!(table(&plain), table(&expected));

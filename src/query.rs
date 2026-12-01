@@ -114,7 +114,7 @@ fn pack_kmer64(kmer: &[u8], strand: StrandMode) -> Option<u64> {
     Some(canonical64(forward, kmer.len(), strand))
 }
 
-fn pack_kmer128(kmer: &[u8], strand: StrandMode) -> Option<(u64, u64)> {
+pub(crate) fn pack_kmer128(kmer: &[u8], strand: StrandMode) -> Option<(u64, u64)> {
     let hi_shift = 2 * (kmer.len() - 1) - 64;
     let (mut f_hi, mut f_lo) = (0_u64, 0_u64);
     let (mut r_hi, mut r_lo) = (0_u64, 0_u64);
@@ -139,7 +139,7 @@ fn pack_kmer128(kmer: &[u8], strand: StrandMode) -> Option<(u64, u64)> {
     }
 }
 
-fn pack_kmer192(kmer: &[u8], strand: StrandMode) -> Option<([u64; 2], u64)> {
+pub(crate) fn pack_kmer192(kmer: &[u8], strand: StrandMode) -> Option<([u64; 2], u64)> {
     let top_shift = 2 * (kmer.len() - 1) - 128;
     let (mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64);
     let (mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64);
@@ -166,7 +166,7 @@ fn pack_kmer192(kmer: &[u8], strand: StrandMode) -> Option<([u64; 2], u64)> {
     }
 }
 
-fn pack_kmer256(kmer: &[u8], strand: StrandMode) -> Option<([u64; 3], u64)> {
+pub(crate) fn pack_kmer256(kmer: &[u8], strand: StrandMode) -> Option<([u64; 3], u64)> {
     let top_shift = 2 * (kmer.len() - 1) - 192;
     let (mut f3, mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64, 0_u64);
     let (mut r3, mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64, 0_u64);
@@ -195,7 +195,7 @@ fn pack_kmer256(kmer: &[u8], strand: StrandMode) -> Option<([u64; 3], u64)> {
     }
 }
 
-fn normalize_bytes<'a>(
+pub(crate) fn normalize_bytes<'a>(
     kmer: &[u8],
     strand: StrandMode,
     fwd: &'a mut Vec<u8>,
@@ -854,16 +854,14 @@ impl Counter {
         mut writer: impl Write,
     ) -> io::Result<Summary> {
         let tallies = Tallies::default();
-        self.write_tables(&mut writer, 1, |table, output| {
+        self.write_tables(&mut writer, |table, output| {
             let mut tally = tallies.take();
             match table {
-                OutputTable::Packed(counts, first, tables) => {
+                OutputTable::Packed(counts, partition) => {
                     let mut scratch = Default::default();
-                    for partition in first..first + tables {
-                        let (keys, found) =
-                            counts.filtered_partition(partition, filter, &mut tally, &mut scratch);
-                        push_mixed_rows(keys, found, self.k, counts.mixer(), output)?;
-                    }
+                    let (keys, found) =
+                        counts.filtered_partition(partition, filter, &mut tally, &mut scratch);
+                    push_mixed_rows(keys, found, self.k, counts.mixer(), output)?;
                 }
                 OutputTable::Wide(counts, first, tables) => {
                     let partitions = first..first + tables;

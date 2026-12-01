@@ -205,6 +205,17 @@ impl Updates {
         (self.pass, self.passes) = (pass, passes);
     }
 
+    /// Which keys are counted: the pass, and how many there are.
+    pub(crate) fn pass(&self) -> (u64, u64) {
+        (self.pass, self.passes)
+    }
+
+    /// The bits of keys that those drained one time may differ in, and those
+    /// drained at other times do not.
+    pub(crate) fn group_bits(&self) -> u32 {
+        self.low_bits
+    }
+
     /// Updates added since the last [`Updates::reserve`].
     pub(crate) fn added(&self) -> u64 {
         self.added
@@ -512,7 +523,7 @@ impl GroupScratch {
 /// rest in place, so that the insertion sort after them is rarely surprised.
 /// A bucket far larger than the rest (many copies of one k-mer with different
 /// weights) is sorted on its own.
-fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
+pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
     debug_assert_eq!(updates.len(), sorted.len());
     let length = sorted.len();
     if length <= 32 {

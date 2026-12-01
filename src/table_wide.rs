@@ -68,14 +68,27 @@ fn extract_top_bits(top: u64, below: u64, rem: u32, bucket_bits: u32) -> usize {
     }
 }
 
+/// The most bytes that a wide key has beside its value.
+pub(crate) const MAX_EXTRA: usize = 24;
+
+#[inline(always)]
+fn extra_of(words: [u64; 3]) -> [u8; MAX_EXTRA] {
+    let mut bytes = [0; MAX_EXTRA];
+    for (bytes, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+        *bytes = word.to_le_bytes();
+    }
+    bytes
+}
+
 /// High-bit storage for a wide k-mer (`33 <= k <= 128`).
 pub(crate) trait HighKey: Copy + Eq + Hash + Default + Send + Sync + 'static {
     /// Fold all bits into 64 bits for mixing with `lo`.
     fn fold(self) -> u64;
-    /// Append `lo` followed by `self` in little-endian byte order (`key_bytes` bytes).
-    fn push_le(self, lo: u64, key_bytes: usize, out: &mut Vec<u8>);
-    /// Read `(self, lo)` from little-endian key bytes.
-    fn read_le(bytes: &[u8]) -> (Self, u64);
+    /// Its bytes, the least significant first, and zeros.
+    fn to_extra(self) -> [u8; MAX_EXTRA];
+    /// What [`Self::to_extra`] made the bytes of, of which the first are given,
+    /// and the others zero.
+    fn from_extra(extra: &[u8]) -> Self;
     /// Whether keys of `k` bases can be held.
     fn holds(k: usize) -> bool;
     /// Write the `k` bases of `(self, lo)` at `at` as uppercase ASCII DNA.
@@ -130,20 +143,15 @@ macro_rules! impl_scalar_high_key {
             }
 
             #[inline(always)]
-            fn push_le(self, lo: u64, key_bytes: usize, out: &mut Vec<u8>) {
-                let end = out.len() + key_bytes;
-                out.extend_from_slice(&lo.to_le_bytes());
-                out.extend_from_slice(&self.to_le_bytes());
-                out.truncate(end);
+            fn to_extra(self) -> [u8; MAX_EXTRA] {
+                extra_of([u64::from(self), 0, 0])
             }
 
             #[inline(always)]
-            fn read_le(bytes: &[u8]) -> (Self, u64) {
-                let mut buf = [0_u8; $buf_len];
-                buf[..bytes.len()].copy_from_slice(bytes);
-                let lo = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                let hi = <$ty>::from_le_bytes(buf[8..$buf_len].try_into().unwrap());
-                (hi, lo)
+            fn from_extra(extra: &[u8]) -> Self {
+                let mut bytes = [0; size_of::<Self>()];
+                bytes[..extra.len()].copy_from_slice(extra);
+                Self::from_le_bytes(bytes)
             }
 
             #[inline(always)]
@@ -182,22 +190,15 @@ impl HighKey for [u64; 2] {
     }
 
     #[inline(always)]
-    fn push_le(self, lo: u64, key_bytes: usize, out: &mut Vec<u8>) {
-        let end = out.len() + key_bytes;
-        out.extend_from_slice(&lo.to_le_bytes());
-        out.extend_from_slice(&self[0].to_le_bytes());
-        out.extend_from_slice(&self[1].to_le_bytes());
-        out.truncate(end);
+    fn to_extra(self) -> [u8; MAX_EXTRA] {
+        extra_of([self[0], self[1], 0])
     }
 
     #[inline(always)]
-    fn read_le(bytes: &[u8]) -> (Self, u64) {
-        let mut buf = [0_u8; 24];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        let lo = u64::from_le_bytes(buf[..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-        ([w1, w2], lo)
+    fn from_extra(extra: &[u8]) -> Self {
+        let mut bytes = [0; 16];
+        bytes[..extra.len()].copy_from_slice(extra);
+        std::array::from_fn(|word| u64::from_le_bytes(bytes.as_chunks::<8>().0[word]))
     }
 
     #[inline(always)]
@@ -229,24 +230,15 @@ impl HighKey for [u64; 3] {
     }
 
     #[inline(always)]
-    fn push_le(self, lo: u64, key_bytes: usize, out: &mut Vec<u8>) {
-        let end = out.len() + key_bytes;
-        out.extend_from_slice(&lo.to_le_bytes());
-        out.extend_from_slice(&self[0].to_le_bytes());
-        out.extend_from_slice(&self[1].to_le_bytes());
-        out.extend_from_slice(&self[2].to_le_bytes());
-        out.truncate(end);
+    fn to_extra(self) -> [u8; MAX_EXTRA] {
+        extra_of(self)
     }
 
     #[inline(always)]
-    fn read_le(bytes: &[u8]) -> (Self, u64) {
-        let mut buf = [0_u8; 32];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        let lo = u64::from_le_bytes(buf[..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(buf[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(buf[24..32].try_into().unwrap());
-        ([w1, w2, w3], lo)
+    fn from_extra(extra: &[u8]) -> Self {
+        let mut bytes = [0; 24];
+        bytes[..extra.len()].copy_from_slice(extra);
+        std::array::from_fn(|word| u64::from_le_bytes(bytes.as_chunks::<8>().0[word]))
     }
 
     #[inline(always)]
@@ -949,6 +941,12 @@ impl<H: HighKey> PackedCountsWide<H> {
     pub(crate) fn key(&self, partition: usize, l_rem: u64, h: H) -> (H, u64) {
         let l = ((partition as u64) << self.layout.l_rem_bits) | l_rem;
         (h, unmix_lo(h, l))
+    }
+
+    /// The mixed low part of a key stored as `l_rem` in a partition.
+    #[inline(always)]
+    pub(crate) fn mixed(&self, partition: usize, l_rem: u64) -> u64 {
+        ((partition as u64) << self.layout.l_rem_bits) | l_rem
     }
 
     #[inline(always)]

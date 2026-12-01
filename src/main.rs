@@ -340,7 +340,7 @@ fn dump(args: DumpArgs) -> io::Result<()> {
         .directory(args.resources.directory());
     let mut writer = LazyOutput::new(&args.output);
     let written = match open_database(&args.input)? {
-        Database::File(file) => dump.write_file_tsv(file, &mut writer),
+        Database::File(file) => dump.write_file_tsv(&file, &mut writer),
         Database::Stream(reader) => dump.write_tsv(reader, &mut writer),
     };
     written.map_err(about(&args.input))?;
@@ -439,6 +439,11 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     args.inputs = expand_lists(std::mem::take(&mut args.inputs))?;
     if args.inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
         return Err(io::Error::other("stdin ('-') may only be specified once"));
+    }
+    if args.sorted && args.format == OutputFormat::Binary {
+        return Err(io::Error::other(
+            "databases are not sorted; use 'kbolt dump --sorted' to write one so",
+        ));
     }
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
@@ -574,10 +579,7 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
             let summary = match (args.format, args.sorted) {
                 (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
                 (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
-                (OutputFormat::Binary, false) => {
-                    counter.write_binary_filtered(filter, &mut writer)?
-                }
-                (OutputFormat::Binary, true) => counter.write_binary_sorted(filter, &mut writer)?,
+                (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, &mut writer)?,
             };
             writer.flush()?;
             summary

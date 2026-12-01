@@ -706,10 +706,15 @@ fn sorted_output_is_alphabetical_in_memory_and_on_disk() {
                 }
                 let sorted = [&common[..], mode, &["--sorted"]].concat();
                 assert!(rows(&run(&sorted, b"")) == expected, "k={k} {mode:?}");
+                // Databases are sorted when they are written as text.
                 let binary = [&sorted[..], &["--format", "binary", "-o", database]].concat();
+                let refused = run(&binary, b"");
+                assert!(!refused.status.success());
+                assert!(String::from_utf8_lossy(&refused.stderr).contains("dump --sorted"));
+                let binary = [&common[..], mode, &["--format", "binary", "-o", database]].concat();
                 assert!(run(&binary, b"").status.success(), "k={k} {mode:?}");
                 assert!(
-                    rows(&run(&["dump", database], b"")) == expected,
+                    rows(&run(&["dump", "--sorted", database], b"")) == expected,
                     "k={k} {mode:?} binary"
                 );
             }
@@ -857,6 +862,9 @@ fn histograms_are_the_same_from_every_source() {
                     assert_eq!(spectrum(&fs::read(&file).unwrap()), expected);
                     fs::remove_file(&file).unwrap();
 
+                    if !sorted.is_empty() {
+                        continue;
+                    }
                     let binary = ["--format", "binary", "-o", &database, &input];
                     assert!(run(&[&common[..], &binary].concat(), b"").status.success());
                     assert_eq!(spectrum(&fs::read(&file).unwrap()), expected);
@@ -895,38 +903,36 @@ fn dump_filters_and_sorts_whatever_the_database_and_the_threads() {
     let database = database.to_str().unwrap();
     for k in ["4", "21", "32", "40", "130"] {
         let counts = table(&run(&["count", "-k", k, &input], b""));
-        for order in [&[][..], &["--sorted"]] {
-            let count = ["count", "-k", k, "--format", "binary", "-o", database, &input];
-            assert!(run(&[&count[..], order].concat(), b"").status.success());
-            let bytes = fs::read(database).unwrap();
-            let plain = run(&["dump", "-t", "1", database], b"");
-            assert_eq!(table(&plain), counts, "k={k}");
-            for (least, most) in [(1, None), (2, None), (1, Some(1)), (3, Some(8)), (9, Some(3))] {
-                let (least_text, most_text) = (format!("{least}"), format!("{}", most.unwrap_or(0)));
-                let mut args = vec!["dump", "--min-count", &least_text];
-                if most.is_some() {
-                    args.extend(["--max-count", &most_text]);
-                }
-                let matching = |count: &u64| *count >= least && most.is_none_or(|most| *count <= most);
-                let expected: Vec<_> = rows(&plain)
-                    .into_iter()
-                    .filter(|(_, count)| matching(count))
-                    .collect();
-                for threads in ["1", "2", "7"] {
-                    let args = [&args[..], &["-t", threads]].concat();
-                    // In the order of the database, from a file and a pipe.
-                    let of_file = run(&[&args[..], &[database]].concat(), b"");
-                    assert!(rows(&of_file) == expected, "k={k} {args:?}");
-                    assert!(run(&args, &bytes).stdout == of_file.stdout);
-                    // Sorted, in memory and mostly on disk.
-                    let mut in_order = expected.clone();
-                    in_order.sort();
-                    for memory in [&[][..], &["-m", "64M"]] {
-                        let sorted = [&args[..], &["--sorted"], memory].concat();
-                        let of_file = run(&[&sorted[..], &[database]].concat(), b"");
-                        assert!(rows(&of_file) == in_order, "k={k} {sorted:?}");
-                        assert!(run(&sorted, &bytes).stdout == of_file.stdout);
-                    }
+        let count = ["count", "-k", k, "--format", "binary", "-o", database, &input];
+        assert!(run(&count, b"").status.success());
+        let bytes = fs::read(database).unwrap();
+        let plain = run(&["dump", "-t", "1", database], b"");
+        assert_eq!(table(&plain), counts, "k={k}");
+        for (least, most) in [(1, None), (2, None), (1, Some(1)), (3, Some(8)), (9, Some(3))] {
+            let (least_text, most_text) = (format!("{least}"), format!("{}", most.unwrap_or(0)));
+            let mut args = vec!["dump", "--min-count", &least_text];
+            if most.is_some() {
+                args.extend(["--max-count", &most_text]);
+            }
+            let matching = |count: &u64| *count >= least && most.is_none_or(|most| *count <= most);
+            let expected: Vec<_> = rows(&plain)
+                .into_iter()
+                .filter(|(_, count)| matching(count))
+                .collect();
+            for threads in ["1", "2", "7"] {
+                let args = [&args[..], &["-t", threads]].concat();
+                // In the order of the database, from a file and a pipe.
+                let of_file = run(&[&args[..], &[database]].concat(), b"");
+                assert!(rows(&of_file) == expected, "k={k} {args:?}");
+                assert!(run(&args, &bytes).stdout == of_file.stdout);
+                // Sorted, in memory and mostly on disk.
+                let mut in_order = expected.clone();
+                in_order.sort();
+                for memory in [&[][..], &["-m", "64M"]] {
+                    let sorted = [&args[..], &["--sorted"], memory].concat();
+                    let of_file = run(&[&sorted[..], &[database]].concat(), b"");
+                    assert!(rows(&of_file) == in_order, "k={k} {sorted:?}");
+                    assert!(run(&sorted, &bytes).stdout == of_file.stdout);
                 }
             }
         }
