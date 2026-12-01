@@ -709,6 +709,29 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
         }
     }
 
+    /// The reader, which is replaced by an empty one.
+    pub(crate) fn take_reader(&mut self) -> R
+    where
+        R: Default,
+    {
+        std::mem::take(&mut self.reader)
+    }
+
+    /// Start decoding `reader` as a new decoder would, but keep the
+    /// allocations of earlier use.
+    pub(crate) fn reset(&mut self, reader: R) {
+        self.reader = reader;
+        (self.position, self.filled, self.ended) = (0, 0, false);
+        (self.bits, self.count) = (0, 0);
+        self.state = State::Member;
+        self.last_block = false;
+        (self.floor, self.checked, self.history) = (WINDOW, WINDOW, 0);
+        self.checksum = crc32fast::Hasher::new();
+        (self.length, self.base, self.stop) = (0, 0, u64::MAX);
+        self.noting = false;
+        self.members.clear();
+    }
+
     /// Start decoding `reader`, which supplies the input from the byte that
     /// holds bit `bit`. If that is not zero, a block starts there, of a
     /// member some way in, so that its checksum cannot be verified: the caller

@@ -118,6 +118,18 @@ enum CountSink<'a> {
     Parallel(ParallelInput<'a>),
 }
 
+/// Files smaller than this are read and decompressed at once by the thread that
+/// parses them: starting another takes longer than what it could do meanwhile.
+const SMALL_FILE: u64 = 256 * 1024;
+
+/// What small files are read into and decompressed with, one after the other.
+#[derive(Default)]
+struct SmallFiles {
+    bytes: Vec<u8>,
+    decoder: Option<gzip::GzDecoder<io::Cursor<Vec<u8>>>>,
+    chunk: Vec<u8>,
+}
+
 /// Streams one or more FASTA/FASTQ readers or files into a serial [`Counter`]
 /// or a [`ParallelInput`] producer, with optional periodic progress callbacks.
 pub struct Stream<'a, 'p> {
@@ -130,6 +142,7 @@ pub struct Stream<'a, 'p> {
     source: Option<PathBuf>,
     /// Threads that decompress a gzip file.
     decoders: usize,
+    small: SmallFiles,
 }
 
 impl<'a, 'p> Stream<'a, 'p> {
@@ -164,6 +177,7 @@ impl<'a, 'p> Stream<'a, 'p> {
             last_report: now,
             source: None,
             decoders,
+            small: SmallFiles::default(),
         }
     }
 
@@ -326,21 +340,18 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
                 std::thread::Builder::new()
                     .name(format!("reader-{index}"))
                     .spawn_scoped(scope, move || {
-                        let mut totals = InputStats::default();
+                        // All files of a thread share its batches, which are
+                        // then full however small the files are.
+                        let mut stream = Stream::parallel(input()).with_readers(readers);
+                        if let Some(report) = on_progress {
+                            stream = stream.with_progress(report);
+                        }
                         while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let path = path.as_ref();
-                            let mut stream = Stream::parallel(input())
-                                .with_readers(readers)
-                                .with_source(path);
-                            if let Some(report) = on_progress {
-                                stream = stream.with_progress(report);
-                            }
+                            stream = stream.with_source(path);
                             stream.add_file(path)?;
-                            let stats = stream.finish()?;
-                            totals.records += stats.records;
-                            totals.bases += stats.bases;
                         }
-                        Ok::<_, io::Error>(totals)
+                        stream.finish()
                     })?,
             );
         }
@@ -357,12 +368,15 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
 }
 
 /// Count a file, decompressing it on several threads if it is large enough.
-fn count_file(file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if metadata.is_file() && metadata.len() < SMALL_FILE {
+        return count_small_file(&mut file, counting);
+    }
     // Reads of a descriptor that is shared must move it along, which those of
     // the threads do not.
     #[cfg(any(unix, windows))]
     if counting.decoders > 1 && concurrent_file(path) {
-        let metadata = file.metadata()?;
         let mut magic = [0; 2];
         if metadata.is_file()
             && metadata.len() >= pargz::MIN_FILE
@@ -386,6 +400,44 @@ fn count_file(file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io::Res
     #[cfg(not(any(unix, windows)))]
     let _ = path;
     count_reader(file, counting)
+}
+
+/// Count a file that is small, unless it turns out to have grown.
+fn count_small_file(file: &mut File, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+    let mut small = std::mem::take(&mut counting.small);
+    small.bytes.clear();
+    let mut limited = Read::take(&mut *file, SMALL_FILE);
+    let result = limited.read_to_end(&mut small.bytes).and_then(|read| {
+        if read as u64 == SMALL_FILE {
+            // Not as small as it was; the rest comes after what was read.
+            let read = std::mem::take(&mut small.bytes);
+            let rest = file.try_clone()?;
+            return count_reader(io::Cursor::new(read).chain(rest), counting);
+        }
+        if !small.bytes.starts_with(&[0x1f, 0x8b]) {
+            return count(small.bytes.as_slice(), counting);
+        }
+        let reader = io::Cursor::new(std::mem::take(&mut small.bytes));
+        let decoder = match &mut small.decoder {
+            Some(decoder) => {
+                decoder.reset(reader);
+                decoder
+            }
+            none => none.insert(gzip::GzDecoder::new(reader)),
+        };
+        small.chunk.resize(DECODED_BUFFER_SIZE, 0);
+        let mut decoded = Decoded {
+            source: Inline(decoder),
+            chunk: std::mem::take(&mut small.chunk),
+            unread: 0..0,
+        };
+        let result = count(&mut decoded, counting);
+        small.chunk = decoded.chunk;
+        small.bytes = decoded.source.0.take_reader().into_inner();
+        result
+    });
+    counting.small = small;
+    result
 }
 
 fn count_reader<R: Read + Send + 'static>(
@@ -479,6 +531,16 @@ trait DecodedSource {
     /// The next chunk and which of its bytes were decoded, none at the end,
     /// in exchange for the chunk before.
     fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)>;
+}
+
+/// Decompresses a chunk when it is wanted.
+struct Inline<'a>(&'a mut gzip::GzDecoder<io::Cursor<Vec<u8>>>);
+
+impl DecodedSource for Inline<'_> {
+    fn next(&mut self, mut used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        let length = self.0.read_chunk(&mut used)?;
+        Ok((used, gzip::WINDOW..gzip::WINDOW + length))
+    }
 }
 
 /// The other end of `decompress_concurrently`.
@@ -1211,5 +1273,80 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files of any size, one after the other in one stream, are read alike:
+    /// at once by the thread that parses them, or not.
+    #[test]
+    fn small_and_large_files_are_read_alike_whatever_came_before() {
+        let gzip = |bytes: &[u8]| {
+            let level = flate2::Compression::fast();
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        let directory = temp_dir();
+        let mut state = 77_u64;
+        let mut fasta = |length: usize| {
+            let mut bytes = b">r\n".to_vec();
+            while bytes.len() < length {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                bytes.push(b"ACGTACGTACGTACGN"[(state >> 40 & 15) as usize]);
+                if bytes.len().is_multiple_of(71) {
+                    bytes.push(b'\n');
+                }
+            }
+            bytes
+        };
+        let limit = SMALL_FILE as usize;
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        for length in [4, 90, limit - 1, limit, limit + 1, 3 * limit, 50, 0] {
+            files.push(if length == 0 { Vec::new() } else { fasta(length) });
+            // Compressed, below the limit and far above it once decompressed;
+            // and in two members, split within a record.
+            let long = fasta(length.max(1) * 5);
+            files.push(gzip(&long));
+            let mut members = gzip(&long[..long.len() / 3]);
+            members.extend(gzip(&long[long.len() / 3..]));
+            files.push(members);
+        }
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .enumerate()
+            .map(|(index, bytes)| {
+                let path = directory.join(index.to_string());
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        let k = 17;
+        // What the decoding thread and parser make of every file by itself.
+        let mut expected = Counter::new(k, StrandMode::Canonical).unwrap();
+        for bytes in &files {
+            let mut stream = Stream::serial(&mut expected);
+            count_reader(Cursor::new(bytes.clone()), &mut stream).unwrap();
+            stream.finish().unwrap();
+        }
+        let mut serial = Counter::new(k, StrandMode::Canonical).unwrap();
+        let stats = serial.add_files(&paths).unwrap();
+        assert_eq!(counts(&serial), counts(&expected));
+        for readers in [1, 3] {
+            let parallel = ParallelCounter::new(k, StrandMode::Canonical, 2).unwrap();
+            let read = parallel.add_files(&paths, readers).unwrap();
+            assert_eq!(read, stats);
+            assert_eq!(counts(&parallel.finish().unwrap()), counts(&expected));
+        }
+        // Damage is found in small files as in others.
+        let mut damaged = gzip(&fasta(5000));
+        let checksum = damaged.len() - 8;
+        damaged[checksum] ^= 1;
+        let truncated = gzip(&fasta(5000));
+        for bytes in [&damaged[..], &truncated[..truncated.len() - 3], b"ACGT\n"] {
+            std::fs::write(&paths[1], bytes).unwrap();
+            let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
+            let error = counter.add_files(&paths[..2]).unwrap_err().to_string();
+            assert!(error.contains(paths[1].to_str().unwrap()), "{error}");
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }
