@@ -38,7 +38,7 @@
 //! low bits, `ceil(k / 4)` bytes each, and `low` and `words` are zero.
 //!
 //! Encoding is written for processors that do many things at once: what is
-//! stored is cut into streams that do not depend on each other, and nothing
+//! stored is cut into streams that do not depend on each other, and little
 //! branches on a value.
 
 use std::mem::MaybeUninit;

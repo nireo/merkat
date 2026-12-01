@@ -89,8 +89,8 @@ kbolt histogram counts.kbolt > counts.hist
   they were seen, and `--sorted` writes them in alphabetical order, in `count`
   and in `dump` alike.
 - `--histogram FILE` writes how many k-mers were seen how many times, as
-  `COUNT<TAB>KMERS` rows, which GenomeScope reads. It is of all k-mers, also of
-  those the limits leave out. Without `--output` no k-mers are written. A
+  `COUNT<TAB>KMERS` rows, the form of input GenomeScope takes. It is of all
+  k-mers, also of those the limits leave out. Without `--output` no k-mers are written. A
   database (`--format binary`) holds its histogram, so `kbolt histogram` takes
   no time; `--all` includes what was left out.
 - All cores are used unless `-t N` sets the number of counting threads.
@@ -249,10 +249,10 @@ the k-mers need. Beyond that, ordinary hash maps are used.
 A database holds k-mers in blocks of 256, in order of their hashes. Of a hash,
 the low bits are stored as they are and the rest in unary (an Elias-Fano code),
 which takes about two bits more than the logarithm of the gap between hashes; a
-count of one takes a bit, and others as many as suit the block. Encoding has no
-branches that depend on the data and adds up the histogram as it goes. Sections
-of blocks have checksums and do not depend on each other, so that a database
-is decoded on as many threads as there are.
+count of one takes a bit, and others as many as suit the block. Encoding hardly
+branches on the data, and adds up the histogram as it goes. Sections of blocks
+have checksums and do not depend on each other, so that a database is decoded on
+as many threads as there are.
 
 Gzip input is inflated by a decoder of its own (`src/gzip.rs`). Compressed reads
 are mostly short matches, so one table lookup gives up to three literals and the
