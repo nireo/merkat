@@ -24,7 +24,7 @@ top20 = counts.top_k(20)
 keys, vals = counts.to_numpy(min_count=2)
 packed_keys, packed_vals = counts.to_numpy(min_count=2, packed=True)
 
-# Count huge datasets within a memory budget on disk, then stream from Python
+# Count huge datasets within a memory budget, then look k-mers up without loading them
 distinct = kbolt.count_files_to_disk(
     ["R1.fastq.gz", "R2.fastq.gz"],
     "counts.kbolt",
@@ -32,8 +32,11 @@ distinct = kbolt.count_files_to_disk(
     memory="2G",
     threads=8,
 )
-with kbolt.open_database("counts.kbolt") as db:
-    for kmer, count in db:
+with kbolt.open_database("counts.kbolt", threads=8) as db:
+    print(db["ACGTACGTACGTACGTACGTACGTACGTACG"])
+    print(db.get_many(["ACGT...", "TGCA..."]))
+    coverage = db.counts_along("ACGTACGT...")
+    for kmer, count in db.items():
         ...
 ```
 
@@ -45,6 +48,9 @@ with kbolt.open_database("counts.kbolt") as db:
 - `to_dict()`, `items()`, `keys()`, and `iter(counter)` materialize Python
   objects for every matching k-mer. For large datasets, prefer `to_numpy()`,
   `histogram()`, `top_k()`, `get_many()`, or `write_binary()` + `open_database()`.
+- A `Database` can be used from several threads at the same time. Look many
+  k-mers up in one call: that is much faster, above all when the database does
+  not fit in memory.
 - Wheels target Python's `abi3` (3.11+) limited API (standard GIL builds).
 
 ## Development

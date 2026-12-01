@@ -32,7 +32,7 @@ top20 <- kbolt_top_k(counts, 20)
 # Export filtered counts as a data.frame
 df <- as.data.frame(counts, min_count = 2)
 
-# Count huge datasets within a memory budget on disk, then stream in chunks
+# Count huge datasets within a memory budget, then look k-mers up without loading them
 distinct <- kbolt_count_files_to_disk(
   c("R1.fastq.gz", "R2.fastq.gz"),
   output = "counts.kbolt",
@@ -41,8 +41,10 @@ distinct <- kbolt_count_files_to_disk(
   threads = 8
 )
 
-db <- kbolt_open_database("counts.kbolt")
+db <- kbolt_open_database("counts.kbolt", threads = 8)
 kbolt_database_header(db)
+db[c("ACGTACGTACGTACGTACGTACGTACGTACG", "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT")]
+coverage <- kbolt_database_counts_along(db, "ACGTACGTACGTACGTACGTACGTACGTACGTT")
 chunk <- kbolt_database_read(db, n = 100000)
 kbolt_database_close(db)
 ```

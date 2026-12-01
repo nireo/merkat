@@ -44,6 +44,18 @@ limited to 4 GiB:
 | Same reads, gzipped | 1 | **0.27 s** | 2.38 s | 4.88 s | 6.64 s |
 |  | 8 | **0.09 s** | 0.81 s | 1.94 s | 2.42 s |
 
+**Looking k-mers up** in a database of 263 million 31-mers (C. elegans), half of
+them present. KMC loads the database first; kbolt opens it as it is, also if it
+does not fit in memory.
+
+| | kbolt | KMC |
+|---|---:|---:|
+| Opening the database | **0.3 ms** | 193 ms |
+| One k-mer | **108 ns** | 247 ns |
+| In a batch | **53 ns** | |
+| In a batch, 8 threads | **12 ns** | |
+| Along reads, each | **45 ns** | 199 ns |
+
 ## Usage
 
 ```sh
@@ -58,6 +70,10 @@ kbolt count -k 31 --memory 4G reads.fastq.gz -o counts.tsv
 # To a compact database, and back to text
 kbolt count -k 31 --format binary reads.fastq.gz -o counts.kbolt
 kbolt dump --min-count 2 --sorted counts.kbolt > counts.tsv
+
+# Look k-mers up in a database, which need not fit in memory
+kbolt query counts.kbolt ACGTACGTACGTACGTACGTACGTACGTACG
+kbolt query counts.kbolt -f kmers.txt > found.tsv
 
 # Histogram (k-mer spectrum), from reads or from a database
 kbolt count -k 21 --histogram reads.hist reads.fastq.gz
@@ -90,7 +106,8 @@ fn main() -> Result<(), kbolt::Error> {
 ```
 
 `ParallelCounter` counts on several threads, `DiskCounter` within a memory limit,
-and `Dump` exports databases.
+`Database` looks k-mers up in a file without loading it, and `Dump` exports
+databases.
 
 ## Python
 
@@ -110,9 +127,11 @@ keys, values = counts.to_numpy(min_count=2, packed=True)
 
 # Within a memory limit, to a database
 kbolt.count_files_to_disk("reads.fastq.gz", "counts.kbolt", k=31, memory="2G", threads=8)
-with kbolt.open_database("counts.kbolt") as db:
-    spectrum = db.histogram()
-    for kmer, count in db:
+with kbolt.open_database("counts.kbolt", threads=8) as db:
+    db["ACGTACGTACGTACGTACGTACGTACGTACG"]
+    found = db.get_many(kmers)
+    coverage = db.counts_along(read)
+    for kmer, count in db.items():
         ...
 ```
 
@@ -134,7 +153,9 @@ df <- as.data.frame(counts, min_count = 2)
 
 # Within a memory limit, to a database
 kbolt_count_files_to_disk("reads.fastq.gz", output = "counts.kbolt", k = 31, memory = "2G", threads = 8)
-db <- kbolt_open_database("counts.kbolt")
+db <- kbolt_open_database("counts.kbolt", threads = 8)
+db[c("ACGTACGTACGTACGTACGTACGTACGTACG")]
+coverage <- kbolt_database_counts_along(db, read)
 chunk <- kbolt_database_read(db, n = 100000)
 kbolt_database_close(db)
 ```
@@ -148,4 +169,5 @@ cargo clippy --all-targets -- -D warnings
 
 `RUSTFLAGS="-C target-cpu=native"` builds for the machine's own vector
 instructions. The benchmarks are in `benches/`: `reads.py` for the read sets,
-`compare.py` for the small inputs, and `ab.py` to compare two builds.
+`compare.py` for the small inputs, `lookups.py` for lookups, and `ab.py` to
+compare two builds.
