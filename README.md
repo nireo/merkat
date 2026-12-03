@@ -60,6 +60,20 @@ The human database above is 46.8 GB, twice the memory of this machine. It opens
 at once, and looking up four million k-mers in it takes 6 seconds and 1 GB of
 memory.
 
+**Set operations** on the databases of the C. elegans R1 and R2 reads (263 and
+330 million 31-mers), each writing a database, on all 10 cores. The tools take
+turns, so neither finds the other's input in memory; with the inputs already
+there, merkat takes 0.4 to 0.7 s. The results are the same.
+
+| | Wall time | CPU time | Peak memory |
+|---|---:|---:|---:|
+| Union, merkat | **1.53 s** | 4.8 s | 221 MB |
+| Union, KMC | 6.47 s | 20.6 s | 2.4 GB |
+| Intersection, merkat | **1.05 s** | 3.3 s | 148 MB |
+| Intersection, KMC | 6.16 s | 16.8 s | 2.7 GB |
+| Subtraction, merkat | **1.04 s** | 3.6 s | 176 MB |
+| Subtraction, KMC | 6.25 s | 17.5 s | 2.6 GB |
+
 ## Usage
 
 ```sh
@@ -82,6 +96,10 @@ merkat query counts.merkat -f kmers.txt > found.tsv
 # Histogram (k-mer spectrum), from reads or from a database
 merkat count -k 21 --histogram reads.hist reads.fastq.gz
 merkat histogram counts.merkat > counts.hist
+
+# Combine databases: the k-mers of both, and those of either but not of a third
+merkat ops 'a * b' a=sample1.merkat b=sample2.merkat -o shared.merkat
+merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.merkat
 ```
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.
@@ -91,6 +109,11 @@ merkat histogram counts.merkat > counts.hist
   those that are not there. Either strand finds a k-mer, unless it was counted
   with `--forward`. Many at a time are much faster than one by one, and `-m` sets
   how many if the database does not fit in memory.
+- `ops` reads the databases once and loads none of them. `+` is a union, `*` an
+  intersection, `-` leaves out the k-mers of the right, and `~` subtracts its
+  counts. `*` goes first. Counts of k-mers on both sides are added by `+` and
+  the smaller kept by `*`; `+[max]`, `*[sum]` and the like choose another of
+  sum, min, max, left, right, and for `*`, diff.
 - All cores are used unless you set `-t`.
 - Memory is limited for k up to 32. Longer k-mers are counted in memory.
 
@@ -129,8 +152,8 @@ fn main() -> std::io::Result<()> {
 ```
 
 `ParallelCounter` counts on several threads, `DiskCounter` within a memory limit,
-`Database` looks k-mers up in a file without loading it, and `Dump` exports
-databases.
+`Database` looks k-mers up in a file without loading it, `SetOperation` combines
+databases, and `Dump` exports them.
 
 ## Python
 
@@ -156,6 +179,9 @@ with merkat.open_database("counts.merkat", threads=8) as db:
     coverage = db.counts_along(read)
     for kmer, count in db.items():
         ...
+
+# The k-mers of both, written to a database; returns their spectrum
+merkat.ops("a * b", {"a": "x.merkat", "b": db}, "shared.merkat", threads=8)
 ```
 
 ## R
@@ -181,6 +207,9 @@ db[c("ACGTACGTACGTACGTACGTACGTACGTACG")]
 coverage <- merkat_database_counts_along(db, read)
 chunk <- merkat_database_read(db, n = 100000)
 merkat_database_close(db)
+
+# The k-mers of both, written to a database; returns their spectrum
+merkat_ops("a * b", c(a = "x.merkat", b = "y.merkat"), output = "shared.merkat", threads = 8)
 ```
 
 ## Development
