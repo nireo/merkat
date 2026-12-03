@@ -147,27 +147,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
-name = "kbolt"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crc32fast",
- "crossbeam-channel",
- "foldhash",
- "libc",
- "memchr",
- "memmap2",
-]
-
-[[package]]
-name = "kbolt-python"
-version = "0.1.0"
-dependencies = [
- "kbolt",
- "pyo3",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -186,6 +165,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "merkat"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crc32fast",
+ "crossbeam-channel",
+ "foldhash",
+ "libc",
+ "memchr",
+ "memmap2",
+]
+
+[[package]]
+name = "merkat-python"
+version = "0.1.0"
+dependencies = [
+ "merkat",
+ "pyo3",
 ]
 
 [[package]]

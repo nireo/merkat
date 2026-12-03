@@ -87,7 +87,7 @@ impl Background {
                 for mut buffer in incoming {
                     if position > cached && !uncached {
                         uncached = true;
-                        kbolt::bypass_cache(&file);
+                        merkat::bypass_cache(&file);
                     }
                     (&file).write_all(buffer.filled())?;
                     position += buffer.length as u64;
@@ -115,7 +115,7 @@ impl OutputFile {
             buffer: Buffer::new(),
             regular,
             background: None,
-            cached: kbolt::total_memory() / 8,
+            cached: merkat::total_memory() / 8,
         }
     }
 
@@ -216,7 +216,7 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom};
 
     fn temporary(name: &str) -> File {
-        let path = std::env::temp_dir().join(format!("kbolt-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("merkat-{name}-{}", std::process::id()));
         let file = File::options()
             .read(true)
             .write(true)
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn errors_of_the_thread_are_reported() {
         // A file that cannot be written to.
-        let path = std::env::temp_dir().join(format!("kbolt-readonly-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("merkat-readonly-{}", std::process::id()));
         std::fs::write(&path, b"keep").unwrap();
         let mut output = OutputFile::new(File::open(&path).unwrap());
         let piece = vec![1; BUFFER];

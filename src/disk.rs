@@ -221,7 +221,7 @@ impl TemporaryFile {
             .map_or(0, |elapsed| elapsed.as_nanos());
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = directory.join(format!(
-            "kbolt-{}-{unique:x}-{sequence}.tmp",
+            "merkat-{}-{unique:x}-{sequence}.tmp",
             std::process::id()
         ));
         let file = File::options()

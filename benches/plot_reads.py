@@ -16,9 +16,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-# kbolt carries the colour; the tools it is compared with stay neutral.
+# merkat carries the colour; the tools it is compared with stay neutral.
 TOOLS = [
-    ("kbolt", "kbolt", "#1b9e77"),
+    ("merkat", "merkat", "#1b9e77"),
     ("kmc", "KMC 3.2.4", "#9a9a9a"),
     ("fastk", "FastK 1.2", "#9a9a9a"),
 ]
@@ -44,7 +44,7 @@ def main():
                    if label.count("/") == 2), None)
     suffix = f"/t{threads}" + (f"/m{memory}" if memory else "")
     cases = {tool: report["count"][f"{tool}{suffix}"] for tool, _, _ in TOOLS}
-    rounds = len(cases["kbolt"]["runs"])
+    rounds = len(cases["merkat"]["runs"])
     panels = [
         ("Wall time", "s", "{:.1f} s",
          {tool: case["summary"]["median_seconds"] for tool, case in cases.items()}),
@@ -63,7 +63,7 @@ def main():
         for row, (tool, _, color) in zip(rows, TOOLS):
             ax.barh(row, values[tool], height=0.58, color=color)
             ax.text(values[tool] + longest * 0.02, row, form.format(values[tool]), va="center",
-                    fontsize=12, fontweight="bold" if tool == "kbolt" else "normal", color="#222222")
+                    fontsize=12, fontweight="bold" if tool == "merkat" else "normal", color="#222222")
         ax.set_title(title, loc="left")
         ax.set_xlabel(unit, color="#555555")
         ax.set_xlim(0, longest * 1.24)
@@ -81,7 +81,7 @@ def main():
     limit = f" within {memory} GiB of memory" if memory else ""
     fig.suptitle(f"Counting 31-mers in {report['bases'] / 1e9:.2f} Gbp of {name}{limit} "
                  "(Lower is Better)", fontsize=16, y=0.98)
-    note = (f" Limits: kbolt --memory {memory}G, KMC -m{memory}, FastK -M{memory}."
+    note = (f" Limits: merkat --memory {memory}G, KMC -m{memory}, FastK -M{memory}."
             if memory else "")
     fig.text(0.5, 0.01, f"Median of {rounds} runs at {threads} threads on an Apple M5 "
              f"(4 performance + 6 efficiency cores, 24 GB of memory).{note}",

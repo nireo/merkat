@@ -3,9 +3,9 @@ use std::io::{BufReader, BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kbolt::database::{DatabaseReader, Positioned};
-use kbolt::input::{self, Progress};
-use kbolt::{
+use merkat::database::{DatabaseReader, Positioned};
+use merkat::input::{self, Progress};
+use merkat::{
     CountFilter, Counter, Database, DiskCounter, Dump, InputStats, ParallelCounter, StrandMode,
 };
 use pyo3::buffer::PyUntypedBuffer;
@@ -21,24 +21,24 @@ const QUERY_BATCH_ITEMS: usize = 4096;
 const SIGNAL_CHECK_STRIDE: usize = 65_536;
 const MIN_DISK_MEMORY: u64 = 64 << 20;
 
-fn map_error(error: kbolt::Error) -> PyErr {
+fn map_error(error: merkat::Error) -> PyErr {
     match error {
-        kbolt::Error::InvalidK
-        | kbolt::Error::IncompatibleCounters
-        | kbolt::Error::InvalidThreads => PyValueError::new_err(error.to_string()),
-        kbolt::Error::CountOverflow => PyOverflowError::new_err(error.to_string()),
-        kbolt::Error::ReserveFailed => PyMemoryError::new_err(error.to_string()),
-        kbolt::Error::WorkerFailed => PyRuntimeError::new_err(error.to_string()),
-        kbolt::Error::TemporaryFile => PyOSError::new_err(error.to_string()),
+        merkat::Error::InvalidK
+        | merkat::Error::IncompatibleCounters
+        | merkat::Error::InvalidThreads => PyValueError::new_err(error.to_string()),
+        merkat::Error::CountOverflow => PyOverflowError::new_err(error.to_string()),
+        merkat::Error::ReserveFailed => PyMemoryError::new_err(error.to_string()),
+        merkat::Error::WorkerFailed => PyRuntimeError::new_err(error.to_string()),
+        merkat::Error::TemporaryFile => PyOSError::new_err(error.to_string()),
     }
 }
 
 fn map_io_error(error: std::io::Error) -> PyErr {
-    if let Some(kbolt_err) = error
+    if let Some(merkat_err) = error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<kbolt::Error>())
+        .and_then(|inner| inner.downcast_ref::<merkat::Error>())
     {
-        return map_error(*kbolt_err);
+        return map_error(*merkat_err);
     }
     if error.kind() == std::io::ErrorKind::InvalidInput {
         return PyValueError::new_err(error.to_string());
@@ -379,7 +379,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for GetDefault {
 }
 
 /// Record and base counts reported after reading FASTA/FASTQ files.
-#[pyclass(name = "InputStats", module = "kbolt", frozen, eq, hash, get_all)]
+#[pyclass(name = "InputStats", module = "merkat", frozen, eq, hash, get_all)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PyInputStats {
     records: u64,
@@ -458,9 +458,9 @@ fn pieces<'a>(bytes: &'a [u8], ends: &'a [usize]) -> impl Iterator<Item = &'a [u
     })
 }
 
-/// A `.kbolt` database that k-mers are looked up in without loading it, so it
+/// A `.merkat` database that k-mers are looked up in without loading it, so it
 /// may be larger than memory. Can be used by several Python threads at a time.
-#[pyclass(name = "Database", module = "kbolt", frozen)]
+#[pyclass(name = "Database", module = "merkat", frozen)]
 struct PyDatabase {
     inner: Mutex<Option<Arc<Database>>>,
     path: PathBuf,
@@ -517,7 +517,7 @@ impl PyDatabase {
     #[pyo3(signature = (path, *, threads = 1))]
     fn new(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<Self> {
         if threads == 0 {
-            return Err(map_error(kbolt::Error::InvalidThreads));
+            return Err(map_error(merkat::Error::InvalidThreads));
         }
         let database = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
         Ok(Self {
@@ -724,7 +724,7 @@ impl PyDatabase {
 }
 
 /// Streams the entries of a `Database`.
-#[pyclass(name = "DatabaseIterator", module = "kbolt")]
+#[pyclass(name = "DatabaseIterator", module = "merkat")]
 struct PyDatabaseIterator {
     reader: Option<DatabaseReader<BufReader<Positioned<File>>>>,
     with_counts: bool,
@@ -763,7 +763,7 @@ impl PyDatabaseIterator {
 }
 
 /// Exact in-memory DNA k-mer counter backed by Rust.
-#[pyclass(name = "Counter", module = "kbolt")]
+#[pyclass(name = "Counter", module = "merkat")]
 struct PyCounter {
     inner: Counter,
 }
@@ -821,7 +821,7 @@ impl PyCounter {
         )
     }
 
-    /// Pickle support using kbolt's compact binary format.
+    /// Pickle support using merkat's compact binary format.
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let bytes = py
             .detach(|| -> std::io::Result<Vec<u8>> {
@@ -941,7 +941,7 @@ impl PyCounter {
         let mut other_ref = other.try_borrow_mut()?;
         if this.inner.k() != other_ref.inner.k() || this.inner.strand() != other_ref.inner.strand()
         {
-            return Err(map_error(kbolt::Error::IncompatibleCounters));
+            return Err(map_error(merkat::Error::IncompatibleCounters));
         }
         let replacement =
             Counter::new(other_ref.inner.k(), other_ref.inner.strand()).map_err(map_error)?;
@@ -1260,7 +1260,7 @@ impl PyCounter {
         Ok(())
     }
 
-    /// Write a `.kbolt` binary database to `path`.
+    /// Write a `.merkat` binary database to `path`.
     #[pyo3(signature = (path, *, min_count = 1, max_count = None))]
     fn write_binary(
         &self,
@@ -1279,7 +1279,7 @@ impl PyCounter {
         Ok(())
     }
 
-    /// Load a `.kbolt` binary database from `path` into memory.
+    /// Load a `.merkat` binary database from `path` into memory.
     #[staticmethod]
     fn read_binary(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
         let inner = py
@@ -1305,7 +1305,7 @@ fn count_files(
     capacity: usize,
 ) -> PyResult<PyCounter> {
     if threads == 0 {
-        return Err(map_error(kbolt::Error::InvalidThreads));
+        return Err(map_error(merkat::Error::InvalidThreads));
     }
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
@@ -1358,7 +1358,7 @@ fn count_files_to_disk(
     max_count: Option<u64>,
 ) -> PyResult<u64> {
     if threads == 0 {
-        return Err(map_error(kbolt::Error::InvalidThreads));
+        return Err(map_error(merkat::Error::InvalidThreads));
     }
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
@@ -1426,7 +1426,7 @@ fn count_files_histogram(
     temp_dir: Option<PathBuf>,
 ) -> PyResult<Vec<(u64, u64)>> {
     if threads == 0 {
-        return Err(map_error(kbolt::Error::InvalidThreads));
+        return Err(map_error(merkat::Error::InvalidThreads));
     }
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
@@ -1465,7 +1465,7 @@ fn count_records(
     capacity: usize,
 ) -> PyResult<PyCounter> {
     if threads == 0 {
-        return Err(map_error(kbolt::Error::InvalidThreads));
+        return Err(map_error(merkat::Error::InvalidThreads));
     }
     reject_single_sequence(records, "count_records()")?;
     let strand = strand_mode(canonical);
@@ -1491,7 +1491,7 @@ fn count_records(
                 parallel.add_record(&buf[start..end])?;
                 start = end;
             }
-            Ok::<_, kbolt::Error>(())
+            Ok::<_, merkat::Error>(())
         });
         buf.clear();
         ends.clear();
@@ -1522,13 +1522,13 @@ fn count_records(
     Ok(PyCounter { inner })
 }
 
-/// Load a `.kbolt` binary database from `path` into memory.
+/// Load a `.merkat` binary database from `path` into memory.
 #[pyfunction]
 fn read_binary(py: Python<'_>, path: PathBuf) -> PyResult<PyCounter> {
     PyCounter::read_binary(py, path)
 }
 
-/// Open a `.kbolt` binary database to look k-mers up in, without loading it.
+/// Open a `.merkat` binary database to look k-mers up in, without loading it.
 #[pyfunction]
 #[pyo3(signature = (path, *, threads = 1))]
 fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDatabase> {
@@ -1536,7 +1536,7 @@ fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDa
 }
 
 #[pymodule]
-fn _kbolt(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyCounter>()?;
     m.add_class::<PyInputStats>()?;

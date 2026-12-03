@@ -4,7 +4,7 @@ use std::time::Duration;
 use criterion::{
     BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use kbolt::{Counter, ParallelCounter, StrandMode};
+use merkat::{Counter, ParallelCounter, StrandMode};
 
 mod common;
 
@@ -25,16 +25,16 @@ fn parallel(records: &[Vec<u8>], k: usize, threads: usize) -> Counter {
 }
 
 fn bench_parallel(c: &mut Criterion) {
-    let bases = std::env::var("KBOLT_BENCH_BASES")
+    let bases = std::env::var("MERKAT_BENCH_BASES")
         .map(|s| s.parse::<usize>().unwrap())
         .unwrap_or(4 * 1024 * 1024);
-    assert!(bases >= 150, "KBOLT_BENCH_BASES must be at least 150");
-    let selected = std::env::var("KBOLT_BENCH_WORKLOAD").ok();
+    assert!(bases >= 150, "MERKAT_BENCH_BASES must be at least 150");
+    let selected = std::env::var("MERKAT_BENCH_WORKLOAD").ok();
     assert!(
         selected
             .as_deref()
             .is_none_or(|name| matches!(name, "random_long" | "sampled_reads_150" | "homopolymer")),
-        "unknown KBOLT_BENCH_WORKLOAD"
+        "unknown MERKAT_BENCH_WORKLOAD"
     );
     let genome = common::random_dna(256 * 1024);
     let mut state = 42_u64;

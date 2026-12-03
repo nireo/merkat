@@ -1,15 +1,15 @@
 [package]
-name = "kbolt-python"
+name = "merkat-python"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [lib]
-name = "_kbolt"
+name = "_merkat"
 crate-type = ["cdylib"]
 
 [dependencies]
-kbolt = { path = "../.." }
+merkat = { path = "../.." }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 # Work around rust-lang/rust#157750 on macOS 27+ where stripping release cdylibs

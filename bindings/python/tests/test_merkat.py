@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-import kbolt
+import merkat
 
 
 def revcomp(seq: str) -> str:
@@ -52,7 +52,7 @@ def test_basic_counting_and_queries_all_backends(k: int, canonical: bool) -> Non
     ]
     expected = reference_counts(records, k, canonical)
 
-    c = kbolt.Counter(k, canonical=canonical)
+    c = merkat.Counter(k, canonical=canonical)
     assert c.k == k
     assert c.canonical is canonical
     assert len(c) == 0
@@ -134,7 +134,7 @@ def test_basic_counting_and_queries_all_backends(k: int, canonical: bool) -> Non
 def test_packed_buffer_endianness_dtypes_and_ndim() -> None:
     np = pytest.importorskip("numpy")
 
-    c = kbolt.count_records(["ACGTACGTACGT", "TTTTGGGGCCCC"], 5, canonical=True)
+    c = merkat.count_records(["ACGTACGTACGT", "TTTTGGGGCCCC"], 5, canonical=True)
     pkeys, pcounts = c.to_numpy(packed=True)
     expected = pcounts.tolist()
 
@@ -171,7 +171,7 @@ def test_packed_buffer_endianness_dtypes_and_ndim() -> None:
 
 
 def test_sequence_buffers_and_large_records_release_gil() -> None:
-    c = kbolt.Counter(4, canonical=True)
+    c = merkat.Counter(4, canonical=True)
     c.add_record(bytearray(b"ACGTACGT"))
     c.add_record(memoryview(b"ACGTACGT"))
     assert c["ACGT"] == 4
@@ -189,10 +189,10 @@ def test_sequence_buffers_and_large_records_release_gil() -> None:
 
     t = threading.Thread(target=ticker)
     t.start()
-    c_big = kbolt.Counter(31, canonical=True)
+    c_big = merkat.Counter(31, canonical=True)
     c_big.add_record(big)
     c_big.add_records([big])
-    c_par = kbolt.count_records([big], 31, canonical=True, threads=2)
+    c_par = merkat.count_records([big], 31, canonical=True, threads=2)
     stop = True
     t.join()
 
@@ -205,14 +205,14 @@ def test_count_records_parallel_merge_and_pickle() -> None:
     records = ["ACGTACGTACGT" * 20, "TGCATGCATGCA" * 15, "acgtnacgt" * 10] * 50
     expected = reference_counts(records, 31, canonical=True)
 
-    c1 = kbolt.count_records(records, 31, canonical=True, threads=1)
-    c4 = kbolt.count_records(records, 31, canonical=True, threads=4)
+    c1 = merkat.count_records(records, 31, canonical=True, threads=1)
+    c4 = merkat.count_records(records, 31, canonical=True, threads=4)
     assert c1.to_dict() == expected
     assert c4.to_dict() == expected
 
     # Merge small into large AND large into small (tests swap optimization).
-    left = kbolt.count_records(records[:10], 31, canonical=True)
-    right = kbolt.count_records(records[10:], 31, canonical=True)
+    left = merkat.count_records(records[:10], 31, canonical=True)
+    right = merkat.count_records(records[10:], 31, canonical=True)
     left.merge(right)
     assert left.to_dict() == expected
     assert len(right) == 0
@@ -220,7 +220,7 @@ def test_count_records_parallel_merge_and_pickle() -> None:
     with pytest.raises(ValueError, match="itself"):
         left.merge(left)
 
-    incompatible = kbolt.Counter(31, canonical=False)
+    incompatible = merkat.Counter(31, canonical=False)
     incompatible.add_record("A" * 31)
     with pytest.raises(ValueError):
         left.merge(incompatible)
@@ -241,7 +241,7 @@ def test_histogram_top_k_and_filters() -> None:
         + ["CCCC" * 20]
     )
     for k in [3, 31, 45, 130]:
-        c = kbolt.count_records(records, k, canonical=True, threads=2)
+        c = merkat.count_records(records, k, canonical=True, threads=2)
         ref = reference_counts(records, k, canonical=True)
 
         ref_hist: PyCounterRef[int] = PyCounterRef(ref.values())
@@ -272,7 +272,7 @@ def test_numpy_and_buffer_export(k: int) -> None:
     np = pytest.importorskip("numpy")
 
     records = ["ACGTACGTACGT" * 15, "GGGAAACCC" * 20] * 5
-    c = kbolt.count_records(records, k, canonical=True)
+    c = merkat.count_records(records, k, canonical=True)
     ref = reference_counts(records, k, canonical=True)
 
     keys_arr, counts_arr = c.to_numpy(packed=False)
@@ -302,7 +302,7 @@ def test_numpy_and_buffer_export(k: int) -> None:
 
 
 def test_to_numpy_without_numpy_installed() -> None:
-    c = kbolt.count_records(["ACGT"], 3)
+    c = merkat.count_records(["ACGT"], 3)
     with patch.dict(sys.modules, {"numpy": None}):
         with pytest.raises(ModuleNotFoundError):
             c.to_numpy()
@@ -323,15 +323,15 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         canonical=True,
     )
 
-    c_single = kbolt.count_files(fa, 5)
+    c_single = merkat.count_files(fa, 5)
     assert c_single.to_dict() == reference_counts(["ACGTACGTACGT", "TTTTGGGGCCCC"], 5)
 
-    c_serial = kbolt.count_files([str(fa), fq_gz], 5, threads=1)
-    c_parallel = kbolt.count_files([fa, fq_gz], 5, threads=4, readers=2)
+    c_serial = merkat.count_files([str(fa), fq_gz], 5, threads=1)
+    c_parallel = merkat.count_files([fa, fq_gz], 5, threads=4, readers=2)
     assert c_serial.to_dict() == expected
     assert c_parallel.to_dict() == expected
 
-    c_inc = kbolt.Counter(5)
+    c_inc = merkat.Counter(5)
     s1 = c_inc.add_file(fa)
     assert s1.records == 2 and s1.bases == 24
     s2 = c_inc.add_files([fq_gz])
@@ -342,8 +342,8 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     assert c_inc.to_dict() == expected
 
     tsv_path = tmp_path / "counts.tsv"
-    bin_path = tmp_path / "counts.kbolt"
-    bin_filt_path = tmp_path / "counts_ge2.kbolt"
+    bin_path = tmp_path / "counts.merkat"
+    bin_filt_path = tmp_path / "counts_ge2.merkat"
     dumped_tsv = tmp_path / "dumped.tsv"
 
     c_parallel.write_tsv(tsv_path)
@@ -354,11 +354,11 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     assert tsv_parsed == expected
 
     c_parallel.write_binary(bin_path)
-    loaded = kbolt.read_binary(bin_path)
+    loaded = merkat.read_binary(bin_path)
     assert loaded.to_dict() == expected
-    assert kbolt.Counter.read_binary(bin_path).to_dict() == expected
+    assert merkat.Counter.read_binary(bin_path).to_dict() == expected
 
-    with kbolt.open_database(bin_path) as db:
+    with merkat.open_database(bin_path) as db:
         assert db.k == 5
         assert db.canonical is True
         assert (db.min_count, db.max_count) == (1, None)
@@ -372,7 +372,7 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         db.verify()
 
     # A closed database says so, but an iterator goes on.
-    db_closed = kbolt.Database(bin_path)
+    db_closed = merkat.Database(bin_path)
     remaining = db_closed.items()
     db_closed.close()
     db_closed.close()
@@ -390,20 +390,20 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
             use()
 
     # A truncated or damaged database is refused, or found by verifying.
-    broken_path = tmp_path / "broken.kbolt"
+    broken_path = tmp_path / "broken.merkat"
     raw = bin_path.read_bytes()
     broken_path.write_bytes(raw[:-2])
     with pytest.raises(OSError):
-        kbolt.open_database(broken_path)
+        merkat.open_database(broken_path)
     broken_path.write_bytes(raw[:70] + bytes([raw[70] ^ 1]) + raw[71:])
-    with kbolt.open_database(broken_path) as db, pytest.raises(OSError):
+    with merkat.open_database(broken_path) as db, pytest.raises(OSError):
         db.verify()
 
     def rows(path: Path) -> list[tuple[str, int]]:
         lines = path.read_text().splitlines()
         return [(line.split("\t")[0], int(line.split("\t")[1])) for line in lines]
 
-    with kbolt.Database(bin_path, threads=2) as db:
+    with merkat.Database(bin_path, threads=2) as db:
         db.write_tsv(dumped_tsv)
         assert dict(rows(dumped_tsv)) == expected
         db.write_tsv(dumped_tsv, min_count=2, max_count=3, sorted=True)
@@ -413,16 +413,16 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
             db.write_tsv(bin_path)
     assert bin_path.read_bytes() == raw
     with pytest.raises(ValueError):
-        kbolt.open_database(bin_path, threads=0)
+        merkat.open_database(bin_path, threads=0)
 
     c_parallel.write_binary(bin_filt_path, min_count=2)
-    loaded_filt = kbolt.read_binary(bin_filt_path)
+    loaded_filt = merkat.read_binary(bin_filt_path)
     assert loaded_filt.to_dict() == {k: v for k, v in expected.items() if v >= 2}
 
     # Disk-backed counting (binary & sorted TSV, string & int memory).
-    disk_bin = tmp_path / "disk.kbolt"
+    disk_bin = tmp_path / "disk.merkat"
     disk_tsv = tmp_path / "disk_sorted.tsv"
-    n_bin = kbolt.count_files_to_disk(
+    n_bin = merkat.count_files_to_disk(
         [fa, fq_gz],
         disk_bin,
         k=5,
@@ -432,25 +432,25 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         format="binary",
     )
     assert n_bin == len(expected)
-    with kbolt.open_database(disk_bin) as db:
+    with merkat.open_database(disk_bin) as db:
         assert dict(db.items()) == expected
     with pytest.raises(ValueError, match="not sorted"):
-        kbolt.count_files_to_disk(fa, disk_bin, k=5, memory="64M", sorted=True)
+        merkat.count_files_to_disk(fa, disk_bin, k=5, memory="64M", sorted=True)
 
     # The spectrum, from the database and without one, and limits on counts.
     spectrum: dict[int, int] = {}
     for count in expected.values():
         spectrum[count] = spectrum.get(count, 0) + 1
     rows = sorted(spectrum.items())
-    with kbolt.open_database(disk_bin) as db:
+    with merkat.open_database(disk_bin) as db:
         assert db.histogram() == db.histogram(all_counted=True) == rows
-    assert kbolt.count_files_histogram([fa, fq_gz], 5, memory="64M", threads=2) == rows
-    n_limited = kbolt.count_files_to_disk(
+    assert merkat.count_files_histogram([fa, fq_gz], 5, memory="64M", threads=2) == rows
+    n_limited = merkat.count_files_to_disk(
         [fa, fq_gz], disk_bin, k=5, memory="64M", min_count=2, max_count=3
     )
     limited = {k: v for k, v in expected.items() if 2 <= v <= 3}
     assert n_limited == len(limited)
-    with kbolt.open_database(disk_bin) as db:
+    with merkat.open_database(disk_bin) as db:
         assert len(db) == len(limited)
         assert (db.min_count, db.max_count) == (2, 3)
         assert db.histogram() == [row for row in rows if 2 <= row[0] <= 3]
@@ -458,7 +458,7 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         assert dict(db.items()) == limited
         assert db.get_many(expected) == [limited.get(kmer, 0) for kmer in expected]
 
-    n_tsv = kbolt.count_files_to_disk(
+    n_tsv = merkat.count_files_to_disk(
         [fa, fq_gz],
         disk_tsv,
         k=5,
@@ -478,54 +478,54 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
     # Guard against overwriting an input file.
     orig_fa = fa.read_text()
     with pytest.raises(ValueError, match="input"):
-        kbolt.count_files_to_disk(fa, fa, 5, memory="64M", format="tsv")
+        merkat.count_files_to_disk(fa, fa, 5, memory="64M", format="tsv")
     assert fa.read_text() == orig_fa
 
     # Missing output parent directory fails upfront.
     with pytest.raises(FileNotFoundError):
-        kbolt.count_files_to_disk(fa, tmp_path / "nonexistent_dir" / "out.kbolt", 5, memory="64M")
+        merkat.count_files_to_disk(fa, tmp_path / "nonexistent_dir" / "out.merkat", 5, memory="64M")
 
 
 def test_validation_and_error_handling(tmp_path: Path) -> None:
-    assert isinstance(kbolt.__version__, str) and len(kbolt.__version__) > 0
-    assert "canonical=True" in repr(kbolt.Counter(3))
+    assert isinstance(merkat.__version__, str) and len(merkat.__version__) > 0
+    assert "canonical=True" in repr(merkat.Counter(3))
 
     with pytest.raises(ValueError):
-        kbolt.Counter(0)
+        merkat.Counter(0)
     with pytest.raises(ValueError):
-        kbolt.count_files([], 31, threads=0)
+        merkat.count_files([], 31, threads=0)
     with pytest.raises(ValueError):
-        kbolt.count_files([], 31, threads=1, readers=0)
+        merkat.count_files([], 31, threads=1, readers=0)
     with pytest.raises(ValueError):
-        kbolt.count_files([], 31, threads=2, readers=0)
+        merkat.count_files([], 31, threads=2, readers=0)
     with pytest.raises(ValueError):
-        kbolt.count_records([], 31, threads=0)
+        merkat.count_records([], 31, threads=0)
     with pytest.raises(FileNotFoundError):
-        kbolt.count_files(tmp_path / "missing.fa", 31)
+        merkat.count_files(tmp_path / "missing.fa", 31)
     with pytest.raises(TypeError):
-        kbolt.Counter(3).add_record(12345)  # type: ignore[arg-type]
+        merkat.Counter(3).add_record(12345)  # type: ignore[arg-type]
 
     # Passing bare str/bytes/bytearray to iterable APIs raises TypeError instead of silently iterating chars.
-    c = kbolt.Counter(3)
+    c = merkat.Counter(3)
     for bad in ("ACGTACGT", b"ACGTACGT", bytearray(b"ACGTACGT")):
         with pytest.raises(TypeError):
             c.add_records(bad)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
-            kbolt.count_records(bad, 3)  # type: ignore[arg-type]
+            merkat.count_records(bad, 3)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             c.get_many(bad)  # type: ignore[arg-type]
 
     with pytest.raises(TypeError):
-        kbolt.count_files(b"reads.fa", 31)  # type: ignore[arg-type]
+        merkat.count_files(b"reads.fa", 31)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError):
-        kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 33, memory="64M")
+        merkat.count_files_to_disk([], tmp_path / "out.merkat", 33, memory="64M")
     with pytest.raises(ValueError):
-        kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 5, memory="1M")
+        merkat.count_files_to_disk([], tmp_path / "out.merkat", 5, memory="1M")
     with pytest.raises(ValueError):
-        kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 5, memory="64M", readers=0)
+        merkat.count_files_to_disk([], tmp_path / "out.merkat", 5, memory="64M", readers=0)
     with pytest.raises(ValueError):
-        kbolt.count_files_to_disk([], tmp_path / "out.kbolt", 5, memory="64M", format="csv")  # type: ignore[arg-type]
+        merkat.count_files_to_disk([], tmp_path / "out.merkat", 5, memory="64M", format="csv")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("k", [1, 5, 31, 32, 33, 64, 129])
@@ -534,17 +534,17 @@ def test_validation_and_error_handling(tmp_path: Path) -> None:
 def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool) -> None:
     records = ["acgtACGTtgcaTGCA" * 12, "A" * 160, "ACGTTN" * 30, "GATTACA" * 40]
     expected = reference_counts(records, k, canonical)
-    path = tmp_path / "counts.kbolt"
+    path = tmp_path / "counts.merkat"
     if on_disk:
         if k > 32:
             return
         fasta = tmp_path / "reads.fa"
         fasta.write_text("".join(f">r\n{record}\n" for record in records))
-        kbolt.count_files_to_disk(fasta, path, k, memory="64M", canonical=canonical)
+        merkat.count_files_to_disk(fasta, path, k, memory="64M", canonical=canonical)
     else:
-        kbolt.count_records(records, k, canonical=canonical).write_binary(path)
+        merkat.count_records(records, k, canonical=canonical).write_binary(path)
 
-    with kbolt.Database(path, threads=2) as db:
+    with merkat.Database(path, threads=2) as db:
         assert (db.k, db.canonical, len(db)) == (k, canonical, len(expected))
         for kmer, count in expected.items():
             assert kmer in db
@@ -589,13 +589,13 @@ def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool
 
 def test_database_is_shared_by_threads(tmp_path: Path) -> None:
     sequence = "".join("ACGT"[hash((7, i)) % 4] for i in range(20_000))
-    path = tmp_path / "counts.kbolt"
-    counts = kbolt.count_records([sequence], 21)
+    path = tmp_path / "counts.merkat"
+    counts = merkat.count_records([sequence], 21)
     counts.write_binary(path)
     kmers = [sequence[i : i + 21] for i in range(len(sequence) - 20)]
     expected = counts.get_many(kmers)
     results: list[list[int]] = []
-    with kbolt.Database(path) as db:
+    with merkat.Database(path) as db:
         threads = [
             threading.Thread(target=lambda: results.append(db.get_many(kmers))) for _ in range(4)
         ]

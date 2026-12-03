@@ -369,21 +369,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kbolt"
-version = "0.1.0"
-dependencies = [
- "clap",
- "crc32fast",
- "criterion",
- "crossbeam-channel",
- "flate2",
- "foldhash",
- "libc",
- "memchr",
- "memmap2",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -402,6 +387,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "merkat"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "crc32fast",
+ "criterion",
+ "crossbeam-channel",
+ "flate2",
+ "foldhash",
+ "libc",
+ "memchr",
+ "memmap2",
 ]
 
 [[package]]

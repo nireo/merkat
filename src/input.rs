@@ -1015,7 +1015,7 @@ mod tests {
     fn temp_dir() -> PathBuf {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "kbolt-input-test-{}-{}",
+            "merkat-input-test-{}-{}",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));

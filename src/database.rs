@@ -1,4 +1,4 @@
-//! kbolt database format, version 4. All integers are little-endian.
+//! merkat database format, version 4. All integers are little-endian.
 //!
 //! A database is made to be looked things up in without reading the rest of
 //! it ([`crate::Database`]), and also to be read from start to end, through a
@@ -38,7 +38,7 @@
 //!
 //! # The file
 //!
-//! The header has 32 bytes: magic `KBOLTDB\0` (8 bytes), version (u16, 4),
+//! The header has 32 bytes: magic `MERKATDB` (8 bytes), version (u16, 4),
 //! flags (u8: bit 0 = canonical), how bins are made (u8: 0 = by minimizer, 1 =
 //! by the top bits of values), a checksum of the header (u32), k (u64), the
 //! number of bins (u32, a power of two), and zeros (4 bytes).
@@ -86,7 +86,7 @@
 //! varints; then zeros.
 //!
 //! The **end** has 24 bytes: the bytes of the index and of the footer, with
-//! their headers (u64 each), and the magic `KBOLTEND`. Nothing follows it. A
+//! their headers (u64 each), and the magic `MRKT_END`. Nothing follows it. A
 //! database without it is incomplete.
 //!
 //! The checksum of a part is made of its contents, as little-endian words `w`
@@ -121,8 +121,8 @@ pub use read::DatabaseReader;
 pub(crate) use read::{Decoded, Section, Sections};
 pub(crate) use write::{DatabaseWriter, Group, SectionWriter};
 
-const MAGIC: &[u8; 8] = b"KBOLTDB\0";
-const END_MAGIC: &[u8; 8] = b"KBOLTEND";
+const MAGIC: &[u8; 8] = b"MERKATDB";
+const END_MAGIC: &[u8; 8] = b"MRKT_END";
 /// The only version read or written.
 const VERSION: u16 = 4;
 pub(crate) const HEADER_BYTES: usize = 32;
@@ -292,7 +292,7 @@ pub(crate) enum Keys {
     Whole,
 }
 
-/// What a kbolt database holds, as its header says.
+/// What a merkat database holds, as its header says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DatabaseHeader {
     pub k: usize,
@@ -323,10 +323,10 @@ impl DatabaseHeader {
         // even when shorter than a header.
         reader.read_exact(&mut bytes[..10])?;
         if &bytes[..8] != MAGIC {
-            return Err(invalid("expected a kbolt database"));
+            return Err(invalid("expected a merkat database"));
         }
         if u16::from_le_bytes([bytes[8], bytes[9]]) != VERSION {
-            return Err(invalid("database of another version of kbolt"));
+            return Err(invalid("database of another version of merkat"));
         }
         reader.read_exact(&mut bytes[10..])?;
         let mut unchecked = bytes;

@@ -639,7 +639,7 @@ impl Counter {
     /// collecting or formatting output is separate from counting.
     ///
     /// ```
-    /// use kbolt::{Counter, StrandMode};
+    /// use merkat::{Counter, StrandMode};
     /// use std::collections::HashMap;
     ///
     /// let mut counter = Counter::new(3, StrandMode::Canonical).unwrap();

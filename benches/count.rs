@@ -4,7 +4,7 @@ use std::time::Duration;
 use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use kbolt::{Counter, StrandMode};
+use merkat::{Counter, StrandMode};
 
 const BASES: usize = 1_000_000;
 

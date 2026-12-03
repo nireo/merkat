@@ -7,7 +7,7 @@ Both tools count canonical 31-mers of the reads, with exact counts. Looked up
 are a million 31-mers of the first 100,000 reads and as many random ones,
 shuffled; and all 31-mers along those reads. The programs
 run one after the other, round by round, and must find the same counts. KMC
-loads its database; kbolt maps it, after it has been read once, so that it is
+loads its database; merkat maps it, after it has been read once, so that it is
 in the system's cache for both.
 
 KMC is looked for where benches/compare.py has it; its API is built from its
@@ -31,16 +31,16 @@ LOOKUPS = WORK / "lookups"
 def prepare(args):
     LOOKUPS.mkdir(parents=True, exist_ok=True)
     TMP.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["cargo", "build", "--release", "--bin", "kbolt", "--example", "lookups"],
+    subprocess.run(["cargo", "build", "--release", "--bin", "merkat", "--example", "lookups"],
                    cwd=ROOT, check=True)
     subprocess.run(
         ["c++", "-O3", "-std=c++14", f"-I{args.kmc_source}", str(ROOT / "benches/lookups.cpp"),
          *map(str, sorted(args.kmc_source.glob("*.cpp"))), "-o", str(LOOKUPS / "kmc_lookups")],
         check=True)
-    database, kmc = LOOKUPS / "counts.kbolt", LOOKUPS / "counts"
-    kbolt = ROOT / "target/release/kbolt"
+    database, kmc = LOOKUPS / "counts.merkat", LOOKUPS / "counts"
+    merkat = ROOT / "target/release/merkat"
     if not database.exists():
-        subprocess.run([kbolt, "count", "-k", "31", "--format", "binary", "-o", database,
+        subprocess.run([merkat, "count", "-k", "31", "--format", "binary", "-o", database,
                         args.reads], check=True)
     if not kmc.with_suffix(".kmc_suf").exists():
         subprocess.run([args.kmc, "-k31", "-ci1", "-cs4294967295", "-fq", "-hp", args.reads, kmc, TMP],
@@ -67,7 +67,7 @@ def prepare(args):
         kmers = [min(kmer, kmer.translate(complement)[::-1]) for kmer in kmers]
         queries.write_text("\n".join(kmers) + "\n")
     return {
-        "kbolt": [ROOT / "target/release/examples/lookups", database, queries, reads, str(args.threads)],
+        "merkat": [ROOT / "target/release/examples/lookups", database, queries, reads, str(args.threads)],
         "kmc": [LOOKUPS / "kmc_lookups", kmc, queries, reads],
     }
 

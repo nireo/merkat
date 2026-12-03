@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = [
-    ("kbolt", "kbolt", "#1b9e77", "o"),
+    ("merkat", "merkat", "#1b9e77", "o"),
     ("fastk", "FastK 1.2", "#d95f02", "s"),
     ("kmc", "KMC 3.2.4", "#e7298a", "D"),
     ("jellyfish", "Jellyfish 2.3.1", "#7570b3", "^"),

@@ -129,7 +129,7 @@ fn mend(bytes: &mut [u8], at: usize) {
 #[test]
 fn matches_documented_wire_format() {
     let file_header = |k: u64, flags: u8, binning: u8, bins: u32| {
-        let mut bytes = b"KBOLTDB\0\x04\x00".to_vec();
+        let mut bytes = b"MERKATDB\x04\x00".to_vec();
         bytes.extend_from_slice(&[flags, binning, 0, 0, 0, 0]);
         bytes.extend_from_slice(&k.to_le_bytes());
         bytes.extend_from_slice(&bins.to_le_bytes());
@@ -155,7 +155,7 @@ fn matches_documented_wire_format() {
         bytes.extend_from_slice(&footer);
         bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
         bytes.extend_from_slice(&(footer.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(b"KBOLTEND");
+        bytes.extend_from_slice(b"MRKT_END");
         bytes
     };
     let footer = |entries: u64, rows: &[u8], count: u64| {
@@ -381,7 +381,7 @@ fn rejects_headers_of_other_files_and_kinds() {
         assert!(error.contains("unsupported"), "{wrong:?}: {error}");
     }
     let error = read(b"not a database").unwrap_err().to_string();
-    assert!(error.contains("expected a kbolt"), "{error}");
+    assert!(error.contains("expected a merkat"), "{error}");
     let mut older = empty.clone();
     older[8] = 3;
     let error = read(&older).unwrap_err().to_string();

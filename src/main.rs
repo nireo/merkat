@@ -8,9 +8,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use kbolt::database::{DatabaseInfo, Summary};
-use kbolt::input::{self, InputStats, Progress};
-use kbolt::{
+use merkat::database::{DatabaseInfo, Summary};
+use merkat::input::{self, InputStats, Progress};
+use merkat::{
     CountFilter, Database, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput, StrandMode,
 };
 use output::OutputFile;
@@ -31,12 +31,12 @@ struct Cli {
 enum Command {
     /// Count k-mers of FASTA or FASTQ files
     Count(CountArgs),
-    /// Write a kbolt database as TSV; errors may leave partial output
+    /// Write a merkat database as TSV; errors may leave partial output
     Dump(DumpArgs),
-    /// Write the counts of some k-mers in a kbolt database, which is neither
+    /// Write the counts of some k-mers in a merkat database, which is neither
     /// loaded nor has to fit in memory
     Query(QueryArgs),
-    /// Write how many k-mers of a kbolt database were seen how many times
+    /// Write how many k-mers of a merkat database were seen how many times
     Histogram(HistogramArgs),
 }
 
@@ -88,7 +88,7 @@ struct ResourceArgs {
 impl ResourceArgs {
     fn memory(&self) -> u64 {
         self.memory
-            .unwrap_or_else(|| (kbolt::total_memory() / 4 * 3).max(MIN_MEMORY))
+            .unwrap_or_else(|| (merkat::total_memory() / 4 * 3).max(MIN_MEMORY))
     }
 
     fn directory(&self) -> PathBuf {
@@ -127,7 +127,7 @@ struct CountArgs {
     /// Print the wall time of each phase on stderr
     #[arg(long)]
     timings: bool,
-    /// Output encoding (binary files can be exported with 'kbolt dump')
+    /// Output encoding (binary files can be exported with 'merkat dump')
     #[arg(long = "format", value_enum, default_value = "tsv")]
     format: OutputFormat,
     /// Output file; '-' means stdout [default: - unless there is a --histogram]
@@ -509,7 +509,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     }
     if args.sorted && args.format == OutputFormat::Binary {
         return Err(io::Error::other(
-            "databases are not sorted; use 'kbolt dump --sorted' to write one so",
+            "databases are not sorted; use 'merkat dump --sorted' to write one so",
         ));
     }
     if args.output.is_none() && args.histogram.is_none() {
@@ -712,7 +712,7 @@ fn report_missing_cpu_features() -> bool {
     for (name, used, present) in features {
         if used && !present {
             if !any {
-                eprint!("kbolt: this build uses instructions this processor lacks:");
+                eprint!("merkat: this build uses instructions this processor lacks:");
             }
             eprint!(" {name}");
             any = true;
@@ -720,7 +720,7 @@ fn report_missing_cpu_features() -> bool {
     }
     if any {
         eprintln!(
-            "\nkbolt: rebuild on this machine with RUSTFLAGS=\"-C target-cpu=native\" \
+            "\nmerkat: rebuild on this machine with RUSTFLAGS=\"-C target-cpu=native\" \
              (or for a lower level, such as x86-64-v3)"
         );
     }
@@ -736,7 +736,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("kbolt: {error}");
+            eprintln!("merkat: {error}");
             ExitCode::FAILURE
         }
     }

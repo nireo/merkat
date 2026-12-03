@@ -4,8 +4,8 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use extendr_api::prelude::*;
-use kbolt::database::{DatabaseReader, Positioned};
-use kbolt::{
+use merkat::database::{DatabaseReader, Positioned};
+use merkat::{
     CountFilter, Counter, Database, DiskCounter, Dump, Histogram, ParallelCounter, StrandMode,
 };
 
@@ -23,7 +23,7 @@ struct OpenDatabase {
     database: Database,
     path: PathBuf,
     threads: usize,
-    /// Reads what `kbolt_database_read` has not returned yet, once it has been
+    /// Reads what `merkat_database_read` has not returned yet, once it has been
     /// called.
     reader: Option<DatabaseReader<BufReader<Positioned<File>>>>,
 }
@@ -146,26 +146,26 @@ fn check_output_path(inputs: &[PathBuf], output: &Path) -> Result<()> {
 
 fn wrap_counter(counter: Counter) -> Robj {
     let mut ptr = ExternalPtr::new(RCounter(RefCell::new(counter)));
-    ptr.set_class(["kbolt_counter"])
+    ptr.set_class(["merkat_counter"])
         .expect("setting S3 class on ExternalPtr");
     ptr.into_robj()
 }
 
 fn borrow_counter(obj: &Robj) -> Result<&ExternalPtr<RCounter>> {
     <&ExternalPtr<RCounter>>::try_from(obj)
-        .map_err(|_| r_err("expected a kbolt_counter object"))
+        .map_err(|_| r_err("expected a merkat_counter object"))
 }
 
 fn wrap_database(database: OpenDatabase) -> Robj {
     let mut ptr = ExternalPtr::new(RDatabase(RefCell::new(Some(database))));
-    ptr.set_class(["kbolt_database"])
+    ptr.set_class(["merkat_database"])
         .expect("setting S3 class on ExternalPtr");
     ptr.into_robj()
 }
 
 fn borrow_database(obj: &Robj) -> Result<&ExternalPtr<RDatabase>> {
     <&ExternalPtr<RDatabase>>::try_from(obj)
-        .map_err(|_| r_err("expected a kbolt_database object"))
+        .map_err(|_| r_err("expected a merkat_database object"))
 }
 
 /// What `work` makes of an open database.
@@ -179,7 +179,7 @@ fn with_database<T>(
 }
 
 #[extendr]
-fn rust_kbolt_counter(k: f64, canonical: bool, capacity: f64) -> Result<Robj> {
+fn rust_merkat_counter(k: f64, canonical: bool, capacity: f64) -> Result<Robj> {
     let k = parse_usize_arg(k, "k", 1)?;
     let capacity = parse_usize_arg(capacity, "capacity", 0)?;
     let counter = Counter::with_capacity(k, strand_mode(canonical), capacity).map_err(r_err)?;
@@ -187,28 +187,28 @@ fn rust_kbolt_counter(k: f64, canonical: bool, capacity: f64) -> Result<Robj> {
 }
 
 #[extendr]
-fn rust_kbolt_k(counter: Robj) -> Result<i32> {
+fn rust_merkat_k(counter: Robj) -> Result<i32> {
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
     i32::try_from(guard.k()).map_err(|_| r_err("k exceeds R integer range"))
 }
 
 #[extendr]
-fn rust_kbolt_is_canonical(counter: Robj) -> Result<bool> {
+fn rust_merkat_is_canonical(counter: Robj) -> Result<bool> {
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
     Ok(guard.strand() == StrandMode::Canonical)
 }
 
 #[extendr]
-fn rust_kbolt_len(counter: Robj) -> Result<f64> {
+fn rust_merkat_len(counter: Robj) -> Result<f64> {
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
     Ok(guard.len() as f64)
 }
 
 #[extendr]
-fn rust_kbolt_add_records(counter: Robj, records: Strings) -> Result<()> {
+fn rust_merkat_add_records(counter: Robj, records: Strings) -> Result<()> {
     let ptr = borrow_counter(&counter)?;
     let mut guard = ptr.0.try_borrow_mut().map_err(r_err)?;
     let slices = records
@@ -219,7 +219,7 @@ fn rust_kbolt_add_records(counter: Robj, records: Strings) -> Result<()> {
 }
 
 #[extendr]
-fn rust_kbolt_add_files(counter: Robj, paths: Strings) -> Result<Doubles> {
+fn rust_merkat_add_files(counter: Robj, paths: Strings) -> Result<Doubles> {
     let paths = parse_paths(paths)?;
     let ptr = borrow_counter(&counter)?;
     let mut guard = ptr.0.try_borrow_mut().map_err(r_err)?;
@@ -230,19 +230,19 @@ fn rust_kbolt_add_files(counter: Robj, paths: Strings) -> Result<Doubles> {
 }
 
 #[extendr]
-fn rust_kbolt_merge(target: Robj, source: Robj) -> Result<()> {
+fn rust_merkat_merge(target: Robj, source: Robj) -> Result<()> {
     let target_ptr = borrow_counter(&target)?;
     let source_ptr = borrow_counter(&source)?;
     if std::ptr::eq(
         target_ptr.try_addr().map_err(r_err)?,
         source_ptr.try_addr().map_err(r_err)?,
     ) {
-        return Err(r_err("cannot merge a kbolt_counter into itself"));
+        return Err(r_err("cannot merge a merkat_counter into itself"));
     }
     let mut target_guard = target_ptr.0.try_borrow_mut().map_err(r_err)?;
     let mut source_guard = source_ptr.0.try_borrow_mut().map_err(r_err)?;
     if target_guard.k() != source_guard.k() || target_guard.strand() != source_guard.strand() {
-        return Err(r_err(kbolt::Error::IncompatibleCounters));
+        return Err(r_err(merkat::Error::IncompatibleCounters));
     }
     let replacement = Counter::new(source_guard.k(), source_guard.strand()).map_err(r_err)?;
     let mut taken = std::mem::replace(&mut *source_guard, replacement);
@@ -253,7 +253,7 @@ fn rust_kbolt_merge(target: Robj, source: Robj) -> Result<()> {
 }
 
 #[extendr]
-fn rust_kbolt_count_files(
+fn rust_merkat_count_files(
     paths: Strings,
     k: f64,
     canonical: bool,
@@ -280,7 +280,7 @@ fn rust_kbolt_count_files(
 }
 
 #[extendr]
-fn rust_kbolt_count_records(
+fn rust_merkat_count_records(
     records: Strings,
     k: f64,
     canonical: bool,
@@ -314,7 +314,7 @@ fn rust_kbolt_count_records(
 
 #[extendr]
 #[allow(clippy::too_many_arguments)]
-fn rust_kbolt_count_files_to_disk(
+fn rust_merkat_count_files_to_disk(
     paths: Strings,
     output: &str,
     k: f64,
@@ -331,7 +331,7 @@ fn rust_kbolt_count_files_to_disk(
     let filter = parse_filter(min_count, max_count)?;
     let k = parse_usize_arg(k, "k", 1)?;
     if k > 32 {
-        return Err(r_err("kbolt_count_files_to_disk supports k from 1 to 32"));
+        return Err(r_err("merkat_count_files_to_disk supports k from 1 to 32"));
     }
     let threads = parse_usize_arg(threads, "threads", 1)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
@@ -342,7 +342,7 @@ fn rust_kbolt_count_files_to_disk(
     };
     if binary && sorted {
         return Err(r_err(
-            "databases are not sorted; use kbolt_database_write_tsv(..., sorted = TRUE)",
+            "databases are not sorted; use merkat_database_write_tsv(..., sorted = TRUE)",
         ));
     }
     let memory_bytes = parse_memory_size(memory)?;
@@ -376,7 +376,7 @@ fn rust_kbolt_count_files_to_disk(
 
 #[extendr]
 #[allow(clippy::too_many_arguments)]
-fn rust_kbolt_count_files_histogram(
+fn rust_merkat_count_files_histogram(
     paths: Strings,
     k: f64,
     memory: Robj,
@@ -387,7 +387,7 @@ fn rust_kbolt_count_files_histogram(
 ) -> Result<List> {
     let k = parse_usize_arg(k, "k", 1)?;
     if k > 32 {
-        return Err(r_err("kbolt_count_files_histogram supports k from 1 to 32"));
+        return Err(r_err("merkat_count_files_histogram supports k from 1 to 32"));
     }
     let threads = parse_usize_arg(threads, "threads", 1)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
@@ -408,7 +408,7 @@ fn rust_kbolt_count_files_histogram(
 }
 
 #[extendr]
-fn rust_kbolt_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
+fn rust_merkat_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
     let mut out = Doubles::new(kmers.len());
     // They are looked up together, which is faster than one at a time.
     let mut indices = Vec::with_capacity(kmers.len());
@@ -421,7 +421,7 @@ fn rust_kbolt_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
             present.push(kmer.as_bytes());
         }
     }
-    let counts = if counter.inherits("kbolt_database") {
+    let counts = if counter.inherits("merkat_database") {
         with_database(&counter, |open| {
             open.database.get_many(present).map_err(r_err)
         })?
@@ -436,7 +436,7 @@ fn rust_kbolt_get(counter: Robj, kmers: Strings) -> Result<Doubles> {
 }
 
 #[extendr]
-fn rust_kbolt_histogram(counter: Robj) -> Result<List> {
+fn rust_merkat_histogram(counter: Robj) -> Result<List> {
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
     Ok(spectrum(&guard.histogram()))
@@ -455,7 +455,7 @@ fn spectrum(histogram: &Histogram) -> List {
 }
 
 #[extendr]
-fn rust_kbolt_top_k(counter: Robj, n: f64) -> Result<List> {
+fn rust_merkat_top_k(counter: Robj, n: f64) -> Result<List> {
     let n = parse_usize_arg(n, "n", 0)?;
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
@@ -471,7 +471,7 @@ fn rust_kbolt_top_k(counter: Robj, n: f64) -> Result<List> {
 }
 
 #[extendr]
-fn rust_kbolt_count_filtered(
+fn rust_merkat_count_filtered(
     counter: Robj,
     min_count: f64,
     max_count: Nullable<f64>,
@@ -483,7 +483,7 @@ fn rust_kbolt_count_filtered(
 }
 
 #[extendr]
-fn rust_kbolt_to_list(counter: Robj, min_count: f64, max_count: Nullable<f64>) -> Result<List> {
+fn rust_merkat_to_list(counter: Robj, min_count: f64, max_count: Nullable<f64>) -> Result<List> {
     let filter = parse_filter(min_count, max_count)?;
     let ptr = borrow_counter(&counter)?;
     let guard = ptr.0.try_borrow().map_err(r_err)?;
@@ -499,7 +499,7 @@ fn rust_kbolt_to_list(counter: Robj, min_count: f64, max_count: Nullable<f64>) -
 }
 
 #[extendr]
-fn rust_kbolt_write_tsv(
+fn rust_merkat_write_tsv(
     counter: Robj,
     path: &str,
     min_count: f64,
@@ -517,7 +517,7 @@ fn rust_kbolt_write_tsv(
 }
 
 #[extendr]
-fn rust_kbolt_write_binary(
+fn rust_merkat_write_binary(
     counter: Robj,
     path: &str,
     min_count: f64,
@@ -535,7 +535,7 @@ fn rust_kbolt_write_binary(
 }
 
 #[extendr]
-fn rust_kbolt_read_binary(path: &str) -> Result<Robj> {
+fn rust_merkat_read_binary(path: &str) -> Result<Robj> {
     let path = parse_path(path, "path")?;
     let file = File::open(&path).map_err(r_err)?;
     let counter =
@@ -544,7 +544,7 @@ fn rust_kbolt_read_binary(path: &str) -> Result<Robj> {
 }
 
 #[extendr]
-fn rust_kbolt_open_database(path: &str, threads: f64) -> Result<Robj> {
+fn rust_merkat_open_database(path: &str, threads: f64) -> Result<Robj> {
     let path = parse_path(path, "path")?;
     let threads = parse_usize_arg(threads, "threads", 1)?;
     let database = Database::open(&path).map_err(r_err)?.with_threads(threads);
@@ -557,7 +557,7 @@ fn rust_kbolt_open_database(path: &str, threads: f64) -> Result<Robj> {
 }
 
 #[extendr]
-fn rust_kbolt_database_histogram(db: Robj, all_counted: bool) -> Result<List> {
+fn rust_merkat_database_histogram(db: Robj, all_counted: bool) -> Result<List> {
     with_database(&db, |open| {
         let summary = open.database.summary();
         Ok(if all_counted {
@@ -569,7 +569,7 @@ fn rust_kbolt_database_histogram(db: Robj, all_counted: bool) -> Result<List> {
 }
 
 #[extendr]
-fn rust_kbolt_database_header(db: Robj) -> Result<List> {
+fn rust_merkat_database_header(db: Robj) -> Result<List> {
     with_database(&db, |open| {
         let database = &open.database;
         let k = i32::try_from(database.k()).map_err(|_| r_err("k exceeds R integer range"))?;
@@ -585,7 +585,7 @@ fn rust_kbolt_database_header(db: Robj) -> Result<List> {
 }
 
 #[extendr]
-fn rust_kbolt_database_counts_along(db: Robj, sequence: &str) -> Result<Doubles> {
+fn rust_merkat_database_counts_along(db: Robj, sequence: &str) -> Result<Doubles> {
     with_database(&db, |open| {
         let counts = open.database.counts_along(sequence.as_bytes()).map_err(r_err)?;
         Ok(Doubles::from_values(counts.into_iter().map(|count| count as f64)))
@@ -593,7 +593,7 @@ fn rust_kbolt_database_counts_along(db: Robj, sequence: &str) -> Result<Doubles>
 }
 
 #[extendr]
-fn rust_kbolt_database_read(db: Robj, n: f64) -> Result<List> {
+fn rust_merkat_database_read(db: Robj, n: f64) -> Result<List> {
     let n = parse_usize_arg(n, "n", 0)?;
     let entries = with_database(&db, |open| {
         let reader = match &mut open.reader {
@@ -621,7 +621,7 @@ fn rust_kbolt_database_read(db: Robj, n: f64) -> Result<List> {
 }
 
 #[extendr]
-fn rust_kbolt_database_rewind(db: Robj) -> Result<()> {
+fn rust_merkat_database_rewind(db: Robj) -> Result<()> {
     with_database(&db, |open| {
         open.reader = None;
         Ok(())
@@ -629,7 +629,7 @@ fn rust_kbolt_database_rewind(db: Robj) -> Result<()> {
 }
 
 #[extendr]
-fn rust_kbolt_database_write_tsv(
+fn rust_merkat_database_write_tsv(
     db: Robj,
     path: &str,
     min_count: f64,
@@ -652,51 +652,51 @@ fn rust_kbolt_database_write_tsv(
 }
 
 #[extendr]
-fn rust_kbolt_database_verify(db: Robj) -> Result<()> {
+fn rust_merkat_database_verify(db: Robj) -> Result<()> {
     with_database(&db, |open| open.database.verify().map_err(r_err))
 }
 
 #[extendr]
-fn rust_kbolt_database_is_open(db: Robj) -> Result<bool> {
+fn rust_merkat_database_is_open(db: Robj) -> Result<bool> {
     let guard = borrow_database(&db)?.0.try_borrow().map_err(r_err)?;
     Ok(guard.is_some())
 }
 
 #[extendr]
-fn rust_kbolt_database_close(db: Robj) -> Result<()> {
+fn rust_merkat_database_close(db: Robj) -> Result<()> {
     *borrow_database(&db)?.0.try_borrow_mut().map_err(r_err)? = None;
     Ok(())
 }
 
 extendr_module! {
-    mod kbolt;
-    fn rust_kbolt_counter;
-    fn rust_kbolt_k;
-    fn rust_kbolt_is_canonical;
-    fn rust_kbolt_len;
-    fn rust_kbolt_add_records;
-    fn rust_kbolt_add_files;
-    fn rust_kbolt_merge;
-    fn rust_kbolt_count_files;
-    fn rust_kbolt_count_records;
-    fn rust_kbolt_count_files_to_disk;
-    fn rust_kbolt_count_files_histogram;
-    fn rust_kbolt_get;
-    fn rust_kbolt_histogram;
-    fn rust_kbolt_top_k;
-    fn rust_kbolt_count_filtered;
-    fn rust_kbolt_to_list;
-    fn rust_kbolt_write_tsv;
-    fn rust_kbolt_write_binary;
-    fn rust_kbolt_read_binary;
-    fn rust_kbolt_open_database;
-    fn rust_kbolt_database_header;
-    fn rust_kbolt_database_histogram;
-    fn rust_kbolt_database_counts_along;
-    fn rust_kbolt_database_read;
-    fn rust_kbolt_database_rewind;
-    fn rust_kbolt_database_write_tsv;
-    fn rust_kbolt_database_verify;
-    fn rust_kbolt_database_is_open;
-    fn rust_kbolt_database_close;
+    mod merkat;
+    fn rust_merkat_counter;
+    fn rust_merkat_k;
+    fn rust_merkat_is_canonical;
+    fn rust_merkat_len;
+    fn rust_merkat_add_records;
+    fn rust_merkat_add_files;
+    fn rust_merkat_merge;
+    fn rust_merkat_count_files;
+    fn rust_merkat_count_records;
+    fn rust_merkat_count_files_to_disk;
+    fn rust_merkat_count_files_histogram;
+    fn rust_merkat_get;
+    fn rust_merkat_histogram;
+    fn rust_merkat_top_k;
+    fn rust_merkat_count_filtered;
+    fn rust_merkat_to_list;
+    fn rust_merkat_write_tsv;
+    fn rust_merkat_write_binary;
+    fn rust_merkat_read_binary;
+    fn rust_merkat_open_database;
+    fn rust_merkat_database_header;
+    fn rust_merkat_database_histogram;
+    fn rust_merkat_database_counts_along;
+    fn rust_merkat_database_read;
+    fn rust_merkat_database_rewind;
+    fn rust_merkat_database_write_tsv;
+    fn rust_merkat_database_verify;
+    fn rust_merkat_database_is_open;
+    fn rust_merkat_database_close;
 }

@@ -3,9 +3,9 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "kbolt"
+name = "merkat"
 version = "0.1.0"
-description = "Fast exact DNA k-mer counting for Python, backed by kbolt in Rust"
+description = "Fast exact DNA k-mer counting for Python, backed by merkat in Rust"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -31,4 +31,4 @@ dev = ["pytest>=8.0", "numpy>=1.24"]
 bindings = "pyo3"
 manifest-path = "Cargo.toml"
 python-source = "python"
-module-name = "kbolt._kbolt"
+module-name = "merkat._merkat"

@@ -47,74 +47,74 @@
   x
 }
 
-#' Create an empty kbolt k-mer counter
+#' Create an empty merkat k-mer counter
 #' @export
-kbolt_counter <- function(k, canonical = TRUE, capacity = 0) {
+merkat_counter <- function(k, canonical = TRUE, capacity = 0) {
   k <- .check_scalar_numeric(k, "k")
   canonical <- .check_scalar_logical(canonical, "canonical")
   capacity <- .check_scalar_numeric(capacity, "capacity")
-  .unwrap(.Call(wrap__rust_kbolt_counter, k, canonical, capacity))
+  .unwrap(.Call(wrap__rust_merkat_counter, k, canonical, capacity))
 }
 
 #' Get k-mer length of a counter
 #' @export
-kbolt_k <- function(counter) {
-  .unwrap(.Call(wrap__rust_kbolt_k, counter))
+merkat_k <- function(counter) {
+  .unwrap(.Call(wrap__rust_merkat_k, counter))
 }
 
 #' Check whether a counter combines reverse complements
 #' @export
-kbolt_is_canonical <- function(counter) {
-  .unwrap(.Call(wrap__rust_kbolt_is_canonical, counter))
+merkat_is_canonical <- function(counter) {
+  .unwrap(.Call(wrap__rust_merkat_is_canonical, counter))
 }
 
 #' Number of distinct k-mers in a counter (returned as numeric/double)
 #' @export
-kbolt_len <- function(counter) {
-  .unwrap(.Call(wrap__rust_kbolt_len, counter))
+merkat_len <- function(counter) {
+  .unwrap(.Call(wrap__rust_merkat_len, counter))
 }
 
 #' @export
-length.kbolt_counter <- function(x) {
-  kbolt_len(x)
+length.merkat_counter <- function(x) {
+  merkat_len(x)
 }
 
 #' @export
-print.kbolt_counter <- function(x, ...) {
+print.merkat_counter <- function(x, ...) {
   cat(sprintf(
-    "<kbolt_counter: k=%d, canonical=%s, distinct=%.0f>\n",
-    kbolt_k(x),
-    if (kbolt_is_canonical(x)) "TRUE" else "FALSE",
-    kbolt_len(x)
+    "<merkat_counter: k=%d, canonical=%s, distinct=%.0f>\n",
+    merkat_k(x),
+    if (merkat_is_canonical(x)) "TRUE" else "FALSE",
+    merkat_len(x)
   ))
   invisible(x)
 }
 
 #' Add DNA sequence records (character vector) into a counter
 #' @export
-kbolt_add_records <- function(counter, records) {
+merkat_add_records <- function(counter, records) {
   records <- .check_character_vec(records, "records")
-  .unwrap(.Call(wrap__rust_kbolt_add_records, counter, records))
+  .unwrap(.Call(wrap__rust_merkat_add_records, counter, records))
   invisible(counter)
 }
 
 #' Stream FASTA/FASTQ files (plain or gzipped) into a counter
 #' @export
-kbolt_add_files <- function(counter, paths) {
+merkat_add_files <- function(counter, paths) {
   paths <- path.expand(.check_character_vec(paths, "paths"))
-  .unwrap(.Call(wrap__rust_kbolt_add_files, counter, paths))
+  .unwrap(.Call(wrap__rust_merkat_add_files, counter, paths))
 }
 
 #' Merge counts from source into target (emptying source)
 #' @export
-kbolt_merge <- function(target, source) {
-  .unwrap(.Call(wrap__rust_kbolt_merge, target, source))
+merkat_merge <- function(target, source) {
+  .unwrap(.Call(wrap__rust_merkat_merge, target, source))
   invisible(target)
 }
 
 #' Count k-mers directly from FASTA/FASTQ files (plain or gzipped)
 #' @export
-kbolt_count_files <- function(
+merkat_count_files <- function(
   paths,
   k,
   canonical = TRUE,
@@ -128,12 +128,12 @@ kbolt_count_files <- function(
   threads <- .check_scalar_numeric(threads, "threads")
   readers <- .check_scalar_numeric(readers, "readers")
   capacity <- .check_scalar_numeric(capacity, "capacity")
-  .unwrap(.Call(wrap__rust_kbolt_count_files, paths, k, canonical, threads, readers, capacity))
+  .unwrap(.Call(wrap__rust_merkat_count_files, paths, k, canonical, threads, readers, capacity))
 }
 
 #' Count k-mers from a character vector of DNA sequences
 #' @export
-kbolt_count_records <- function(
+merkat_count_records <- function(
   records,
   k,
   canonical = TRUE,
@@ -145,12 +145,12 @@ kbolt_count_records <- function(
   canonical <- .check_scalar_logical(canonical, "canonical")
   threads <- .check_scalar_numeric(threads, "threads")
   capacity <- .check_scalar_numeric(capacity, "capacity")
-  .unwrap(.Call(wrap__rust_kbolt_count_records, records, k, canonical, threads, capacity))
+  .unwrap(.Call(wrap__rust_merkat_count_records, records, k, canonical, threads, capacity))
 }
 
 #' Count k-mers from files within a memory budget on disk (k <= 32)
 #' @export
-kbolt_count_files_to_disk <- function(
+merkat_count_files_to_disk <- function(
   paths,
   output,
   k,
@@ -183,7 +183,7 @@ kbolt_count_files_to_disk <- function(
     max_count <- .check_scalar_numeric(max_count, "max_count")
   }
   .unwrap(.Call(
-    wrap__rust_kbolt_count_files_to_disk,
+    wrap__rust_merkat_count_files_to_disk,
     paths,
     output,
     k,
@@ -201,7 +201,7 @@ kbolt_count_files_to_disk <- function(
 
 #' Compute the k-mer count spectrum of files within a memory budget (k <= 32)
 #' @export
-kbolt_count_files_histogram <- function(
+merkat_count_files_histogram <- function(
   paths,
   k,
   memory,
@@ -222,7 +222,7 @@ kbolt_count_files_histogram <- function(
     temp_dir <- path.expand(.check_scalar_string(temp_dir, "temp_dir"))
   }
   .as_df(.unwrap(.Call(
-    wrap__rust_kbolt_count_files_histogram,
+    wrap__rust_merkat_count_files_histogram,
     paths,
     k,
     memory,
@@ -235,47 +235,47 @@ kbolt_count_files_histogram <- function(
 
 #' Vectorized lookup of k-mer counts, in a counter or an open database
 #' @export
-kbolt_get <- function(counter, kmers) {
+merkat_get <- function(counter, kmers) {
   kmers <- .check_character_vec(kmers, "kmers")
-  .unwrap(.Call(wrap__rust_kbolt_get, counter, kmers))
+  .unwrap(.Call(wrap__rust_merkat_get, counter, kmers))
 }
 
 #' @export
-`[.kbolt_counter` <- function(x, i) {
-  kbolt_get(x, i)
+`[.merkat_counter` <- function(x, i) {
+  merkat_get(x, i)
 }
 
 #' Compute the k-mer count spectrum (histogram) as a data.frame
 #' @export
-kbolt_histogram <- function(counter) {
-  .as_df(.unwrap(.Call(wrap__rust_kbolt_histogram, counter)))
+merkat_histogram <- function(counter) {
+  .as_df(.unwrap(.Call(wrap__rust_merkat_histogram, counter)))
 }
 
 #' Return up to n most abundant k-mers as a data.frame
 #' @export
-kbolt_top_k <- function(counter, n = 20) {
+merkat_top_k <- function(counter, n = 20) {
   n <- .check_scalar_numeric(n, "n")
-  .as_df(.unwrap(.Call(wrap__rust_kbolt_top_k, counter, n)))
+  .as_df(.unwrap(.Call(wrap__rust_merkat_top_k, counter, n)))
 }
 
 #' Count distinct k-mers falling within [min_count, max_count]
 #' @export
-kbolt_count_filtered <- function(counter, min_count = 1, max_count = NULL) {
+merkat_count_filtered <- function(counter, min_count = 1, max_count = NULL) {
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
-  .unwrap(.Call(wrap__rust_kbolt_count_filtered, counter, min_count, max_count))
+  .unwrap(.Call(wrap__rust_merkat_count_filtered, counter, min_count, max_count))
 }
 
 #' Export k-mers and counts matching optional count bounds as a data.frame
 #' @export
-kbolt_to_data_frame <- function(counter, min_count = 1, max_count = NULL) {
+merkat_to_data_frame <- function(counter, min_count = 1, max_count = NULL) {
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
-  .as_df(.unwrap(.Call(wrap__rust_kbolt_to_list, counter, min_count, max_count)))
+  .as_df(.unwrap(.Call(wrap__rust_merkat_to_list, counter, min_count, max_count)))
 }
 
 #' @export
-as.data.frame.kbolt_counter <- function(
+as.data.frame.merkat_counter <- function(
   x,
   row.names = NULL,
   optional = FALSE,
@@ -283,7 +283,7 @@ as.data.frame.kbolt_counter <- function(
   min_count = 1,
   max_count = NULL
 ) {
-  df <- kbolt_to_data_frame(x, min_count = min_count, max_count = max_count)
+  df <- merkat_to_data_frame(x, min_count = min_count, max_count = max_count)
   if (!is.null(row.names)) {
     attr(df, "row.names") <- row.names
   }
@@ -292,129 +292,129 @@ as.data.frame.kbolt_counter <- function(
 
 #' Write headerless KMER<TAB>COUNT TSV file
 #' @export
-kbolt_write_tsv <- function(counter, path, min_count = 1, max_count = NULL) {
+merkat_write_tsv <- function(counter, path, min_count = 1, max_count = NULL) {
   path <- path.expand(.check_scalar_string(path, "path"))
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
-  .unwrap(.Call(wrap__rust_kbolt_write_tsv, counter, path, min_count, max_count))
+  .unwrap(.Call(wrap__rust_merkat_write_tsv, counter, path, min_count, max_count))
   invisible(path)
 }
 
-#' Write a .kbolt binary count database
+#' Write a .merkat binary count database
 #' @export
-kbolt_write_binary <- function(counter, path, min_count = 1, max_count = NULL) {
+merkat_write_binary <- function(counter, path, min_count = 1, max_count = NULL) {
   path <- path.expand(.check_scalar_string(path, "path"))
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
-  .unwrap(.Call(wrap__rust_kbolt_write_binary, counter, path, min_count, max_count))
+  .unwrap(.Call(wrap__rust_merkat_write_binary, counter, path, min_count, max_count))
   invisible(path)
 }
 
-#' Load a .kbolt binary database into memory
+#' Load a .merkat binary database into memory
 #' @export
-kbolt_read_binary <- function(path) {
+merkat_read_binary <- function(path) {
   path <- path.expand(.check_scalar_string(path, "path"))
-  .unwrap(.Call(wrap__rust_kbolt_read_binary, path))
+  .unwrap(.Call(wrap__rust_merkat_read_binary, path))
 }
 
-#' Open a .kbolt binary database to look k-mers up in
+#' Open a .merkat binary database to look k-mers up in
 #'
 #' The database is not loaded, so it may be larger than memory.
 #' @export
-kbolt_open_database <- function(path, threads = 1) {
+merkat_open_database <- function(path, threads = 1) {
   path <- path.expand(.check_scalar_string(path, "path"))
   threads <- .check_scalar_numeric(threads, "threads")
-  .unwrap(.Call(wrap__rust_kbolt_open_database, path, threads))
+  .unwrap(.Call(wrap__rust_merkat_open_database, path, threads))
 }
 
-#' What a kbolt_database holds: k, strands, and how many k-mers of which counts
+#' What a merkat_database holds: k, strands, and how many k-mers of which counts
 #' @export
-kbolt_database_header <- function(db) {
-  .unwrap(.Call(wrap__rust_kbolt_database_header, db))
+merkat_database_header <- function(db) {
+  .unwrap(.Call(wrap__rust_merkat_database_header, db))
 }
 
 #' The counts of all k-mers of a sequence, from its first on
 #'
 #' K-mers with other bases than A, C, G and T have a count of 0.
 #' @export
-kbolt_database_counts_along <- function(db, sequence) {
+merkat_database_counts_along <- function(db, sequence) {
   sequence <- .check_scalar_string(sequence, "sequence")
-  .unwrap(.Call(wrap__rust_kbolt_database_counts_along, db, sequence))
+  .unwrap(.Call(wrap__rust_merkat_database_counts_along, db, sequence))
 }
 
-#' The k-mer count spectrum a kbolt_database has stored, as a data.frame
+#' The k-mer count spectrum a merkat_database has stored, as a data.frame
 #'
 #' `all_counted` includes the k-mers that were counted but, by limits on their
 #' counts, left out of the database.
 #' @export
-kbolt_database_histogram <- function(db, all_counted = FALSE) {
+merkat_database_histogram <- function(db, all_counted = FALSE) {
   all_counted <- .check_scalar_logical(all_counted, "all_counted")
-  .as_df(.unwrap(.Call(wrap__rust_kbolt_database_histogram, db, all_counted)))
+  .as_df(.unwrap(.Call(wrap__rust_merkat_database_histogram, db, all_counted)))
 }
 
-#' Read the next n entries of a kbolt_database, or fewer at its end, as a
+#' Read the next n entries of a merkat_database, or fewer at its end, as a
 #' data.frame
 #' @export
-kbolt_database_read <- function(db, n = 100000) {
+merkat_database_read <- function(db, n = 100000) {
   n <- .check_scalar_numeric(n, "n")
-  .as_df(.unwrap(.Call(wrap__rust_kbolt_database_read, db, n)))
+  .as_df(.unwrap(.Call(wrap__rust_merkat_database_read, db, n)))
 }
 
-#' Have kbolt_database_read start from the first entry again
+#' Have merkat_database_read start from the first entry again
 #' @export
-kbolt_database_rewind <- function(db) {
-  .unwrap(.Call(wrap__rust_kbolt_database_rewind, db))
+merkat_database_rewind <- function(db) {
+  .unwrap(.Call(wrap__rust_merkat_database_rewind, db))
   invisible(db)
 }
 
-#' Write the k-mers of a kbolt_database within limits on their counts to a TSV
+#' Write the k-mers of a merkat_database within limits on their counts to a TSV
 #' file, in alphabetical order if `sorted`
 #' @export
-kbolt_database_write_tsv <- function(db, path, min_count = 1, max_count = NULL, sorted = FALSE) {
+merkat_database_write_tsv <- function(db, path, min_count = 1, max_count = NULL, sorted = FALSE) {
   path <- path.expand(.check_scalar_string(path, "path"))
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
   sorted <- .check_scalar_logical(sorted, "sorted")
-  .unwrap(.Call(wrap__rust_kbolt_database_write_tsv, db, path, min_count, max_count, sorted))
+  .unwrap(.Call(wrap__rust_merkat_database_write_tsv, db, path, min_count, max_count, sorted))
   invisible(path)
 }
 
-#' Verify the checksums of a kbolt_database, which takes reading all of it
+#' Verify the checksums of a merkat_database, which takes reading all of it
 #' @export
-kbolt_database_verify <- function(db) {
-  .unwrap(.Call(wrap__rust_kbolt_database_verify, db))
+merkat_database_verify <- function(db) {
+  .unwrap(.Call(wrap__rust_merkat_database_verify, db))
   invisible(db)
 }
 
-#' Close a kbolt_database
+#' Close a merkat_database
 #' @export
-kbolt_database_close <- function(db) {
-  .unwrap(.Call(wrap__rust_kbolt_database_close, db))
+merkat_database_close <- function(db) {
+  .unwrap(.Call(wrap__rust_merkat_database_close, db))
   invisible(NULL)
 }
 
 #' @export
-`[.kbolt_database` <- function(x, i) {
-  kbolt_get(x, i)
+`[.merkat_database` <- function(x, i) {
+  merkat_get(x, i)
 }
 
 #' @export
-length.kbolt_database <- function(x) {
-  kbolt_database_header(x)$entries
+length.merkat_database <- function(x) {
+  merkat_database_header(x)$entries
 }
 
 #' @export
-print.kbolt_database <- function(x, ...) {
-  if (.unwrap(.Call(wrap__rust_kbolt_database_is_open, x))) {
-    h <- kbolt_database_header(x)
+print.merkat_database <- function(x, ...) {
+  if (.unwrap(.Call(wrap__rust_merkat_database_is_open, x))) {
+    h <- merkat_database_header(x)
     cat(sprintf(
-      "<kbolt_database: k=%d, canonical=%s, entries=%.0f>\n",
+      "<merkat_database: k=%d, canonical=%s, entries=%.0f>\n",
       h$k,
       if (h$canonical) "TRUE" else "FALSE",
       h$entries
     ))
   } else {
-    cat("<kbolt_database: closed>\n")
+    cat("<merkat_database: closed>\n")
   }
   invisible(x)
 }

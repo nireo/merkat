@@ -9,7 +9,7 @@ use std::error::Error;
 use std::hint::black_box;
 use std::time::Instant;
 
-use kbolt::Database;
+use merkat::Database;
 
 fn nanoseconds(started: Instant, lookups: usize) -> f64 {
     started.elapsed().as_secs_f64() * 1e9 / lookups as f64

@@ -1,6 +1,6 @@
 """Fast exact DNA k-mer counting, backed by Rust."""
 
-from kbolt._kbolt import (
+from merkat._merkat import (
     Counter,
     Database,
     InputStats,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare kbolt with KMC and FastK on real sequencing reads.
+"""Compare merkat with KMC and FastK on real sequencing reads.
 
 The input is C. elegans run SRR065390 from the European Nucleotide Archive:
 two gzip-compressed FASTQ files, 67.6 million reads of 100 bases (6.76 Gbp),
@@ -15,19 +15,19 @@ Gbp, 16 GB compressed), with 8,185,470,424 distinct canonical 31-mers. They
 do not fit in the memory of a laptop, so give every tool a limit:
 
     python3 benches/reads.py --dataset na12878 --fetch
-    python3 benches/reads.py --dataset na12878 --memory 4 --tools kbolt kmc fastk --warmup 0
+    python3 benches/reads.py --dataset na12878 --memory 4 --tools merkat kmc fastk --warmup 0
 
 Every tool counts canonical 31-mers, keeps k-mers seen once, and writes its
-native table to target/compare/out. kbolt's and KMC's tables hold identical
+native table to target/compare/out. merkat's and KMC's tables hold identical
 counts (compared as complete count histograms). KMC and FastK flags are as in
-compare.py; kbolt's -t excludes its two input readers, so compare CPU time too.
+compare.py; merkat's -t excludes its two input readers, so compare CPU time too.
 
 --reads N counts only the first N reads of the first file, written once to
 target/compare/inputs as plain FASTQ, for quicker iteration.
 
---memory G [G ...] gives every tool the same memory limit in GiB (kbolt
---memory, KMC -m, FastK -M), which kbolt then counts on disk; 0 means each
-tool's default, where kbolt counts in memory. Compare peak RSS: the limits
+--memory G [G ...] gives every tool the same memory limit in GiB (merkat
+--memory, KMC -m, FastK -M), which merkat then counts on disk; 0 means each
+tool's default, where merkat counts in memory. Compare peak RSS: the limits
 are targets, and each tool interprets its own differently. --idle P waits for
 the CPU to be P% idle before every timed run, for machines with other jobs.
 """
@@ -75,7 +75,7 @@ DATASETS = {
     },
 }
 DATA = ENA = FILES = READ_BASES = READS = None
-TOOLS = ["kbolt", "kmc", "fastk"]
+TOOLS = ["merkat", "kmc", "fastk"]
 PART = 32 << 20
 
 
@@ -130,13 +130,13 @@ def subset(reads):
     return path
 
 
-def count_command(tool, inputs, name, threads, memory, kbolt, kmc):
+def count_command(tool, inputs, name, threads, memory, merkat, kmc):
     """`memory` is a limit in GiB, or 0 for the tool's default."""
     files = [str(path) for path in inputs]
-    if tool == "kbolt":
+    if tool == "merkat":
         limit = ["--memory", f"{memory}G", "--temp-dir", str(TMP)] if memory else []
-        return [kbolt, "count", "-k", "31", "-t", str(threads), "--format", "binary", "--timings",
-                *limit, *files, "-o", str(OUT / f"{name}.kbolt")]
+        return [merkat, "count", "-k", "31", "-t", str(threads), "--format", "binary", "--timings",
+                *limit, *files, "-o", str(OUT / f"{name}.merkat")]
     if tool == "kmc":
         listing = WORK / f"{name}.lst"
         listing.write_text("".join(f"{file}\n" for file in files))
@@ -156,9 +156,9 @@ def main():
     parser.add_argument("--dataset", default="celegans", choices=list(DATASETS))
     parser.add_argument("--fetch", action="store_true", help="download the reads and exit")
     parser.add_argument("--reads", type=positive, help="count only the first N reads of the first file")
-    parser.add_argument("--kbolt", type=Path, default=ROOT / "target/release/kbolt")
+    parser.add_argument("--merkat", type=Path, default=ROOT / "target/release/merkat")
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
-    parser.add_argument("--tools", nargs="+", default=["kbolt", "kmc"], choices=TOOLS)
+    parser.add_argument("--tools", nargs="+", default=["merkat", "kmc"], choices=TOOLS)
     parser.add_argument("--threads", nargs="+", type=positive, default=[8])
     parser.add_argument("--memory", nargs="+", type=nonnegative, default=[0], metavar="G",
                         help="memory limits in GiB to give every tool; 0 is its default")
@@ -186,9 +186,9 @@ def main():
         name, inputs, bases = f"{args.dataset}-{args.reads}", [subset(args.reads)], args.reads * READ_BASES
     else:
         name, inputs, bases = args.dataset, [DATA / file for file in FILES], READS * READ_BASES
-    kbolt, kmc = str(args.kbolt.resolve()), str(args.kmc.resolve())
+    merkat, kmc = str(args.merkat.resolve()), str(args.kmc.resolve())
     cases = [(f"{tool}/t{threads}" + (f"/m{memory}" if memory else ""),
-              count_command(tool, inputs, name, threads, memory, kbolt, kmc))
+              count_command(tool, inputs, name, threads, memory, merkat, kmc))
              for threads in args.threads for memory in args.memory for tool in args.tools]
     print(f"== {name} ({bases:,} bases)", flush=True)
     results = run_cases(cases, args.runs, args.warmup,
@@ -196,7 +196,7 @@ def main():
     report = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "platform": platform.platform(),
-        "kbolt": {"path": kbolt, "sha256": digest(kbolt),
+        "merkat": {"path": merkat, "sha256": digest(merkat),
                   "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()},
         "method": "warm cache; fresh processes; rotated rounds; native tables written to "
                   "target/compare/out; KMC -ci1 -cs4294967295 with disk bins; memory limits as "

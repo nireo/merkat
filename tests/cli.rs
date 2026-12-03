@@ -10,7 +10,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 
 fn run(args: &[&str], input: &[u8]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kbolt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_merkat"))
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -60,7 +60,7 @@ impl TempDir {
     fn new() -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "kbolt-test-{}-{}",
+            "merkat-test-{}-{}",
             std::process::id(),
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
@@ -127,7 +127,7 @@ fn huge_single_line_and_wrapped_fasta_preserve_chunk_windows() {
     for k in [1, 32, 33, 129] {
         let output = run(&["count", "-k", &k.to_string(), "--forward"], &input);
         let actual = table(&output);
-        let mut expected = kbolt::Counter::new(k, kbolt::StrandMode::Forward).unwrap();
+        let mut expected = merkat::Counter::new(k, merkat::StrandMode::Forward).unwrap();
         expected.add_record(&sequence).unwrap();
         expected.add_record(b"AC").unwrap();
         expected.add_record(b"GT").unwrap();
@@ -201,7 +201,7 @@ fn output_does_not_depend_on_the_number_of_threads() {
         for threads in ["1", "2", "8"] {
             let counted = run(&["count", "-k", k, "-t", threads, &input], b"");
             assert_eq!(table(&counted), table(&expected), "k={k} threads={threads}");
-            let path = temp.0.join(format!("{k}-{threads}.kbolt"));
+            let path = temp.0.join(format!("{k}-{threads}.merkat"));
             let path = path.to_str().unwrap();
             let args = ["count", "-k", k, "-t", threads, "--format", "binary", &input, "-o", path];
             assert!(run(&args, b"").status.success());
@@ -262,7 +262,7 @@ fn validates_arguments_and_missing_files() {
         vec!["count", "-k", "abc"],
         vec!["count"],
         vec!["count", "-k", "3", "-", "-"],
-        vec!["count", "-k", "3", "/nonexistent/kbolt-input.fa"],
+        vec!["count", "-k", "3", "/nonexistent/merkat-input.fa"],
     ] {
         let output = run(&args, b"");
         assert!(!output.status.success(), "{args:?}");
@@ -293,9 +293,9 @@ fn binary_output_and_streaming_dump_match_tsv_for_all_modes() {
                 "{}",
                 String::from_utf8_lossy(&binary.stderr)
             );
-            assert!(binary.stdout.starts_with(b"KBOLTDB\0"));
+            assert!(binary.stdout.starts_with(b"MERKATDB"));
             assert!(binary.stderr.is_empty());
-            let loaded = kbolt::Counter::read_binary(binary.stdout.as_slice()).unwrap();
+            let loaded = merkat::Counter::read_binary(binary.stdout.as_slice()).unwrap();
             assert_eq!(loaded.len(), expected.len());
             assert_eq!(table(&run(&["dump"], &binary.stdout)), expected);
         }
@@ -303,7 +303,7 @@ fn binary_output_and_streaming_dump_match_tsv_for_all_modes() {
     for input in [b"".as_slice(), b">empty\n", b">short\nAC\n", b">n\nNNNN\n"] {
         let binary = run(&["count", "-k", "31", "--format", "binary"], input);
         assert!(binary.status.success());
-        assert!(kbolt::Counter::read_binary(binary.stdout.as_slice()).unwrap().is_empty());
+        assert!(merkat::Counter::read_binary(binary.stdout.as_slice()).unwrap().is_empty());
         assert!(table(&run(&["dump", "-"], &binary.stdout)).is_empty());
     }
 }
@@ -311,7 +311,7 @@ fn binary_output_and_streaming_dump_match_tsv_for_all_modes() {
 #[test]
 fn writes_binary_file_and_exports_tsv_file() {
     let temp = TempDir::new();
-    let database = temp.0.join("counts.kbolt");
+    let database = temp.0.join("counts.merkat");
     let tsv = temp.0.join("counts.tsv");
     let output = run(
         &[
@@ -375,27 +375,27 @@ fn dump_rejects_invalid_databases_and_identifies_input() {
             assert!(!output.stderr.is_empty());
         }
         // A file is read in another way.
-        let file = temp.file("damaged.kbolt", &input);
+        let file = temp.file("damaged.merkat", &input);
         let output = run(&["dump", &file], b"");
         assert!(!output.status.success() && output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("damaged.kbolt"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("damaged.merkat"));
     }
     // Of a file, the end is looked at first, so that one that is incomplete
     // is refused before anything is written.
     let keep = temp.file("keep.tsv", b"keep me\n");
-    let short = temp.file("short.kbolt", &binary[..binary.len() - 1]);
+    let short = temp.file("short.merkat", &binary[..binary.len() - 1]);
     let output = run(&["dump", &short, "-o", &keep], b"");
     assert!(String::from_utf8_lossy(&output.stderr).contains("incomplete"));
     assert_eq!(fs::read(keep).unwrap(), b"keep me\n");
     let temp = TempDir::new();
-    let bad = temp.file("bad.kbolt", b"bad");
+    let bad = temp.file("bad.merkat", b"bad");
     let keep = temp.file("keep.tsv", b"keep me\n");
     let output = run(&["dump", &bad, "-o", &keep], b"");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bad.kbolt"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bad.merkat"));
     assert_eq!(fs::read(keep).unwrap(), b"keep me\n");
     assert!(
-        !run(&["dump", "/nonexistent/kbolt.db"], b"")
+        !run(&["dump", "/nonexistent/merkat.db"], b"")
             .status
             .success()
     );
@@ -419,7 +419,7 @@ fn count_and_dump_refuse_overwriting_inputs() {
         assert_eq!(fs::read(&input).unwrap(), b">x\nACGT\n");
     }
     let binary = run(&["count", "-k", "3", "--format", "binary"], b">x\nACGT\n").stdout;
-    let database = temp.file("counts.kbolt", &binary);
+    let database = temp.file("counts.merkat", &binary);
     assert!(
         !run(&["dump", &database, "-o", &database], b"")
             .status
@@ -538,7 +538,7 @@ fn concurrent_readers_preserve_counts_validation_and_final_progress_totals() {
             }
         }
     }
-    let keep = temp.file("keep.kbolt", b"preserve output");
+    let keep = temp.file("keep.merkat", b"preserve output");
     let mut corrupt = gzip(b">bad\nACGT\n");
     let crc = corrupt.len() - 8;
     corrupt[crc] ^= 1;
@@ -549,7 +549,7 @@ fn concurrent_readers_preserve_counts_validation_and_final_progress_totals() {
     #[cfg(unix)]
     let aliases = ["-", "/dev/stdin", "/dev/fd/0"];
     for alias in aliases {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_kbolt"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_merkat"))
             .args(["count", "-k", "31", "-t", "3", &corrupt, alias])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -575,7 +575,7 @@ fn concurrent_readers_preserve_counts_validation_and_final_progress_totals() {
         std::os::unix::fs::symlink("/dev/stdin", &alias).unwrap();
         for second in ["/dev/fd/0", alias.to_str().unwrap()] {
             let count = |threads| {
-                Command::new(env!("CARGO_BIN_EXE_kbolt"))
+                Command::new(env!("CARGO_BIN_EXE_merkat"))
                     .args(["count", "-k", "31", "-t", threads, "/dev/stdin", second])
                     .stdin(fs::File::open(&plain).unwrap())
                     .output()
@@ -584,7 +584,7 @@ fn concurrent_readers_preserve_counts_validation_and_final_progress_totals() {
             assert_eq!(table(&count("3")), table(&count("1")));
         }
     }
-    for bad in [corrupt.as_str(), "/nonexistent/kbolt-concurrent.fa"] {
+    for bad in [corrupt.as_str(), "/nonexistent/merkat-concurrent.fa"] {
         let output = run(
             &[
                 "count",
@@ -619,7 +619,7 @@ fn concurrent_readers_preserve_counts_validation_and_final_progress_totals() {
 
 #[test]
 fn gzip_input_errors_are_reported_while_the_pipe_stays_open() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kbolt"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_merkat"))
         .args(["count", "-k", "3"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -641,7 +641,7 @@ fn gzip_input_errors_are_reported_while_the_pipe_stays_open() {
         }
         if started.elapsed() > Duration::from_secs(20) {
             child.kill().unwrap();
-            panic!("kbolt did not report the error while its input stayed open");
+            panic!("merkat did not report the error while its input stayed open");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -686,7 +686,7 @@ fn sorted_output_is_alphabetical_in_memory_and_on_disk() {
     }
     reads.push(b'\n');
     let input = temp.file("reads.fa", &reads);
-    let database = temp.0.join("sorted.kbolt");
+    let database = temp.0.join("sorted.merkat");
     let database = database.to_str().unwrap();
     for k in ["1", "31", "32", "40", "129"] {
         for strand in [&[][..], &["--forward"]] {
@@ -748,7 +748,7 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
             assert!(!expected.is_empty());
             let disk = [&common[..], &["--memory", "64M", "--temp-dir", scratch]].concat();
             assert_eq!(table(&run(&disk, b"")), expected, "k={k}");
-            let database = temp.0.join("counts.kbolt");
+            let database = temp.0.join("counts.merkat");
             let binary = [
                 &disk[..],
                 &["--format", "binary", "-o", database.to_str().unwrap()],
@@ -778,9 +778,9 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
                 "-m",
                 "64M",
                 "--temp-dir",
-                "/nonexistent/kbolt",
+                "/nonexistent/merkat",
             ],
-            "/nonexistent/kbolt",
+            "/nonexistent/merkat",
         ),
     ] {
         let output = run(arguments, b">x\nACGTACGT\n");
@@ -829,7 +829,7 @@ fn histograms_are_the_same_from_every_source() {
     let temp = TempDir::new();
     let input = temp.file("reads.fa", &reads(300, 170));
     let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
-    let (database, file) = (path("counts.kbolt"), path("counts.hist"));
+    let (database, file) = (path("counts.merkat"), path("counts.hist"));
     for k in ["5", "21", "32", "40", "130"] {
         let counts = table(&run(&["count", "-k", k, &input], b""));
         let mut expected = BTreeMap::new();
@@ -899,7 +899,7 @@ fn histograms_are_the_same_from_every_source() {
 fn dump_filters_and_sorts_whatever_the_database_and_the_threads() {
     let temp = TempDir::new();
     let input = temp.file("reads.fa", &reads(400, 170));
-    let database = temp.0.join("counts.kbolt");
+    let database = temp.0.join("counts.merkat");
     let database = database.to_str().unwrap();
     for k in ["4", "21", "32", "40", "130"] {
         let counts = table(&run(&["count", "-k", k, &input], b""));
@@ -1037,7 +1037,7 @@ fn outputs_must_differ_and_not_be_inputs() {
 fn queries_find_kmers_without_loading_the_database() {
     let temp = TempDir::new();
     let input = temp.file("reads.fa", &reads(400, 170));
-    let database = temp.0.join("counts.kbolt");
+    let database = temp.0.join("counts.merkat");
     let database = database.to_str().unwrap();
     for k in ["4", "21", "32", "40", "130"] {
         let counts = table(&run(&["count", "-k", k, &input], b""));
@@ -1077,7 +1077,7 @@ fn queries_find_kmers_without_loading_the_database() {
         assert!(message.contains(&format!("line 2: {expects}")), "{message}");
         assert!(error(&["query", database, "-f", "/nonexistent"], b"").contains("/nonexistent"));
         assert!(error(&["query", "/nonexistent", &absent], b"").contains("/nonexistent"));
-        assert!(error(&["query", &input, &absent], b"").contains("expected a kbolt database"));
+        assert!(error(&["query", &input, &absent], b"").contains("expected a merkat database"));
         assert!(error(&["query", "-", &absent], b"").contains("in a file"));
         // Neither the database nor the list is written over.
         for path in [database, &list] {

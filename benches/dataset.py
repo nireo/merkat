@@ -85,7 +85,7 @@ def measure(command):
                 errors.seek(0)
                 message = errors.read().decode(errors="replace").strip()
                 raise RuntimeError(
-                    f"kbolt exited with {child.returncode}: {message}"
+                    f"merkat exited with {child.returncode}: {message}"
                 )
             errors.seek(0)
             diagnostic = errors.read().decode(errors="replace")
@@ -181,11 +181,11 @@ def main():
     else:
         print("Building release binary (outside measured runs)...", flush=True)
         subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--bin", "kbolt",
+            ["cargo", "build", "--release", "--locked", "--bin", "merkat",
              "--target-dir", str(ROOT / "target")],
             cwd=ROOT, check=True,
         )
-        binary = ROOT / "target/release/kbolt"
+        binary = ROOT / "target/release/merkat"
     executables = [(binary, "current")]
     if args.compare_binary:
         previous = args.compare_binary.expanduser().resolve()

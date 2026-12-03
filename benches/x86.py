@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Estimate how kbolt does on an x86 server CPU before Triton (for example on
+"""Estimate how merkat does on an x86 server CPU before Triton (for example on
 a Google Colab runtime): which instruction set to build for, how it scales
 with threads, and how far it is from KMC on the same machine.
 
@@ -12,7 +12,7 @@ Experiments (each one interleaves its cases over --rounds rounds):
   isa        builds for x86-64 (SSE2), x86-64-v3 (AVX2) and native (AVX-512
              where the CPU has it), on a plain FASTQ subset
   threads    1, 2, 4, ... workers with the native build, on the subset
-  kmc        kbolt and KMC on all reads, as benches/reads.py runs them;
+  kmc        merkat and KMC on all reads, as benches/reads.py runs them;
              needs KMC in target/compare/tools/kmc (or --kmc)
 
 Before timing, every build counts a small subset with --sorted and the
@@ -78,9 +78,9 @@ def build(name, rustflags, source=ROOT):
     target = BUILDS / name
     environment = dict(os.environ, RUSTFLAGS=rustflags, CARGO_TARGET_DIR=str(target))
     print(f"building {name} ({rustflags or 'default flags'})", flush=True)
-    subprocess.run(["cargo", "build", "--release", "--bin", "kbolt"], cwd=source,
+    subprocess.run(["cargo", "build", "--release", "--bin", "merkat"], cwd=source,
                    env=environment, check=True)
-    return target / "release/kbolt"
+    return target / "release/merkat"
 
 
 def subset(reads):
@@ -95,9 +95,9 @@ def subset(reads):
     return path
 
 
-def kbolt_command(binary, inputs, threads, extra=()):
+def merkat_command(binary, inputs, threads, extra=()):
     return [str(binary), "count", "-k", "31", "-t", str(threads), "--format", "binary",
-            "--timings", *extra, *map(str, inputs), "-o", str(OUT / "x86.kbolt")]
+            "--timings", *extra, *map(str, inputs), "-o", str(OUT / "x86.merkat")]
 
 
 def run(cases, rounds):
@@ -155,7 +155,7 @@ def check_outputs(builds, sample):
     print("\nchecking that all builds give identical output", flush=True)
     digests = {}
     for name, binary in builds.items():
-        out = OUT / f"check-{name}.kbolt"
+        out = OUT / f"check-{name}.merkat"
         command = [str(binary), "count", "-k", "31", "-t", "4", "--sorted", "--format", "binary",
                    str(sample), "-o", str(out)]
         completed = subprocess.run(command, capture_output=True, text=True)
@@ -179,7 +179,7 @@ def main():
     parser.add_argument("--reads", type=positive, default=10_000_000,
                         help="reads in the plain FASTQ subset (default: 10M, 1 Gbp)")
     parser.add_argument("--threads", type=positive,
-                        help="kbolt workers (default: CPUs minus one on the subset, minus two on "
+                        help="merkat workers (default: CPUs minus one on the subset, minus two on "
                              "all reads, which have two input files and so two readers)")
     parser.add_argument("--rounds", type=positive, default=3)
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
@@ -228,7 +228,7 @@ def main():
 
     if "isa" in args.experiments:
         print(f"\n== isa: {args.reads:,} reads, {subset_threads} workers", flush=True)
-        cases = [(name, kbolt_command(binary, [reads], subset_threads), {})
+        cases = [(name, merkat_command(binary, [reads], subset_threads), {})
                  for name, binary in builds.items()]
         results = run(cases, args.rounds)
         save("isa", results, {"threads": subset_threads})
@@ -237,7 +237,7 @@ def main():
     if "threads" in args.experiments:
         counts = sorted({1, *[2**i for i in range(1, 8) if 2**i < subset_threads], subset_threads})
         print(f"\n== threads: {args.reads:,} reads, workers {counts}", flush=True)
-        cases = [(f"t{threads}", kbolt_command(native, [reads], threads), {}) for threads in counts]
+        cases = [(f"t{threads}", merkat_command(native, [reads], threads), {}) for threads in counts]
         results = run(cases, args.rounds)
         save("threads", results)
         print_table("thread scaling", results)
@@ -253,10 +253,10 @@ def main():
             listing.write_text("".join(f"{path}\n" for path in full))
             kmc = [str(args.kmc.resolve()), "-k31", "-ci1", "-cs4294967295", "-fq",
                    f"-t{full_threads}", "-hp", f"@{listing}", str(OUT / "x86_kmc"), str(TMP)]
-            cases = [("kbolt", kbolt_command(native, full, full_threads), {}), ("kmc", kmc, {})]
+            cases = [("merkat", merkat_command(native, full, full_threads), {}), ("kmc", kmc, {})]
             results = run(cases, max(2, args.rounds - 1))
             save("kmc", results, {"threads": full_threads})
-            print_table("kbolt and KMC, all reads (6.76 Gbp, gzip)", results)
+            print_table("merkat and KMC, all reads (6.76 Gbp, gzip)", results)
 
     shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nSaved {args.output}")

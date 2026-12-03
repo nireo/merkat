@@ -1,4 +1,4 @@
-library(kbolt)
+library(merkat)
 
 assert_true <- function(cond, msg = "assertion failed") {
   if (!isTRUE(cond)) stop(msg, call. = FALSE)
@@ -87,15 +87,15 @@ for (k in c(1, 3, 31, 32, 33, 48, 64, 65, 97, 128, 129)) {
   for (canonical in c(TRUE, FALSE)) {
     expected <- ref_counts(records, k, canonical = canonical)
 
-    c <- kbolt_counter(k, canonical = canonical)
-    assert_equal(kbolt_k(c), as.integer(k))
-    assert_equal(kbolt_is_canonical(c), canonical)
+    c <- merkat_counter(k, canonical = canonical)
+    assert_equal(merkat_k(c), as.integer(k))
+    assert_equal(merkat_is_canonical(c), canonical)
     assert_equal(length(c), 0L)
-    assert_equal(kbolt_len(c), 0)
+    assert_equal(merkat_len(c), 0)
 
-    kbolt_add_records(c, records)
+    merkat_add_records(c, records)
     assert_equal(length(c), nrow(expected))
-    assert_equal(kbolt_len(c), as.double(nrow(expected)))
+    assert_equal(merkat_len(c), as.double(nrow(expected)))
 
     df <- sort_df(as.data.frame(c))
     assert_equal(df, expected, sprintf("k=%d canonical=%s", k, canonical))
@@ -104,7 +104,7 @@ for (k in c(1, 3, 31, 32, 33, 48, 64, 65, 97, 128, 129)) {
     sample_kmers <- head(expected$kmer, 20)
     sample_exp <- head(expected$count, 20)
     assert_equal(c[sample_kmers], sample_exp)
-    assert_equal(kbolt_get(c, tolower(sample_kmers)), sample_exp)
+    assert_equal(merkat_get(c, tolower(sample_kmers)), sample_exp)
 
     rc_kmers <- vapply(sample_kmers, revcomp, character(1), USE.NAMES = FALSE)
     if (canonical) {
@@ -126,21 +126,21 @@ recs_par <- rep(c(
 ), 20)
 exp_par <- ref_counts(recs_par, 31, canonical = TRUE)
 
-c1 <- kbolt_count_records(recs_par, k = 31, canonical = TRUE, threads = 1)
-c4 <- kbolt_count_records(recs_par, k = 31, canonical = TRUE, threads = 4)
+c1 <- merkat_count_records(recs_par, k = 31, canonical = TRUE, threads = 1)
+c4 <- merkat_count_records(recs_par, k = 31, canonical = TRUE, threads = 4)
 assert_equal(sort_df(as.data.frame(c1)), exp_par)
 assert_equal(sort_df(as.data.frame(c4)), exp_par)
 
-left <- kbolt_count_records(recs_par[1:5], k = 31)
-right <- kbolt_count_records(recs_par[6:length(recs_par)], k = 31)
-kbolt_merge(left, right)
+left <- merkat_count_records(recs_par[1:5], k = 31)
+right <- merkat_count_records(recs_par[6:length(recs_par)], k = 31)
+merkat_merge(left, right)
 assert_equal(sort_df(as.data.frame(left)), exp_par)
 assert_equal(length(right), 0L)
-assert_error(kbolt_merge(left, left), "itself")
+assert_error(merkat_merge(left, left), "itself")
 
-incompat <- kbolt_counter(31, canonical = FALSE)
-kbolt_add_records(incompat, paste(rep("A", 31), collapse = ""))
-assert_error(kbolt_merge(left, incompat))
+incompat <- merkat_counter(31, canonical = FALSE)
+merkat_add_records(incompat, paste(rep("A", 31), collapse = ""))
+assert_error(merkat_merge(left, incompat))
 assert_equal(length(incompat), 1L)
 
 # 3. Histogram, top_k, and filtered export
@@ -152,7 +152,7 @@ recs_h <- c(
 )
 
 for (k in c(3, 31, 45, 130)) {
-  c <- kbolt_count_records(recs_h, k = k, threads = 2)
+  c <- merkat_count_records(recs_h, k = k, threads = 2)
   ref <- ref_counts(recs_h, k)
 
   tab <- table(ref$count)
@@ -161,31 +161,31 @@ for (k in c(3, 31, 45, 130)) {
     frequency = as.numeric(tab),
     stringsAsFactors = FALSE
   )
-  assert_equal(kbolt_histogram(c), exp_hist, sprintf("hist k=%d", k))
+  assert_equal(merkat_histogram(c), exp_hist, sprintf("hist k=%d", k))
 
   ord <- order(-ref$count, ref$kmer)
   exp_top <- ref[ord, , drop = FALSE]
   rownames(exp_top) <- NULL
-  assert_equal(nrow(kbolt_top_k(c, 0)), 0L)
-  assert_equal(kbolt_top_k(c, 5), head(exp_top, 5))
-  assert_equal(kbolt_top_k(c, nrow(ref) + 10), exp_top)
+  assert_equal(nrow(merkat_top_k(c, 0)), 0L)
+  assert_equal(merkat_top_k(c, 5), head(exp_top, 5))
+  assert_equal(merkat_top_k(c, nrow(ref) + 10), exp_top)
 
   ref_ge5 <- ref[ref$count >= 5, , drop = FALSE]
   rownames(ref_ge5) <- NULL
-  assert_equal(kbolt_count_filtered(c, min_count = 5), as.double(nrow(ref_ge5)))
+  assert_equal(merkat_count_filtered(c, min_count = 5), as.double(nrow(ref_ge5)))
   assert_equal(sort_df(as.data.frame(c, min_count = 5)), ref_ge5)
 
   ref_mid <- ref[ref$count >= 2 & ref$count <= 10, , drop = FALSE]
   rownames(ref_mid) <- NULL
-  assert_equal(kbolt_count_filtered(c, min_count = 2, max_count = 10), as.double(nrow(ref_mid)))
-  assert_equal(sort_df(kbolt_to_data_frame(c, min_count = 2, max_count = 10)), ref_mid)
+  assert_equal(merkat_count_filtered(c, min_count = 2, max_count = 10), as.double(nrow(ref_mid)))
+  assert_equal(sort_df(merkat_to_data_frame(c, min_count = 2, max_count = 10)), ref_mid)
 
-  assert_equal(kbolt_count_filtered(c, min_count = 10, max_count = 2), 0)
+  assert_equal(merkat_count_filtered(c, min_count = 10, max_count = 2), 0)
   assert_equal(nrow(as.data.frame(c, min_count = 10, max_count = 2)), 0L)
 }
 
 # 4. File counting (FASTA + gzipped FASTQ), binary/TSV I/O, DatabaseReader, disk counting
-tmp <- tempfile("kbolt_r_test_")
+tmp <- tempfile("merkat_r_test_")
 dir.create(tmp)
 on.exit(unlink(tmp, recursive = TRUE), add = TRUE)
 
@@ -201,13 +201,13 @@ close(gz_con)
 
 exp_files <- ref_counts(c("ACGTACGTACGT", "TTTTGGGGCCCC", "acgtacgtacgt", "ACGTNNNNACGT"), 5)
 
-cf1 <- kbolt_count_files(c(fa, fq_gz), k = 5, threads = 1)
-cf4 <- kbolt_count_files(c(fa, fq_gz), k = 5, threads = 4, readers = 2)
+cf1 <- merkat_count_files(c(fa, fq_gz), k = 5, threads = 1)
+cf4 <- merkat_count_files(c(fa, fq_gz), k = 5, threads = 4, readers = 2)
 assert_equal(sort_df(as.data.frame(cf1)), exp_files)
 assert_equal(sort_df(as.data.frame(cf4)), exp_files)
 
-c_inc <- kbolt_counter(5)
-stats <- kbolt_add_files(c_inc, c(fa, fq_gz))
+c_inc <- merkat_counter(5)
+stats <- merkat_add_files(c_inc, c(fa, fq_gz))
 assert_equal(stats, c(records = 4, bases = 48))
 assert_equal(sort_df(as.data.frame(c_inc)), exp_files)
 
@@ -217,57 +217,57 @@ assert_true(grepl("k=5, canonical=TRUE", out_c))
 
 # TSV & binary I/O + filtering
 tsv_path <- file.path(tmp, "counts.tsv")
-bin_path <- file.path(tmp, "counts.kbolt")
-bin_filt <- file.path(tmp, "counts_ge2.kbolt")
+bin_path <- file.path(tmp, "counts.merkat")
+bin_filt <- file.path(tmp, "counts_ge2.merkat")
 dumped_tsv <- file.path(tmp, "dumped.tsv")
 
-kbolt_write_tsv(cf4, tsv_path)
+merkat_write_tsv(cf4, tsv_path)
 tsv_df <- read.table(tsv_path, sep = "\t", col.names = c("kmer", "count"), stringsAsFactors = FALSE)
 tsv_df$count <- as.numeric(tsv_df$count)
 assert_equal(sort_df(tsv_df), exp_files)
 
-kbolt_write_binary(cf4, bin_path)
-loaded <- kbolt_read_binary(bin_path)
+merkat_write_binary(cf4, bin_path)
+loaded <- merkat_read_binary(bin_path)
 assert_equal(sort_df(as.data.frame(loaded)), exp_files)
 
-kbolt_write_binary(cf4, bin_filt, min_count = 2)
-loaded_filt <- kbolt_read_binary(bin_filt)
+merkat_write_binary(cf4, bin_filt, min_count = 2)
+loaded_filt <- merkat_read_binary(bin_filt)
 exp_ge2 <- exp_files[exp_files$count >= 2, , drop = FALSE]
 rownames(exp_ge2) <- NULL
 assert_equal(sort_df(as.data.frame(loaded_filt)), exp_ge2)
 
 # Databases: lookups, chunked reads, export, closing, damage
-db <- kbolt_open_database(bin_path, threads = 2)
-h <- kbolt_database_header(db)
+db <- merkat_open_database(bin_path, threads = 2)
+h <- merkat_database_header(db)
 assert_equal(h$k, 5L)
 assert_true(h$canonical)
 assert_equal(h$entries, as.double(nrow(exp_files)))
 assert_equal(c(h$min_count, h$max_count), c(1, Inf))
 assert_equal(length(db), nrow(exp_files))
-assert_equal(capture.output(print(db)), sprintf("<kbolt_database: k=5, canonical=TRUE, entries=%d>", nrow(exp_files)))
+assert_equal(capture.output(print(db)), sprintf("<merkat_database: k=5, canonical=TRUE, entries=%d>", nrow(exp_files)))
 assert_equal(db[exp_files$kmer], exp_files$count)
-assert_equal(kbolt_get(db, tolower(exp_files$kmer)), exp_files$count)
+assert_equal(merkat_get(db, tolower(exp_files$kmer)), exp_files$count)
 rc_kmers <- vapply(exp_files$kmer, revcomp, character(1), USE.NAMES = FALSE)
 assert_equal(db[rc_kmers], exp_files$count)
 bad <- db[c("NNNNN", "", "ACGTAC", NA_character_)]
 assert_equal(bad[1:3], c(0, 0, 0))
 assert_true(is.na(bad[4]))
-assert_equal(kbolt_database_counts_along(db, "ACGTACGTNACGTA"), db[substring("ACGTACGTNACGTA", 1:10, 5:14)])
-assert_equal(kbolt_database_counts_along(db, "ACGT"), numeric(0))
-kbolt_database_verify(db)
+assert_equal(merkat_database_counts_along(db, "ACGTACGTNACGTA"), db[substring("ACGTACGTNACGTA", 1:10, 5:14)])
+assert_equal(merkat_database_counts_along(db, "ACGT"), numeric(0))
+merkat_database_verify(db)
 
 read_all <- function(db) {
   chunks <- list()
   repeat {
-    chunk <- kbolt_database_read(db, n = 3)
+    chunk <- merkat_database_read(db, n = 3)
     if (nrow(chunk) == 0L) break
     chunks[[length(chunks) + 1L]] <- chunk
   }
   do.call(rbind, chunks)
 }
 assert_equal(sort_df(read_all(db)), exp_files)
-assert_equal(nrow(kbolt_database_read(db)), 0L)
-kbolt_database_rewind(db)
+assert_equal(nrow(merkat_database_read(db)), 0L)
+merkat_database_rewind(db)
 assert_equal(sort_df(read_all(db)), exp_files)
 
 read_tsv <- function(path) {
@@ -275,52 +275,52 @@ read_tsv <- function(path) {
   df$count <- as.numeric(df$count)
   df
 }
-kbolt_database_write_tsv(db, dumped_tsv)
+merkat_database_write_tsv(db, dumped_tsv)
 assert_equal(sort_df(read_tsv(dumped_tsv)), exp_files)
-kbolt_database_write_tsv(db, dumped_tsv, min_count = 2, sorted = TRUE)
+merkat_database_write_tsv(db, dumped_tsv, min_count = 2, sorted = TRUE)
 assert_equal(read_tsv(dumped_tsv), exp_ge2)
-assert_error(kbolt_database_write_tsv(db, bin_path), "input")
+assert_error(merkat_database_write_tsv(db, bin_path), "input")
 
-kbolt_database_close(db)
-kbolt_database_close(db)
-assert_equal(capture.output(print(db)), "<kbolt_database: closed>")
+merkat_database_close(db)
+merkat_database_close(db)
+assert_equal(capture.output(print(db)), "<merkat_database: closed>")
 assert_error(db["ACGTA"], "closed")
-assert_error(kbolt_database_read(db), "closed")
-assert_error(kbolt_get(1, "ACGTA"), "kbolt_counter")
-assert_error(kbolt_open_database(bin_path, threads = 0))
+assert_error(merkat_database_read(db), "closed")
+assert_error(merkat_get(1, "ACGTA"), "merkat_counter")
+assert_error(merkat_open_database(bin_path, threads = 0))
 
 # All kinds of keys, and both strand modes
 for (k in c(1, 31, 32, 33, 64, 129)) {
   for (canonical in c(TRUE, FALSE)) {
-    counter <- kbolt_counter(k, canonical = canonical)
-    kbolt_add_records(counter, records)
-    path <- file.path(tmp, "keys.kbolt")
-    kbolt_write_binary(counter, path)
-    db <- kbolt_open_database(path)
+    counter <- merkat_counter(k, canonical = canonical)
+    merkat_add_records(counter, records)
+    path <- file.path(tmp, "keys.merkat")
+    merkat_write_binary(counter, path)
+    db <- merkat_open_database(path)
     kmers <- as.data.frame(counter)$kmer
     queries <- c(kmers, vapply(kmers, revcomp, character(1), USE.NAMES = FALSE))
     assert_equal(db[queries], counter[queries], sprintf("k=%d canonical=%s", k, canonical))
     seq <- records[1]
     n <- nchar(seq) - k + 1
-    assert_equal(kbolt_database_counts_along(db, seq), counter[substring(seq, seq_len(n), seq_len(n) + k - 1)])
-    kbolt_database_close(db)
+    assert_equal(merkat_database_counts_along(db, seq), counter[substring(seq, seq_len(n), seq_len(n) + k - 1)])
+    merkat_database_close(db)
   }
 }
 
 # A truncated or damaged database is refused, or found by verifying
-broken_path <- file.path(tmp, "broken.kbolt")
+broken_path <- file.path(tmp, "broken.merkat")
 raw_bytes <- readBin(bin_path, "raw", n = file.info(bin_path)$size)
 writeBin(raw_bytes[seq_len(length(raw_bytes) - 2L)], broken_path)
-assert_error(kbolt_open_database(broken_path))
+assert_error(merkat_open_database(broken_path))
 damaged <- raw_bytes
 damaged[71] <- xor(damaged[71], as.raw(1))
 writeBin(damaged, broken_path)
-assert_error(kbolt_database_verify(kbolt_open_database(broken_path)), "damaged")
+assert_error(merkat_database_verify(merkat_open_database(broken_path)), "damaged")
 
 # Disk-backed counting (binary & sorted TSV, string & numeric memory)
-disk_bin <- file.path(tmp, "disk.kbolt")
+disk_bin <- file.path(tmp, "disk.merkat")
 disk_tsv <- file.path(tmp, "disk_sorted.tsv")
-n_bin <- kbolt_count_files_to_disk(
+n_bin <- merkat_count_files_to_disk(
   c(fa, fq_gz),
   output = disk_bin,
   k = 5,
@@ -330,33 +330,33 @@ n_bin <- kbolt_count_files_to_disk(
   format = "binary"
 )
 assert_equal(n_bin, as.double(nrow(exp_files)))
-db_disk <- kbolt_open_database(disk_bin)
-assert_equal(sort_df(kbolt_database_read(db_disk, n = 100)), exp_files)
+db_disk <- merkat_open_database(disk_bin)
+assert_equal(sort_df(merkat_database_read(db_disk, n = 100)), exp_files)
 assert_equal(db_disk[exp_files$kmer], exp_files$count)
-kbolt_database_close(db_disk)
+merkat_database_close(db_disk)
 assert_error(
-  kbolt_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", sorted = TRUE),
+  merkat_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", sorted = TRUE),
   "not sorted"
 )
 
 # The spectrum, from the database and without one, and limits on counts.
 tab <- table(exp_files$count)
 rows <- data.frame(count = as.numeric(names(tab)), frequency = as.numeric(tab))
-db_hist <- kbolt_open_database(disk_bin)
-assert_equal(kbolt_database_histogram(db_hist), rows)
-kbolt_database_close(db_hist)
-assert_equal(kbolt_count_files_histogram(c(fa, fq_gz), k = 5, memory = "64M", threads = 2), rows)
-n_limited <- kbolt_count_files_to_disk(
+db_hist <- merkat_open_database(disk_bin)
+assert_equal(merkat_database_histogram(db_hist), rows)
+merkat_database_close(db_hist)
+assert_equal(merkat_count_files_histogram(c(fa, fq_gz), k = 5, memory = "64M", threads = 2), rows)
+n_limited <- merkat_count_files_to_disk(
   c(fa, fq_gz), output = disk_bin, k = 5, memory = "64M", min_count = 2, max_count = 3
 )
 assert_equal(n_limited, as.double(sum(exp_files$count >= 2 & exp_files$count <= 3)))
-db_hist <- kbolt_open_database(disk_bin)
-assert_equal(kbolt_database_histogram(db_hist, all_counted = TRUE), rows)
-limits <- kbolt_database_header(db_hist)
+db_hist <- merkat_open_database(disk_bin)
+assert_equal(merkat_database_histogram(db_hist, all_counted = TRUE), rows)
+limits <- merkat_database_header(db_hist)
 assert_equal(c(limits$min_count, limits$max_count), c(2, 3))
-kbolt_database_close(db_hist)
+merkat_database_close(db_hist)
 
-n_tsv <- kbolt_count_files_to_disk(
+n_tsv <- merkat_count_files_to_disk(
   c(fa, fq_gz),
   output = disk_tsv,
   k = 5,
@@ -374,26 +374,26 @@ assert_equal(disk_tsv_df, exp_files)
 # Guard against overwriting input file and missing parent directory
 orig_fa <- readLines(fa)
 assert_error(
-  kbolt_count_files_to_disk(fa, output = fa, k = 5, memory = "64M", format = "tsv"),
+  merkat_count_files_to_disk(fa, output = fa, k = 5, memory = "64M", format = "tsv"),
   "input"
 )
 assert_equal(readLines(fa), orig_fa)
 assert_error(
-  kbolt_count_files_to_disk(fa, output = file.path(tmp, "missing_dir", "out.kbolt"), k = 5, memory = "64M")
+  merkat_count_files_to_disk(fa, output = file.path(tmp, "missing_dir", "out.merkat"), k = 5, memory = "64M")
 )
 
 # 5. Argument validation & error handling
-assert_error(kbolt_counter(0))
-assert_error(kbolt_counter(-1))
-assert_error(kbolt_counter(3.5))
-assert_error(kbolt_count_files(fa, k = 5, threads = 0))
-assert_error(kbolt_count_files(fa, k = 5, threads = 1, readers = 0))
-assert_error(kbolt_count_files(fa, k = 5, threads = 2, readers = 0))
-assert_error(kbolt_count_files(c(fa, NA_character_), k = 5))
-assert_error(kbolt_count_files(file.path(tmp, "missing.fa"), k = 5))
-assert_error(kbolt_count_files_to_disk(fa, output = disk_bin, k = 33, memory = "64M"))
-assert_error(kbolt_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "1M"))
-assert_error(kbolt_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", readers = 0))
-assert_error(kbolt_get("not_a_counter", "ACG"))
+assert_error(merkat_counter(0))
+assert_error(merkat_counter(-1))
+assert_error(merkat_counter(3.5))
+assert_error(merkat_count_files(fa, k = 5, threads = 0))
+assert_error(merkat_count_files(fa, k = 5, threads = 1, readers = 0))
+assert_error(merkat_count_files(fa, k = 5, threads = 2, readers = 0))
+assert_error(merkat_count_files(c(fa, NA_character_), k = 5))
+assert_error(merkat_count_files(file.path(tmp, "missing.fa"), k = 5))
+assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 33, memory = "64M"))
+assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "1M"))
+assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", readers = 0))
+assert_error(merkat_get("not_a_counter", "ACG"))
 
-cat("All R kbolt tests passed!\n")
+cat("All R merkat tests passed!\n")

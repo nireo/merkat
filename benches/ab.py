@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compare builds of kbolt (or any commands) on the same work, fairly.
+"""Compare builds of merkat (or any commands) on the same work, fairly.
 
-    python3 benches/ab.py base=target/ab/base new=target/release/kbolt \\
+    python3 benches/ab.py base=target/ab/base new=target/release/merkat \\
         --case 'arabidopsis: count -k 31 -t 8 --format binary -o {out} genome.fna'
 
 Every round runs each build once on each case, in an order that rotates from

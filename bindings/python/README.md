@@ -1,15 +1,15 @@
-# kbolt (Python bindings)
+# merkat (Python bindings)
 
-Python bindings for [kbolt](https://github.com/nireo/kbolt), a fast exact DNA
+Python bindings for [merkat](https://github.com/nireo/merkat), a fast exact DNA
 k-mer counter written in Rust.
 
 ## Usage
 
 ```python
-import kbolt
+import merkat
 
 # Count directly from FASTA/FASTQ files (plain or gzipped) in parallel
-counts = kbolt.count_files(["R1.fastq.gz", "R2.fastq.gz"], k=31, threads=8)
+counts = merkat.count_files(["R1.fastq.gz", "R2.fastq.gz"], k=31, threads=8)
 
 # Fast lookups directly in Rust memory (no Python dict needed)
 print(len(counts))
@@ -25,14 +25,14 @@ keys, vals = counts.to_numpy(min_count=2)
 packed_keys, packed_vals = counts.to_numpy(min_count=2, packed=True)
 
 # Count huge datasets within a memory budget, then look k-mers up without loading them
-distinct = kbolt.count_files_to_disk(
+distinct = merkat.count_files_to_disk(
     ["R1.fastq.gz", "R2.fastq.gz"],
-    "counts.kbolt",
+    "counts.merkat",
     k=31,
     memory="2G",
     threads=8,
 )
-with kbolt.open_database("counts.kbolt", threads=8) as db:
+with merkat.open_database("counts.merkat", threads=8) as db:
     print(db["ACGTACGTACGTACGTACGTACGTACGTACG"])
     print(db.get_many(["ACGT...", "TGCA..."]))
     coverage = db.counts_along("ACGTACGT...")

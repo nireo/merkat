@@ -818,7 +818,7 @@ mod tests {
     fn file(bytes: &[u8]) -> File {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("kbolt-pargz-{}-{number}", std::process::id());
+        let name = format!("merkat-pargz-{}-{number}", std::process::id());
         let path = std::env::temp_dir().join(name);
         let mut file = File::options()
             .read(true)

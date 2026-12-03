@@ -1,6 +1,6 @@
-# kbolt
+# merkat
 
-kbolt counts k-mers in DNA: every substring of length k, and how often it
+merkat counts k-mers in DNA: every substring of length k, and how often it
 occurs. Counts are exact. It reads FASTA and FASTQ, gzipped or not, and works
 from the command line, Rust, Python and R.
 
@@ -15,27 +15,27 @@ runs.
 **Human reads** (NA12878, 28.8 Gbp, 8.19 billion distinct 31-mers), every tool
 limited to 4 GiB:
 
-![Wall time, CPU time and peak memory of kbolt, KMC and FastK counting 31-mers in 28.76 Gbp of human reads within 4 GiB of memory](docs/benchmark-human.png)
+![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 28.76 Gbp of human reads within 4 GiB of memory](docs/benchmark-human.png)
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
-| kbolt | **35.4 s** | 278 s | 3.3 GiB |
+| merkat | **35.4 s** | 278 s | 3.3 GiB |
 | KMC | 161.8 s | 811 s | 3.8 GiB |
 | FastK | 317.3 s | 1430 s | 5.9 GiB |
 
 **C. elegans reads** (SRR065390, 6.76 Gbp, 488 million distinct 31-mers):
 
-![Wall time, CPU time and peak memory of kbolt, KMC and FastK counting 31-mers in 6.76 Gbp of C. elegans reads](docs/benchmark.png)
+![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 6.76 Gbp of C. elegans reads](docs/benchmark.png)
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
-| kbolt | **7.1 s** | 55 s | 5.7 GiB |
+| merkat | **7.1 s** | 55 s | 5.7 GiB |
 | KMC | 33.6 s | 210 s | 11.0 GiB |
 | FastK | 44.1 s | 197 s | 9.9 GiB |
 
 **Small inputs**, wall time:
 
-| Input | Threads | kbolt | FastK | KMC | Jellyfish |
+| Input | Threads | merkat | FastK | KMC | Jellyfish |
 |---|---:|---:|---:|---:|---:|
 | Arabidopsis genome, 120 Mbp | 1 | **0.80 s** | 6.52 s | 4.12 s | 29.4 s |
 |  | 8 | **0.16 s** | 2.02 s | 1.60 s | 6.61 s |
@@ -45,10 +45,10 @@ limited to 4 GiB:
 |  | 8 | **0.09 s** | 0.81 s | 1.94 s | 2.42 s |
 
 **Looking k-mers up** in a database of 263 million 31-mers (C. elegans), half of
-them present. KMC loads the database first; kbolt opens it as it is, also if it
+them present. KMC loads the database first; merkat opens it as it is, also if it
 does not fit in memory.
 
-| | kbolt | KMC |
+| | merkat | KMC |
 |---|---:|---:|
 | Opening the database | **0.3 ms** | 193 ms |
 | One k-mer | **108 ns** | 247 ns |
@@ -66,22 +66,22 @@ memory.
 cargo install --path .
 
 # Count, as KMER<TAB>COUNT
-kbolt count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
+merkat count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
 
 # Within 4 GiB of memory
-kbolt count -k 31 --memory 4G reads.fastq.gz -o counts.tsv
+merkat count -k 31 --memory 4G reads.fastq.gz -o counts.tsv
 
 # To a compact database, and back to text
-kbolt count -k 31 --format binary reads.fastq.gz -o counts.kbolt
-kbolt dump --min-count 2 --sorted counts.kbolt > counts.tsv
+merkat count -k 31 --format binary reads.fastq.gz -o counts.merkat
+merkat dump --min-count 2 --sorted counts.merkat > counts.tsv
 
 # Look k-mers up in a database, which need not fit in memory
-kbolt query counts.kbolt ACGTACGTACGTACGTACGTACGTACGTACG
-kbolt query counts.kbolt -f kmers.txt > found.tsv
+merkat query counts.merkat ACGTACGTACGTACGTACGTACGTACGTACG
+merkat query counts.merkat -f kmers.txt > found.tsv
 
 # Histogram (k-mer spectrum), from reads or from a database
-kbolt count -k 21 --histogram reads.hist reads.fastq.gz
-kbolt histogram counts.kbolt > counts.hist
+merkat count -k 21 --histogram reads.hist reads.fastq.gz
+merkat histogram counts.merkat > counts.hist
 ```
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.
@@ -94,14 +94,14 @@ kbolt histogram counts.kbolt > counts.hist
 - All cores are used unless you set `-t`.
 - Memory is limited for k up to 32. Longer k-mers are counted in memory.
 
-See `kbolt <command> --help` for the rest.
+See `merkat <command> --help` for the rest.
 
 ## Rust
 
 ```rust
-use kbolt::{Counter, StrandMode};
+use merkat::{Counter, StrandMode};
 
-fn main() -> Result<(), kbolt::Error> {
+fn main() -> Result<(), merkat::Error> {
     let mut counter = Counter::new(3, StrandMode::Canonical)?;
     counter.add_record(b"ACGT")?;
     counter.add_record(b"acg")?;
@@ -116,10 +116,10 @@ fn main() -> Result<(), kbolt::Error> {
 A database is searched without loading it:
 
 ```rust
-use kbolt::Database;
+use merkat::Database;
 
 fn main() -> std::io::Result<()> {
-    let database = Database::open("counts.kbolt")?.with_threads(8);
+    let database = Database::open("counts.merkat")?.with_threads(8);
     let one = database.get(b"ACGTACGTACGTACGTACGTACGTACGTACG")?;
     let many = database.get_many(["ACGT...", "TGCA..."].map(str::as_bytes))?;
     let coverage = database.counts_along(b"ACGTACGT...")?; // every k-mer of a read
@@ -139,9 +139,9 @@ cd bindings/python && maturin develop --release
 ```
 
 ```python
-import kbolt
+import merkat
 
-counts = kbolt.count_files(["sample_R1.fastq.gz", "sample_R2.fastq.gz"], k=31, threads=8)
+counts = merkat.count_files(["sample_R1.fastq.gz", "sample_R2.fastq.gz"], k=31, threads=8)
 
 counts["ACGTACGTACGTACGTACGTACGTACGTACG"]
 spectrum = counts.histogram()
@@ -149,8 +149,8 @@ top20 = counts.top_k(20)
 keys, values = counts.to_numpy(min_count=2, packed=True)
 
 # Within a memory limit, to a database
-kbolt.count_files_to_disk("reads.fastq.gz", "counts.kbolt", k=31, memory="2G", threads=8)
-with kbolt.open_database("counts.kbolt", threads=8) as db:
+merkat.count_files_to_disk("reads.fastq.gz", "counts.merkat", k=31, memory="2G", threads=8)
+with merkat.open_database("counts.merkat", threads=8) as db:
     db["ACGTACGTACGTACGTACGTACGTACGTACG"]
     found = db.get_many(kmers)
     coverage = db.counts_along(read)
@@ -165,22 +165,22 @@ R CMD INSTALL bindings/r
 ```
 
 ```r
-library(kbolt)
+library(merkat)
 
-counts <- kbolt_count_files(c("sample_R1.fastq.gz", "sample_R2.fastq.gz"), k = 31, threads = 8)
+counts <- merkat_count_files(c("sample_R1.fastq.gz", "sample_R2.fastq.gz"), k = 31, threads = 8)
 
 counts["ACGTACGTACGTACGTACGTACGTACGTACG"]
-spectrum <- kbolt_histogram(counts)
-top20 <- kbolt_top_k(counts, 20)
+spectrum <- merkat_histogram(counts)
+top20 <- merkat_top_k(counts, 20)
 df <- as.data.frame(counts, min_count = 2)
 
 # Within a memory limit, to a database
-kbolt_count_files_to_disk("reads.fastq.gz", output = "counts.kbolt", k = 31, memory = "2G", threads = 8)
-db <- kbolt_open_database("counts.kbolt", threads = 8)
+merkat_count_files_to_disk("reads.fastq.gz", output = "counts.merkat", k = 31, memory = "2G", threads = 8)
+db <- merkat_open_database("counts.merkat", threads = 8)
 db[c("ACGTACGTACGTACGTACGTACGTACGTACG")]
-coverage <- kbolt_database_counts_along(db, read)
-chunk <- kbolt_database_read(db, n = 100000)
-kbolt_database_close(db)
+coverage <- merkat_database_counts_along(db, read)
+chunk <- merkat_database_read(db, n = 100000)
+merkat_database_close(db)
 ```
 
 ## Development

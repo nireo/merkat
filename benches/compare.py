@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Compare kbolt with Jellyfish, FastK and KMC on identical exact-counting work.
+"""Compare merkat with Jellyfish, FastK and KMC on identical exact-counting work.
 
 All tools count canonical 31-mers, keep k-mers seen once, and report exact
-counts; their dumped tables were checked against kbolt before timing (full
+counts; their dumped tables were checked against merkat before timing (full
 sorted diffs for E. coli and the sampled reads, distinct/total counts and the
 complete count histogram for Arabidopsis).
 
 Two stages are timed separately:
   count  input -> each tool's native table, written to target/compare/out
   dump   native table -> tab-separated text on /dev/null (single-threaded)
-kbolt can also write text directly while counting ("count-tsv").
+merkat can also write text directly while counting ("count-tsv").
 
 Jellyfish needs its hash size up front; it gets twice the true distinct count
 (rounded up to a power of two internally), which favours it. It cannot read
@@ -22,7 +22,7 @@ https://github.com/refresh-bio/KMC/releases into target/compare/tools/kmc (or
 pass --kmc). It runs with -ci1 and -cs4294967295, because by default it drops
 k-mers seen once and caps counts at 255, and with its default 12 GB memory
 limit and disk bins under target/compare/tmp. Its -t is the total thread
-count, while kbolt's -t excludes its input reader, so compare CPU time too.
+count, while merkat's -t excludes its input reader, so compare CPU time too.
 """
 
 import argparse
@@ -55,7 +55,7 @@ DATASETS = {
 }
 
 
-TOOLS = ["kbolt", "kbolt-tsv", "jellyfish", "fastk", "kmc"]
+TOOLS = ["merkat", "merkat-tsv", "jellyfish", "fastk", "kmc"]
 
 
 def digest(path):
@@ -74,14 +74,14 @@ def bases(name):
     return SOURCES["sampled.fq"].stat().st_size // 307 * 150
 
 
-def count_command(tool, name, threads, kbolt, kmc):
+def count_command(tool, name, threads, merkat, kmc):
     file, size = DATASETS[name]
     source = str(INPUTS / file)
-    if tool == "kbolt":
-        return [kbolt, "count", "-k", "31", "-t", str(threads), "--format", "binary",
-                source, "-o", str(OUT / f"{name}.kbolt")]
-    if tool == "kbolt-tsv":
-        return [kbolt, "count", "-k", "31", "-t", str(threads), source, "-o", "/dev/null"]
+    if tool == "merkat":
+        return [merkat, "count", "-k", "31", "-t", str(threads), "--format", "binary",
+                source, "-o", str(OUT / f"{name}.merkat")]
+    if tool == "merkat-tsv":
+        return [merkat, "count", "-k", "31", "-t", str(threads), source, "-o", "/dev/null"]
     if tool == "jellyfish":
         command = ["jellyfish", "count", "-m", "31", "-s", size, "-t", str(threads), "-C",
                    "-o", str(OUT / f"{name}.jf")]
@@ -100,9 +100,9 @@ def count_command(tool, name, threads, kbolt, kmc):
     raise ValueError(tool)
 
 
-def dump_command(tool, name, kbolt, kmc):
-    if tool == "kbolt":
-        return [kbolt, "dump", str(OUT / f"{name}.kbolt")]
+def dump_command(tool, name, merkat, kmc):
+    if tool == "merkat":
+        return [merkat, "dump", str(OUT / f"{name}.merkat")]
     if tool == "jellyfish":
         return ["jellyfish", "dump", "-c", "-t", str(OUT / f"{name}.jf")]
     if tool == "fastk":
@@ -144,7 +144,7 @@ def run_cases(cases, rounds, warmup, before=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--kbolt", type=Path, default=ROOT / "target/release/kbolt")
+    parser.add_argument("--merkat", type=Path, default=ROOT / "target/release/merkat")
     parser.add_argument("--datasets", nargs="+", default=list(DATASETS), choices=list(DATASETS))
     parser.add_argument("--threads", nargs="+", type=positive, default=[1, 4, 8])
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
@@ -154,10 +154,10 @@ def main():
     parser.add_argument("--output", type=Path, default=WORK / "results.json")
     args = parser.parse_args()
     setup()
-    kbolt = str(args.kbolt.resolve())
+    merkat = str(args.merkat.resolve())
     kmc = str(args.kmc.resolve())
     versions = {
-        "kbolt": {"path": kbolt, "sha256": digest(kbolt),
+        "merkat": {"path": merkat, "sha256": digest(merkat),
                   "git": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()},
     }
     if "jellyfish" in args.tools:
@@ -181,15 +181,15 @@ def main():
     for name in args.datasets:
         size = bases(name)
         print(f"== {name} ({size:,} bases)", flush=True)
-        cases = [(f"{tool}/t{threads}", count_command(tool, name, threads, kbolt, kmc))
+        cases = [(f"{tool}/t{threads}", count_command(tool, name, threads, merkat, kmc))
                  for threads in args.threads for tool in args.tools]
         results = run_cases(cases, args.runs, args.warmup)
         report["count"][name] = {
             label: {"command": command, "runs": results[label], "summary": summarize(results[label], size)}
             for label, command in cases
         }
-        dumps = [(tool, dump_command(tool, name, kbolt, kmc))
-                 for tool in args.tools if tool != "kbolt-tsv"]
+        dumps = [(tool, dump_command(tool, name, merkat, kmc))
+                 for tool in args.tools if tool != "merkat-tsv"]
         results = run_cases(dumps, args.runs, args.warmup)
         report["dump"][name] = {
             tool: {"command": command, "runs": results[tool], "summary": summarize(results[tool], size)}
