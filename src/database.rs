@@ -119,7 +119,7 @@ mod write;
 
 pub use read::DatabaseReader;
 pub(crate) use read::{Decoded, Section, Sections};
-pub(crate) use write::{DatabaseWriter, Group, SectionWriter};
+pub(crate) use write::{DatabaseWriter, Group, SectionWriter, bin_bits};
 
 const MAGIC: &[u8; 8] = b"MERKATDB";
 const END_MAGIC: &[u8; 8] = b"MRKT_END";

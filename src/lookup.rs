@@ -299,6 +299,42 @@ impl Database {
         self.source.file()
     }
 
+    /// How many groups a bin has: one for every pass it was counted in, or
+    /// none if it has no records.
+    pub(crate) fn passes(&self, bin: u32) -> u32 {
+        self.bins[bin as usize].passes
+    }
+
+    /// Where the records of a group of a bin are: the bits of values of each
+    /// of its blocks, its first section, and where its directory is; `None`
+    /// if it has no records.
+    pub(crate) fn group(&self, bin: u32, pass: u32) -> Option<(u32, usize, usize)> {
+        let bin = self.bins[bin as usize];
+        let group = match bin.passes {
+            1 => bin.only,
+            _ => self.groups[(bin.first + pass) as usize],
+        };
+        (group.directory != 0).then_some((group.shift, group.first_section, group.directory))
+    }
+
+    /// Where the contents of a section are, and their length: zero if it has
+    /// no records.
+    pub(crate) fn section(&self, index: usize) -> (u64, u32) {
+        self.sections[index]
+    }
+
+    /// What the directory at `directory` says of a block: where it ends in its
+    /// section, in units of eight bytes.
+    pub(crate) fn block_end(&self, directory: usize, block: u64) -> io::Result<u32> {
+        // (Every entry was found to be in the file when it was opened.)
+        let at = usize::try_from(block)
+            .ok()
+            .and_then(|block| directory.checked_add(block.checked_mul(4)?))
+            .and_then(|at| self.map.get(at..at.checked_add(4)?))
+            .ok_or_else(damaged)?;
+        Ok(u32::from_le_bytes(at.try_into().unwrap()) & 0xffff)
+    }
+
     /// A reader of all its k-mers, in no particular order.
     pub fn reader(&self) -> io::Result<DatabaseReader<BufReader<Positioned<File>>>> {
         let file = Positioned::new(self.file().try_clone()?);

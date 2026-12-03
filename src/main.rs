@@ -11,7 +11,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
-    CountFilter, Database, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput, StrandMode,
+    CountFilter, Database, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput,
+    SetOperation, StrandMode,
 };
 use output::OutputFile;
 
@@ -38,6 +39,9 @@ enum Command {
     Query(QueryArgs),
     /// Write how many k-mers of a merkat database were seen how many times
     Histogram(HistogramArgs),
+    /// Make a database of the union, intersection or difference of others,
+    /// which are read through once and not loaded
+    Ops(OpsArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -207,6 +211,40 @@ struct HistogramArgs {
     full: bool,
 }
 
+#[derive(Args)]
+#[command(after_help = "Examples:
+  merkat ops 'a * b' a=x.merkat b=y.merkat -o both.merkat
+  merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=z.merkat -o out.merkat
+  merkat ops 'a +[max] b' a=x.merkat b=y.merkat --histogram -")]
+struct OpsArgs {
+    /// What to make of the databases, by their names. 'a + b' has the k-mers
+    /// of either, 'a * b' those of both, 'a - b' those of a that b does not
+    /// have, and 'a ~ b' those of a with the counts in b subtracted, if more
+    /// is left. '*' goes first, the others from left to right, and parentheses
+    /// group. After '+' or '*', a rule in brackets says how the count of a
+    /// k-mer of both sides is made: sum (the default of '+'), min (that of
+    /// '*'), max, left, right, or for '*' also diff, the left less the right,
+    /// if more is left; '+[max]', for instance
+    expression: String,
+    /// Databases, each as NAME=FILE
+    #[arg(value_name = "NAME=FILE", required = true)]
+    databases: Vec<String>,
+    /// Output database; '-' means stdout
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    #[command(flatten)]
+    filter: FilterArgs,
+    /// Write how many k-mers of the result have which count to this file
+    /// ('-' means stdout), of all of them, including those that the limits on
+    /// counts leave out
+    #[arg(long, value_name = "FILE")]
+    histogram: Option<PathBuf>,
+    /// Threads [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
+}
+
 fn all_cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -287,6 +325,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Dump(args) => dump(args),
         Command::Query(args) => query(args),
         Command::Histogram(args) => histogram(args),
+        Command::Ops(args) => ops(args),
     }
 }
 
@@ -463,6 +502,53 @@ fn histogram(args: HistogramArgs) -> io::Result<()> {
         histogram.filtered(filter)
     };
     write_histogram(&histogram.filtered(rows), args.full.then_some(rows), &args.output)
+}
+
+fn ops(args: OpsArgs) -> io::Result<()> {
+    if args.output.is_none() && args.histogram.is_none() {
+        return Err(io::Error::other("nothing to write: give --output or --histogram"));
+    }
+    let mut named: Vec<(&str, PathBuf)> = Vec::with_capacity(args.databases.len());
+    for given in &args.databases {
+        let Some((name, path)) = given.split_once('=') else {
+            return Err(io::Error::other(format!("expected NAME=FILE, not '{given}'")));
+        };
+        if named.iter().any(|(other, _)| *other == name) {
+            return Err(io::Error::other(format!("'{name}' is given twice")));
+        }
+        named.push((name, PathBuf::from(path)));
+    }
+    let paths: Vec<PathBuf> = named.iter().map(|(_, path)| path.clone()).collect();
+    let outputs = [&args.output, &args.histogram];
+    let outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
+    check_outputs(&paths, &outputs)?;
+    let mut operation = SetOperation::parse(&args.expression)?
+        .threads(args.threads)
+        .filter(args.filter.filter());
+    let mut databases = Vec::with_capacity(named.len());
+    for (_, path) in &named {
+        let Source::File(file) = open(path)? else {
+            let error = io::Error::other("databases are read in any order, so must be files");
+            return Err(about(path)(error));
+        };
+        databases.push(Database::of_file(file).map_err(about(path))?);
+    }
+    for ((name, _), database) in named.iter().zip(&databases) {
+        operation = operation.input(name, database)?;
+    }
+    let summary = match &args.output {
+        Some(output) => {
+            let mut writer = LazyOutput::new(output);
+            let summary = operation.write_binary(&mut writer)?;
+            writer.flush()?;
+            summary
+        }
+        None => operation.summary()?,
+    };
+    if let Some(path) = &args.histogram {
+        write_histogram(&summary.histogram, None, path)?;
+    }
+    Ok(())
 }
 
 fn write_histogram(
