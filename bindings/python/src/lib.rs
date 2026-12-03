@@ -1557,7 +1557,7 @@ fn ops(
         return Err(map_error(merkat::Error::InvalidThreads));
     }
     let mut operation = SetOperation::parse(expression)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?
+        .map_err(map_io_error)?
         .threads(threads)
         .filter(make_filter(min_count, max_count));
     let mut named: Vec<(String, Arc<Database>)> = Vec::with_capacity(databases.len());
@@ -1584,9 +1584,7 @@ fn ops(
         check_output_path(&paths, output)?;
     }
     for (name, database) in &named {
-        operation = operation
-            .input(name, database)
-            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        operation = operation.input(name, database).map_err(map_io_error)?;
     }
     let result = py.detach(|| -> std::io::Result<_> {
         let summary = match &output {
@@ -1601,10 +1599,7 @@ fn ops(
         };
         Ok(summary.histogram.rows().to_vec())
     });
-    result.map_err(|error| match error.kind() {
-        std::io::ErrorKind::InvalidInput => PyValueError::new_err(error.to_string()),
-        _ => map_io_error(error),
-    })
+    result.map_err(map_io_error)
 }
 
 #[pymodule]

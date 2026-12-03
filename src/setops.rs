@@ -19,22 +19,24 @@
 //! range, and those of a bin counted in several passes, are sorted together:
 //! they are of k <= 32, whose values are their keys.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hint::select_unpredictable;
 use std::io::{self, Write};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use crate::block::{Block, SLACK, TARGET_RECORDS, mask};
 use crate::database::{
     Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, Kind, PART_HEADER, PartHeader,
-    Positioned, SectionWriter, Summary, bin_bits, invalid,
+    Positioned, Records, SectionWriter, Summary, damaged, invalid, value_bin_bits,
 };
-use crate::histogram::Tallies;
-use crate::sink::{Output, write_ordered_ahead};
+use crate::histogram::Tally;
+use crate::lookup;
+use crate::sink::{Output, write_ordered_sized};
 use crate::sortcount::sort_updates;
 use crate::superkmer::BINS;
-use crate::{CountFilter, Database, PACKED_PARTITION_BITS, table};
+use crate::{CountFilter, Database};
 
 /// Records of all inputs together that a range of values is made to have.
 const SLICE_RECORDS: u64 = 1 << 16;
@@ -44,16 +46,9 @@ const SPAN_RECORDS: u64 = 64;
 /// Blocks that each bin by minimizer should have in a bin of the result, at
 /// least, where the result is by values.
 const MINIMIZER_BLOCKS: u64 = 4;
-/// Chunks of output that each thread may make ahead of the one that is
-/// written, at most.
-const MOST_AHEAD: u64 = 32;
 /// Bytes after a section that the system is asked to read on, where more
 /// sections are wanted: reads of single sections leave a disk idle.
 const READ_AHEAD: u64 = 4 << 20;
-
-fn damaged() -> io::Error {
-    invalid("damaged database")
-}
 
 /// What an operator makes of the k-mers of its two sides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,15 +102,6 @@ enum Rule {
 }
 
 impl Rule {
-    const ALL: [Self; 6] = [
-        Self::Sum,
-        Self::Min,
-        Self::Max,
-        Self::Left,
-        Self::Right,
-        Self::Diff,
-    ];
-
     fn name(self) -> &'static str {
         match self {
             Self::Sum => "sum",
@@ -247,8 +233,7 @@ impl Parser<'_> {
         if rules.len() == 1 {
             return Err(self.error(format!("'{op}' takes no rule")));
         }
-        let rule = Rule::ALL.into_iter().find(|rule| rule.name() == name);
-        let Some(rule) = rule.filter(|rule| rules.contains(rule)) else {
+        let Some(&rule) = rules.iter().find(|rule| rule.name() == name) else {
             let names: Vec<_> = rules.iter().map(|rule| rule.name()).collect();
             let expected = names.join(", ");
             return Err(self.error(format!(
@@ -278,87 +263,33 @@ fn flatten(node: Node) -> Node {
     Node::Apply(op, rule, flat)
 }
 
-/// Records of which the keys ascend.
-#[derive(Default)]
-struct Records {
-    values: Vec<u64>,
-    counts: Vec<u64>,
-    /// What every key has beside its value, the same number of bytes each.
-    extra: Vec<u8>,
-}
-
-impl Records {
-    fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    fn clear(&mut self) {
-        self.values.clear();
-        self.counts.clear();
-        self.extra.clear();
-    }
-
-    fn append(&mut self, values: &[u64], counts: &[u64], extra: &[u8]) {
-        self.values.extend_from_slice(values);
-        self.counts.extend_from_slice(counts);
-        self.extra.extend_from_slice(extra);
-    }
-
-    /// Add the record of `from` at `index`, with that count.
-    #[inline(always)]
-    fn push(&mut self, from: &Self, index: usize, size: usize, count: u64) {
-        self.values.push(from.values[index]);
-        self.counts.push(count);
-        self.extra
-            .extend_from_slice(&from.extra[index * size..][..size]);
-    }
-}
-
-/// In what order keys with equal values are: none are, for k <= 32; by the
-/// rest of the key as a little-endian number, for k <= 128; by its bytes, for
-/// longer k.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Order {
-    Value,
-    Wide,
-    Whole,
-}
-
-impl Order {
-    fn of(header: &DatabaseHeader) -> Self {
-        match header.keys() {
-            Keys::Packed => Self::Value,
-            Keys::Wide => Self::Wide,
-            Keys::Whole => Self::Whole,
+/// How two keys compare: by their values, and then by what keys have beside
+/// them, as a little-endian number for k <= 128, and by its bytes for longer k.
+#[inline(always)]
+fn compare(keys: Keys, size: usize, a: &Records, i: usize, b: &Records, j: usize) -> Ordering {
+    a.values[i].cmp(&b.values[j]).then_with(|| {
+        let (x, y) = (&a.extra[i * size..][..size], &b.extra[j * size..][..size]);
+        match keys {
+            Keys::Packed => Ordering::Equal,
+            Keys::Wide => x.iter().rev().cmp(y.iter().rev()),
+            Keys::Whole => x.cmp(y),
         }
-    }
-
-    #[inline(always)]
-    fn compare(self, size: usize, a: &Records, i: usize, b: &Records, j: usize) -> Ordering {
-        a.values[i].cmp(&b.values[j]).then_with(|| {
-            let (x, y) = (&a.extra[i * size..][..size], &b.extra[j * size..][..size]);
-            match self {
-                Self::Value => Ordering::Equal,
-                Self::Wide => x.iter().rev().cmp(y.iter().rev()),
-                Self::Whole => x.cmp(y),
-            }
-        })
-    }
+    })
 }
 
 /// Make `out` what `op` with `rule` makes of `a` and `b`.
 fn combine(
     op: Op,
     rule: Rule,
-    order: Order,
+    keys: Keys,
     size: usize,
     a: &Records,
     b: &Records,
     out: &mut Records,
 ) {
     out.clear();
-    if order != Order::Value {
-        return combine_keys(op, rule, order, size, a, b, out);
+    if keys != Keys::Packed {
+        return combine_keys(op, rule, keys, size, a, b, out);
     }
     match (op, rule) {
         (Op::Union, Rule::Sum) => union(a, b, out, u64::saturating_add),
@@ -491,7 +422,7 @@ fn subtract<const COUNTS: bool>(a: &Records, b: &Records, out: &mut Records) {
 fn combine_keys(
     op: Op,
     rule: Rule,
-    order: Order,
+    keys: Keys,
     size: usize,
     a: &Records,
     b: &Records,
@@ -500,7 +431,7 @@ fn combine_keys(
     let (na, nb) = (a.len(), b.len());
     let (mut i, mut j) = (0, 0);
     while i < na && j < nb {
-        match order.compare(size, a, i, b, j) {
+        match compare(keys, size, a, i, b, j) {
             Ordering::Less => {
                 if op != Op::Intersect {
                     out.push(a, i, size, a.counts[i]);
@@ -514,13 +445,9 @@ fn combine_keys(
                 j += 1;
             }
             Ordering::Equal => {
-                let (x, y) = (a.counts[i], b.counts[j]);
-                let count = match op {
-                    Op::Union | Op::Intersect => rule.both(x, y),
-                    Op::SubtractCounts => Rule::Diff.both(x, y),
-                    Op::Subtract => None,
-                };
-                if let Some(count) = count {
+                // (The rule of '~' is diff.)
+                let count = rule.both(a.counts[i], b.counts[j]);
+                if let Some(count) = count.filter(|_| op != Op::Subtract) {
                     out.push(a, i, size, count);
                 }
                 i += 1;
@@ -547,11 +474,9 @@ struct Span<'a> {
     database: &'a Database,
     bin: u32,
     pass: u32,
-    /// Bits of the values of a block, and the least value of the group.
-    shift: u32,
+    group: lookup::Group,
+    /// The least value of the group, and bytes of keys beside their values.
     base: u64,
-    first_section: usize,
-    directory: usize,
     size: usize,
     /// The least and the greatest value wanted.
     lo: u64,
@@ -582,23 +507,21 @@ impl<'a> Span<'a> {
     /// bin; `None` if it has no records.
     fn new(database: &'a Database, bin: u32, pass: u32, lo: u64, hi: u64) -> Option<Self> {
         let header = database.header();
-        let (shift, first_section, directory) = database.group(bin, pass)?;
+        let group = database.group(bin, pass)?;
         let base = header.base(bin);
         debug_assert!(base <= lo && lo <= hi && hi - base <= mask(header.bin_bits()));
         Some(Self {
             database,
             bin,
             pass,
-            shift,
+            group,
             base,
-            first_section,
-            directory,
             size: header.extra(),
             lo,
             hi,
-            next: shr(lo - base, shift),
-            last: shr(hi - base, shift),
-            blocks: 1 << (header.bin_bits() - shift),
+            next: shr(lo - base, group.shift),
+            last: shr(hi - base, group.shift),
+            blocks: 1 << (header.bin_bits() - group.shift),
             bytes: Vec::new(),
             at: 0,
             end: 0,
@@ -611,20 +534,35 @@ impl<'a> Span<'a> {
         })
     }
 
-    /// Ask the system to read the first sections that are wanted, if they
-    /// are more than one; one is read soon enough.
-    fn read_ahead(&self) {
+    /// The contents of the section that a block is in, and their length.
+    fn section(&self, block: u64) -> (u64, u32) {
         let bits = self.database.header().section_bits();
-        if self.next >> bits == self.last >> bits {
+        self.database.section(self.group.first_section + (block >> bits) as usize)
+    }
+
+    /// Ask the system to read the sections that are wanted from `start` in the
+    /// file on, if they are more than one: one is read soon enough. Sections
+    /// of a group are one after the other.
+    fn read_on(&mut self, start: u64) {
+        let bits = self.database.header().section_bits();
+        if self.next >> bits == self.last >> bits || self.ahead >= start + READ_AHEAD / 2 {
             return;
         }
-        let (at, bytes) = self.database.section(self.first_section + (self.next >> bits) as usize);
+        let (at, bytes) = self.section(self.last);
+        let last = if bytes > 0 { at + u64::from(bytes) } else { self.group.directory as u64 };
+        let end = (start + READ_AHEAD).min(last);
+        let from = self.ahead.max(start);
+        if end > from {
+            crate::disk::advise(self.database.file(), from, (end - from) as u32);
+        }
+        self.ahead = end;
+    }
+
+    /// Ask the system to read the first sections that are wanted.
+    fn read_ahead(&mut self) {
+        let (at, bytes) = self.section(self.next);
         if bytes > 0 {
-            let start = at.saturating_sub(PART_HEADER as u64);
-            let end = (start + READ_AHEAD).min(self.directory as u64);
-            if end > start {
-                crate::disk::advise(self.database.file(), start, (end - start) as u32);
-            }
+            self.read_on(at.saturating_sub(PART_HEADER as u64));
         }
     }
 
@@ -637,7 +575,7 @@ impl<'a> Span<'a> {
             let first = number << bits;
             let final_block = (first + ((1 << bits) - 1)).min(self.blocks - 1);
             let until = self.last.min(final_block);
-            let (at, bytes) = self.database.section(self.first_section + number as usize);
+            let (at, bytes) = self.section(self.next);
             if bytes == 0 {
                 self.next = until + 1;
                 continue;
@@ -647,12 +585,12 @@ impl<'a> Span<'a> {
             let from = if self.next == first {
                 0
             } else {
-                8 * self.database.block_end(self.directory, self.next - 1)?
+                self.database.block_end(&self.group, self.next - 1)?
             };
             let to = if until == final_block {
                 bytes
             } else {
-                8 * self.database.block_end(self.directory, until)?
+                self.database.block_end(&self.group, until)?
             };
             if from > to || to > bytes {
                 return Err(damaged());
@@ -672,17 +610,8 @@ impl<'a> Span<'a> {
             if self.bytes.len() < length + SLACK {
                 self.bytes.resize(length + SLACK, 0);
             }
+            self.read_on(start);
             let file = self.database.file();
-            // The sections of a group are one after the other, and then its
-            // directory.
-            if self.last > final_block && self.ahead < start + READ_AHEAD / 2 {
-                let end = (start + READ_AHEAD).min(self.directory as u64);
-                let from = self.ahead.max(start);
-                if end > from {
-                    crate::disk::advise(file, from, (end - from) as u32);
-                }
-                self.ahead = end;
-            }
             Positioned::read_exact_at(file, &mut self.bytes[..length], start)?;
             if whole {
                 let part = PartHeader::read(self.bytes[..PART_HEADER].try_into().unwrap())?;
@@ -732,7 +661,7 @@ impl<'a> Span<'a> {
                     return Ok(false);
                 }
             }
-            let block = Block::new(&self.bytes[self.at..self.end + SLACK], self.shift, size)
+            let block = Block::new(&self.bytes[self.at..self.end + SLACK], self.group.shift, size)
                 .filter(|block| block.length() <= self.end - self.at)
                 .ok_or_else(damaged)?;
             let number = self.first + block.number() as u64;
@@ -741,7 +670,7 @@ impl<'a> Span<'a> {
             }
             self.at += block.length();
             self.next = number + 1;
-            let base = self.base + number.checked_shl(self.shift).unwrap_or(0);
+            let base = self.base + number.checked_shl(self.group.shift).unwrap_or(0);
             let n = decoded.decode(&block, base)?;
             let (values, counts) = (&decoded.values[..n], &decoded.counts[..n]);
             let extra = block.extra();
@@ -778,7 +707,14 @@ struct Run<'a> {
     current: usize,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(span: Span<'a>) -> Self {
+        Self {
+            spans: vec![span],
+            current: 0,
+        }
+    }
+
     fn take(&mut self, upto: u64, out: &mut Records, decoded: &mut Decoded) -> io::Result<()> {
         while let Some(span) = self.spans.get_mut(self.current) {
             if span.take(upto, out, decoded)? {
@@ -790,7 +726,7 @@ impl Run<'_> {
     }
 }
 
-/// What a thread makes ranges of a bin with.
+/// What a thread makes ranges of bins with, and the histogram of what it made.
 struct Scratch {
     decoded: Box<Decoded>,
     /// The records of every input, and others that are made of them.
@@ -798,6 +734,7 @@ struct Scratch {
     pool: Vec<Records>,
     kept: Records,
     sorting: Sorting,
+    tally: Tally,
 }
 
 impl Scratch {
@@ -808,39 +745,64 @@ impl Scratch {
             pool: Vec::new(),
             kept: Records::default(),
             sorting: Sorting::default(),
+            tally: Tally::default(),
         }
     }
 }
 
-/// Records that are an input's or made of some.
-enum Made<'r> {
-    Input(&'r Records),
-    Made(Records),
+/// The inputs of an operation, which are alike, and the header of its result.
+struct Plan<'a> {
+    inputs: Vec<&'a Database>,
+    header: DatabaseHeader,
 }
 
-impl Made<'_> {
-    fn records(&self) -> &Records {
-        match self {
-            Self::Input(records) => records,
-            Self::Made(records) => records,
+impl<'a> Plan<'a> {
+    /// The runs of every input that have the values of a bin of the result.
+    fn sources(&self, bin: u32) -> Vec<Vec<Run<'a>>> {
+        let lo = self.header.base(bin);
+        let hi = lo + mask(self.header.bin_bits());
+        let mut sources = Vec::with_capacity(self.inputs.len());
+        for &input in &self.inputs {
+            let own = input.header();
+            let mut runs: Vec<Run<'a>> = Vec::new();
+            if own.binning == Binning::Minimizer {
+                // Groups of bins by minimizer interleave, so each is a run: of
+                // the same bin, or of all bins if the result is by values.
+                let bins = match self.header.binning {
+                    Binning::Minimizer => bin..=bin,
+                    Binning::Value => 0..=own.bins - 1,
+                };
+                for each in bins {
+                    for pass in 0..input.passes(each) {
+                        runs.extend(Span::new(input, each, pass, lo, hi).map(Run::new));
+                    }
+                }
+            } else {
+                // Bins by values follow one after the other: a run has a group
+                // of each, as far as they go.
+                let bits = own.bin_bits();
+                for each in shr(lo, bits) as u32..=shr(hi, bits) as u32 {
+                    let start = own.base(each);
+                    let (from, to) = (lo.max(start), hi.min(start + mask(bits)));
+                    for pass in 0..input.passes(each) {
+                        let Some(span) = Span::new(input, each, pass, from, to) else {
+                            continue;
+                        };
+                        match runs.get_mut(pass as usize) {
+                            Some(run) => run.spans.push(span),
+                            None => runs.push(Run::new(span)),
+                        }
+                    }
+                }
+            }
+            sources.push(runs);
         }
-    }
-
-    fn recycle(self, pool: &mut Vec<Records>) {
-        if let Self::Made(mut records) = self {
-            records.clear();
-            pool.push(records);
-        }
+        sources
     }
 }
 
-/// How the bins of the result are made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Layout {
-    /// As those of the inputs, which all are by minimizer.
-    Minimizer,
-    /// By the top `bits` bits of values.
-    Value { bits: u32 },
+fn invalid_input(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 /// A set operation on databases: unions, intersections and differences, as
@@ -918,8 +880,7 @@ impl<'a> SetOperation<'a> {
     /// Have `name` stand for `database`.
     pub fn input(mut self, name: &str, database: &'a Database) -> io::Result<Self> {
         let Some(index) = self.names.iter().position(|known| known == name) else {
-            let message = format!("the expression has no '{name}'");
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            return Err(invalid_input(format!("the expression has no '{name}'")));
         };
         self.inputs[index] = Some(database);
         Ok(self)
@@ -941,29 +902,25 @@ impl<'a> SetOperation<'a> {
     /// Write the result as a database, and return its summary. Does not
     /// flush; failures may leave partial output.
     pub fn write_binary(&self, mut writer: impl Write) -> io::Result<Summary> {
-        let (inputs, header, layout) = self.plan()?;
-        let mut writer = DatabaseWriter::new(&mut writer, header)?;
-        let summary = self.run(&inputs, header, layout, Some(&mut writer))?;
+        let plan = self.plan()?;
+        let mut writer = DatabaseWriter::new(&mut writer, plan.header)?;
+        let summary = self.run(&plan, Some(&mut writer))?;
         writer.finish(&summary)?;
         Ok(summary)
     }
 
     /// The summary of the result, of which nothing is written.
     pub fn summary(&self) -> io::Result<Summary> {
-        let (inputs, header, layout) = self.plan()?;
-        self.run(&inputs, header, layout, None)
+        self.run(&self.plan()?, None)
     }
 
-    /// The inputs, which must be alike, and the header and layout of the
-    /// result.
-    fn plan(&self) -> io::Result<(Vec<&'a Database>, DatabaseHeader, Layout)> {
-        let unnamed = |index: usize| {
-            let message = format!("no database for '{}'", self.names[index]);
-            io::Error::new(io::ErrorKind::InvalidInput, message)
-        };
-        let inputs = (0..self.names.len())
-            .map(|index| self.inputs[index].ok_or_else(|| unnamed(index)))
-            .collect::<io::Result<Vec<_>>>()?;
+    /// The inputs, which must be alike, and the header of the result.
+    fn plan(&self) -> io::Result<Plan<'a>> {
+        let mut inputs = Vec::with_capacity(self.names.len());
+        for (name, input) in self.names.iter().zip(&self.inputs) {
+            let input = input.ok_or_else(|| invalid_input(format!("no database for '{name}'")))?;
+            inputs.push(input);
+        }
         let first = inputs[0].header();
         for (index, input) in inputs.iter().enumerate().skip(1) {
             let header = input.header();
@@ -979,155 +936,79 @@ impl<'a> SetOperation<'a> {
             } else {
                 continue;
             };
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            return Err(invalid_input(message));
         }
-        let headers = inputs.iter().map(|input| input.header());
-        let layout = if headers.clone().all(|header| header.binning == Binning::Minimizer) {
-            Layout::Minimizer
+        let header = if inputs.iter().all(|input| input.header().binning == Binning::Minimizer) {
+            DatabaseHeader {
+                binning: Binning::Minimizer,
+                bins: BINS as u32,
+                ..first
+            }
         } else {
-            let most = match first.keys() {
-                Keys::Packed => table::partition_bits(first.value_bits(), PACKED_PARTITION_BITS),
-                _ => PACKED_PARTITION_BITS,
-            };
             let largest = inputs.iter().map(|input| input.len()).max().unwrap_or(0);
-            let mut bits = bin_bits(usize::try_from(largest).unwrap_or(usize::MAX), most);
+            let mut bits = value_bin_bits(first.k, largest);
             // Every bin by minimizer is read a part for every bin of the
             // result, which should be a few blocks.
-            for input in inputs.iter() {
+            for input in &inputs {
                 if input.header().binning == Binning::Minimizer {
                     let each = MINIMIZER_BLOCKS * TARGET_RECORDS * BINS as u64;
                     bits = bits.min((input.len() / each).max(1).ilog2());
                 }
             }
-            Layout::Value { bits }
-        };
-        let header = match layout {
-            Layout::Minimizer => DatabaseHeader {
-                binning: Binning::Minimizer,
-                bins: BINS as u32,
-                ..first
-            },
-            Layout::Value { bits } => DatabaseHeader {
+            DatabaseHeader {
                 binning: Binning::Value,
                 bins: 1 << bits,
                 ..first
-            },
+            }
         };
-        Ok((inputs, header, layout))
+        Ok(Plan { inputs, header })
     }
 
     /// Make every bin, and write it to `writer` if there is one.
-    fn run(
-        &self,
-        inputs: &[&'a Database],
-        header: DatabaseHeader,
-        layout: Layout,
-        writer: Option<&mut DatabaseWriter<'_>>,
-    ) -> io::Result<Summary> {
-        let tallies = Tallies::default();
+    fn run(&self, plan: &Plan<'a>, writer: Option<&mut DatabaseWriter<'_>>) -> io::Result<Summary> {
         let scratches = Mutex::new(Vec::new());
-        let bins = header.bins as usize;
+        let bins = plan.header.bins as usize;
         let written = writer.is_some();
         let mut sink = io::sink();
         let writer: &mut dyn Write = match writer {
             Some(writer) => writer,
             None => &mut sink,
         };
-        // About as many chunks as a bin of the inputs has bytes, as they are
-        // a bound on its output, unless the output of all of them is larger.
+        // What the inputs have in a bin is more than the result has.
         let mut bytes = 0;
-        for input in inputs {
+        for input in &plan.inputs {
             bytes += input.file().metadata()?.len();
         }
-        let each = bytes / bins as u64 / crate::OUTPUT_CHUNK as u64;
-        let ahead = (each + 4).min(MOST_AHEAD) as usize;
-        write_ordered_ahead(self.threads, bins, ahead, writer, |bin, output| {
-            let scratch = scratches.lock().unwrap_or_else(|p| p.into_inner()).pop();
-            let mut scratch = scratch.unwrap_or_else(Scratch::new);
-            let mut tally = tallies.take();
-            let result = self.bin(inputs, header, layout, bin as u32, written, &mut scratch, &mut tally, output);
-            tallies.put(tally);
-            scratches.lock().unwrap_or_else(|p| p.into_inner()).push(scratch);
+        write_ordered_sized(self.threads, bins, bytes / bins as u64, writer, |bin, output| {
+            let lock = || scratches.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut scratch = lock().pop().unwrap_or_else(Scratch::new);
+            let result = self.bin(plan, bin as u32, written, &mut scratch, output);
+            lock().push(scratch);
             result
         })?;
-        Ok(Summary::of(tallies.finish(), self.filter))
-    }
-
-    /// The runs of every input that have the values of a bin of the result.
-    fn sources(
-        &self,
-        inputs: &[&'a Database],
-        header: DatabaseHeader,
-        layout: Layout,
-        bin: u32,
-    ) -> Vec<Vec<Run<'a>>> {
-        let lo = header.base(bin);
-        let hi = lo + mask(header.bin_bits());
-        let mut sources = Vec::with_capacity(inputs.len());
-        for &input in inputs {
-            let mut runs: Vec<Run<'a>> = Vec::new();
-            // Spans of each pass after one another, as far as they go.
-            let mut add = |pass: u32, span: Option<Span<'a>>, alone: bool| {
-                let Some(span) = span else { return };
-                if alone || runs.len() <= pass as usize {
-                    runs.push(Run {
-                        spans: vec![span],
-                        current: 0,
-                    });
-                } else {
-                    runs[pass as usize].spans.push(span);
-                }
-            };
-            let own = input.header();
-            match (own.binning, layout) {
-                (Binning::Minimizer, Layout::Minimizer) => {
-                    for pass in 0..input.passes(bin) {
-                        add(pass, Span::new(input, bin, pass, lo, hi), true);
-                    }
-                }
-                (Binning::Minimizer, Layout::Value { .. }) => {
-                    for each in 0..own.bins {
-                        for pass in 0..input.passes(each) {
-                            add(pass, Span::new(input, each, pass, lo, hi), true);
-                        }
-                    }
-                }
-                (Binning::Value, _) => {
-                    let bits = own.bin_bits();
-                    for each in shr(lo, bits) as u32..=shr(hi, bits) as u32 {
-                        let start = own.base(each);
-                        let (from, to) = (lo.max(start), hi.min(start + mask(bits)));
-                        for pass in 0..input.passes(each) {
-                            add(pass, Span::new(input, each, pass, from, to), false);
-                        }
-                    }
-                }
-            }
-            sources.push(runs);
-        }
-        sources
+        let mut tally = Tally::default();
+        let scratches = scratches.into_inner().unwrap_or_else(PoisonError::into_inner);
+        scratches.into_iter().for_each(|scratch| tally.merge(scratch.tally));
+        Ok(Summary::of(tally.finish(), self.filter))
     }
 
     /// Make a bin of the result, a range of values at a time.
-    #[allow(clippy::too_many_arguments)]
     fn bin(
         &self,
-        inputs: &[&'a Database],
-        header: DatabaseHeader,
-        layout: Layout,
+        plan: &Plan<'a>,
         bin: u32,
         written: bool,
         scratch: &mut Scratch,
-        tally: &mut crate::histogram::Tally,
         output: &mut Output<'_>,
     ) -> io::Result<()> {
-        let mut sources = self.sources(inputs, header, layout, bin);
-        // Threads take turns at bins: the system reads what this one does next
-        // meanwhile.
+        let header = plan.header;
+        let mut sources = plan.sources(bin);
+        // Threads take turns at bins: the system reads what this one makes
+        // next meanwhile.
         let next = bin as usize + self.threads.min(header.bins as usize);
         if next < header.bins as usize {
-            let ahead = self.sources(inputs, header, layout, next as u32);
-            let spans = ahead.iter().flatten().flat_map(|run| &run.spans);
+            let mut ahead = plan.sources(next as u32);
+            let spans = ahead.iter_mut().flatten().flat_map(|run| &mut run.spans);
             spans.for_each(Span::read_ahead);
         }
         let spans: usize = sources.iter().flatten().map(|run| run.spans.len()).sum();
@@ -1136,7 +1017,8 @@ impl<'a> SetOperation<'a> {
         }
         // Enough ranges for some ten thousand records each, as the inputs
         // spread evenly, and more for each of many spans.
-        let records: u64 = inputs.iter().map(|input| input.len() / u64::from(header.bins)).sum();
+        let bins = u64::from(header.bins);
+        let records: u64 = plan.inputs.iter().map(|input| input.len() / bins).sum();
         let target = SLICE_RECORDS.max(SPAN_RECORDS * spans as u64);
         let bits = header.bin_bits();
         let slices = (records / target).max(1).next_power_of_two().ilog2().min(bits);
@@ -1146,79 +1028,81 @@ impl<'a> SetOperation<'a> {
             ..Group::of_bin(&header, bin)
         };
         let mut sections = written.then(|| SectionWriter::new(group, None));
-        let order = Order::of(&header);
-        let size = header.extra();
-        scratch.inputs.resize_with(inputs.len(), Records::default);
-        let lo = header.base(bin);
+        let (keys, size) = (header.keys(), header.extra());
+        scratch.inputs.resize_with(plan.inputs.len(), Records::default);
         for slice in 0..1_u64 << slices {
-            let upto = lo + slice.checked_shl(slice_bits).unwrap_or(0) + mask(slice_bits);
-            let from = upto - mask(slice_bits);
+            let from = header.base(bin) + slice.checked_shl(slice_bits).unwrap_or(0);
             for (runs, records) in sources.iter_mut().zip(&mut scratch.inputs) {
                 records.clear();
-                let decoded = scratch.decoded.as_mut();
-                take(runs, from, slice_bits, records, decoded, &mut scratch.sorting)?;
+                take(runs, from, slice_bits, records, &mut scratch.decoded, &mut scratch.sorting)?;
             }
-            let made = self.evaluate(&self.root, &scratch.inputs, order, size, &mut scratch.pool);
-            let records = made.records();
-            tally.add_all(&records.counts);
+            let made = evaluate(&self.root, &scratch.inputs, keys, size, &mut scratch.pool);
+            scratch.tally.add_all(&made.counts);
             if let Some(sections) = &mut sections {
                 let records = if self.filter.is_all() {
-                    records
+                    &*made
                 } else {
                     let kept = &mut scratch.kept;
                     kept.clear();
-                    for (index, &count) in records.counts.iter().enumerate() {
+                    for (index, &count) in made.counts.iter().enumerate() {
                         if self.filter.matches(count) {
-                            kept.push(records, index, size, count);
+                            kept.push(&made, index, size, count);
                         }
                     }
                     kept
                 };
                 sections.add(&records.values, &records.counts, &records.extra, output)?;
             }
-            made.recycle(&mut scratch.pool);
+            recycle(made, &mut scratch.pool);
         }
         if let Some(sections) = sections {
             sections.finish(output)?;
         }
         Ok(())
     }
+}
 
-    /// What a node makes of the records of the inputs.
-    fn evaluate<'r>(
-        &self,
-        node: &Node,
-        inputs: &'r [Records],
-        order: Order,
-        size: usize,
-        pool: &mut Vec<Records>,
-    ) -> Made<'r> {
-        let (op, rule, operands) = match node {
-            Node::Input(index) => return Made::Input(&inputs[*index]),
-            Node::Apply(op, rule, operands) => (*op, *rule, operands),
-        };
-        let mut made: Vec<Made<'r>> = operands
-            .iter()
-            .map(|operand| self.evaluate(operand, inputs, order, size, pool))
-            .collect();
-        // Two at a time, so that many operands take a few rounds.
-        while made.len() > 1 {
-            let mut next = Vec::with_capacity(made.len().div_ceil(2));
-            let mut each = made.into_iter();
-            while let Some(a) = each.next() {
-                let Some(b) = each.next() else {
-                    next.push(a);
-                    break;
-                };
-                let mut out = pool.pop().unwrap_or_default();
-                combine(op, rule, order, size, a.records(), b.records(), &mut out);
-                a.recycle(pool);
-                b.recycle(pool);
-                next.push(Made::Made(out));
-            }
-            made = next;
+/// What a node makes of the records of the inputs.
+fn evaluate<'r>(
+    node: &Node,
+    inputs: &'r [Records],
+    keys: Keys,
+    size: usize,
+    pool: &mut Vec<Records>,
+) -> Cow<'r, Records> {
+    let (op, rule, operands) = match node {
+        Node::Input(index) => return Cow::Borrowed(&inputs[*index]),
+        Node::Apply(op, rule, operands) => (*op, *rule, operands),
+    };
+    let mut made: Vec<Cow<'r, Records>> = operands
+        .iter()
+        .map(|operand| evaluate(operand, inputs, keys, size, pool))
+        .collect();
+    // Two at a time, so that many operands take a few rounds.
+    while made.len() > 1 {
+        let mut next = Vec::with_capacity(made.len().div_ceil(2));
+        let mut each = made.into_iter();
+        while let Some(a) = each.next() {
+            let Some(b) = each.next() else {
+                next.push(a);
+                break;
+            };
+            let mut out = pool.pop().unwrap_or_default();
+            combine(op, rule, keys, size, &a, &b, &mut out);
+            recycle(a, pool);
+            recycle(b, pool);
+            next.push(Cow::Owned(out));
         }
-        made.pop().expect("an operator has operands")
+        made = next;
+    }
+    made.pop().expect("an operator has operands")
+}
+
+/// Keep records that were made to be made again.
+fn recycle(records: Cow<'_, Records>, pool: &mut Vec<Records>) {
+    if let Cow::Owned(mut records) = records {
+        records.clear();
+        pool.push(records);
     }
 }
 
@@ -1282,17 +1166,13 @@ impl Sorting {
         }
         if !self.values.is_sorted_by(|a, b| a < b) {
             // Some agree in the bits that were sorted, or are the same key.
-            let mut pairs: Vec<(u64, u64)> = self.values.iter().copied().zip(self.counts.iter().copied()).collect();
+            let counts = self.counts.iter().copied();
+            let mut pairs: Vec<(u64, u64)> = self.values.iter().copied().zip(counts).collect();
             pairs.sort_unstable();
             if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
                 return Err(invalid("duplicate key in database"));
             }
-            self.values.clear();
-            self.counts.clear();
-            for (value, count) in pairs {
-                self.values.push(value);
-                self.counts.push(count);
-            }
+            (self.values, self.counts) = pairs.into_iter().unzip();
         }
         std::mem::swap(&mut records.values, &mut self.values);
         std::mem::swap(&mut records.counts, &mut self.counts);

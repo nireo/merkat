@@ -11,62 +11,58 @@ fn parsed(expression: &str) -> (Node, Vec<String>) {
     (operation.root, operation.names)
 }
 
-fn apply(op: Op, rule: Rule, operands: Vec<Node>) -> Node {
-    Node::Apply(op, rule, operands)
-}
-
-use Node::Input;
+use Node::{Apply, Input};
 
 #[test]
 fn expressions_are_read_with_precedence() {
     let (node, names) = parsed("a + b * c");
     assert_eq!(names, ["a", "b", "c"]);
-    let product = apply(Op::Intersect, Rule::Min, vec![Input(1), Input(2)]);
-    assert_eq!(node, apply(Op::Union, Rule::Sum, vec![Input(0), product]));
+    let product = Apply(Op::Intersect, Rule::Min, vec![Input(1), Input(2)]);
+    assert_eq!(node, Apply(Op::Union, Rule::Sum, vec![Input(0), product]));
 
     let (node, names) = parsed(" ( reads1+reads_2 ) *ref - contamination ");
     assert_eq!(names, ["reads1", "reads_2", "ref", "contamination"]);
-    let sum = apply(Op::Union, Rule::Sum, vec![Input(0), Input(1)]);
-    let product = apply(Op::Intersect, Rule::Min, vec![sum, Input(2)]);
-    assert_eq!(node, apply(Op::Subtract, Rule::Left, vec![product, Input(3)]));
+    let sum = Apply(Op::Union, Rule::Sum, vec![Input(0), Input(1)]);
+    let product = Apply(Op::Intersect, Rule::Min, vec![sum, Input(2)]);
+    assert_eq!(node, Apply(Op::Subtract, Rule::Left, vec![product, Input(3)]));
 
     // From left to right.
     let (node, _) = parsed("a - b ~ c + d");
-    let first = apply(Op::Subtract, Rule::Left, vec![Input(0), Input(1)]);
-    let second = apply(Op::SubtractCounts, Rule::Diff, vec![first, Input(2)]);
-    assert_eq!(node, apply(Op::Union, Rule::Sum, vec![second, Input(3)]));
+    let first = Apply(Op::Subtract, Rule::Left, vec![Input(0), Input(1)]);
+    let second = Apply(Op::SubtractCounts, Rule::Diff, vec![first, Input(2)]);
+    assert_eq!(node, Apply(Op::Union, Rule::Sum, vec![second, Input(3)]));
 
     // A name may come back.
     let (node, names) = parsed("a * a");
     assert_eq!(names, ["a"]);
-    assert_eq!(node, apply(Op::Intersect, Rule::Min, vec![Input(0), Input(0)]));
+    assert_eq!(node, Apply(Op::Intersect, Rule::Min, vec![Input(0), Input(0)]));
 }
 
 #[test]
 fn rules_are_read_and_alike_operators_flattened() {
     let (node, _) = parsed("a + b + (c + d)");
     let all = (0..4).map(Input).collect();
-    assert_eq!(node, apply(Op::Union, Rule::Sum, all));
+    assert_eq!(node, Apply(Op::Union, Rule::Sum, all));
 
     let (node, _) = parsed("a +[max] b + c");
-    let first = apply(Op::Union, Rule::Max, vec![Input(0), Input(1)]);
-    assert_eq!(node, apply(Op::Union, Rule::Sum, vec![first, Input(2)]));
+    let first = Apply(Op::Union, Rule::Max, vec![Input(0), Input(1)]);
+    assert_eq!(node, Apply(Op::Union, Rule::Sum, vec![first, Input(2)]));
 
     let (node, _) = parsed("a *[ left ] b *[left] c");
     let all = (0..3).map(Input).collect();
-    assert_eq!(node, apply(Op::Intersect, Rule::Left, all));
+    assert_eq!(node, Apply(Op::Intersect, Rule::Left, all));
 
     // Not associative, so not flattened.
     let (node, _) = parsed("a *[diff] b *[diff] c");
-    let first = apply(Op::Intersect, Rule::Diff, vec![Input(0), Input(1)]);
-    assert_eq!(node, apply(Op::Intersect, Rule::Diff, vec![first, Input(2)]));
+    let first = Apply(Op::Intersect, Rule::Diff, vec![Input(0), Input(1)]);
+    assert_eq!(node, Apply(Op::Intersect, Rule::Diff, vec![first, Input(2)]));
     let (node, _) = parsed("a - b - c");
-    let first = apply(Op::Subtract, Rule::Left, vec![Input(0), Input(1)]);
-    assert_eq!(node, apply(Op::Subtract, Rule::Left, vec![first, Input(2)]));
+    let first = Apply(Op::Subtract, Rule::Left, vec![Input(0), Input(1)]);
+    assert_eq!(node, Apply(Op::Subtract, Rule::Left, vec![first, Input(2)]));
 
     for (text, rule) in [("sum", Rule::Sum), ("min", Rule::Min), ("right", Rule::Right)] {
         let (node, _) = parsed(&format!("a +[{text}] b"));
-        assert_eq!(node, apply(Op::Union, rule, vec![Input(0), Input(1)]));
+        assert_eq!(node, Apply(Op::Union, rule, vec![Input(0), Input(1)]));
     }
 }
 
@@ -138,11 +134,11 @@ fn expected<K: Ord + Clone>(
 ) -> BTreeMap<K, u64> {
     let mut out = BTreeMap::new();
     for (key, &x) in a {
+        // (The rule of '~' is diff.)
         let count = match (op, b.get(key)) {
-            (Op::Subtract, None) | (Op::SubtractCounts, None) | (Op::Union, None) => Some(x),
             (Op::Subtract, Some(_)) | (Op::Intersect, None) => None,
-            (Op::SubtractCounts, Some(&y)) => Rule::Diff.both(x, y),
-            (Op::Union | Op::Intersect, Some(&y)) => rule.both(x, y),
+            (_, None) => Some(x),
+            (_, Some(&y)) => rule.both(x, y),
         };
         if let Some(count) = count {
             out.insert(key.clone(), count);
@@ -168,27 +164,19 @@ fn merges_agree_with_a_model() {
         for seed in [1, 2] {
             for (step, (op, rule)) in every_step().into_iter().enumerate() {
                 let seeds = (seed + step as u64, seed * 1000 + step as u64);
-                // Values alone.
-                let (mut a, mut b) = (records(na, 0, seeds.0), records(nb, 0, seeds.1));
-                for side in [&mut a, &mut b] {
-                    let mut seen = std::collections::HashSet::new();
-                    let unique: Vec<usize> =
-                        (0..side.len()).filter(|&i| seen.insert(side.values[i])).collect();
-                    let values = unique.iter().map(|&i| side.values[i]).collect();
-                    let counts = unique.iter().map(|&i| side.counts[i]).collect();
-                    *side = Records { values, counts, extra: Vec::new() };
-                }
+                // Values alone, which are then all different.
+                let (a, b) = (records(na, 0, seeds.0), records(nb, 0, seeds.1));
                 let want = expected(op, rule, &model_of(&a, 0), &model_of(&b, 0));
-                for order in [Order::Value, Order::Wide] {
+                for keys in [Keys::Packed, Keys::Wide] {
                     let mut out = Records::default();
-                    combine(op, rule, order, 0, &a, &b, &mut out);
-                    assert_eq!(model_of(&out, 0), want, "{op}[{}] {order:?}", rule.name());
+                    combine(op, rule, keys, 0, &a, &b, &mut out);
+                    assert_eq!(model_of(&out, 0), want, "{op}[{}] {keys:?}", rule.name());
                     assert!(out.values.is_sorted());
                 }
                 // Keys with more to them, many of the same value.
-                for (order, size) in [(Order::Wide, 1), (Order::Wide, 3), (Order::Whole, 2)] {
+                for (keys, size) in [(Keys::Wide, 1), (Keys::Wide, 3), (Keys::Whole, 2)] {
                     let (mut a, mut b) = (records(na, size, seeds.0), records(nb, size, seeds.1));
-                    if order == Order::Whole {
+                    if keys == Keys::Whole {
                         for side in [&mut a, &mut b] {
                             let mut model: Vec<_> = model_of(side, size).into_iter().collect();
                             model.sort();
@@ -200,27 +188,16 @@ fn merges_agree_with_a_model() {
                     }
                     let want = expected(op, rule, &model_of(&a, size), &model_of(&b, size));
                     let mut out = Records::default();
-                    combine(op, rule, order, size, &a, &b, &mut out);
+                    combine(op, rule, keys, size, &a, &b, &mut out);
                     let made = model_of(&out, size);
-                    assert_eq!(made, want, "{op}[{}] {order:?} {size}", rule.name());
+                    assert_eq!(made, want, "{op}[{}] {keys:?} {size}", rule.name());
                     assert_eq!(out.len(), made.len());
                     for i in 1..out.len() {
-                        assert!(order.compare(size, &out, i - 1, &out, i).is_lt());
+                        assert!(compare(keys, size, &out, i - 1, &out, i).is_lt());
                     }
                 }
             }
         }
-    }
-}
-
-impl fmt::Debug for Order {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Value => "value",
-            Self::Wide => "wide",
-            Self::Whole => "whole",
-        };
-        write!(f, "{name}")
     }
 }
 
@@ -454,7 +431,8 @@ fn damaged_inputs_are_found() {
     let bytes = database_of(&sample(1, 20_000), 21, StrandMode::Canonical, Some(1 << 30));
     let database = opened(&bytes).unwrap();
     let (at, length) = (1..database.header().bins)
-        .map(|bin| database.section(database.group(bin, 0).unwrap().1))
+        .filter_map(|bin| database.group(bin, 0))
+        .map(|group| database.section(group.first_section))
         .find(|&(_, length)| length > 64)
         .unwrap();
     // A byte of a section: its checksum, or a block, is found wrong.
