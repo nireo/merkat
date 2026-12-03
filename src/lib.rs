@@ -17,6 +17,7 @@ mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
 mod query;
+mod setops;
 mod sink;
 mod sortcount;
 mod sorted;
@@ -37,6 +38,7 @@ pub use lookup::Database;
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
+pub use setops::SetOperation;
 use sink::{Output, push_mixed_rows, push_row, push_wide_row, write_ordered};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};

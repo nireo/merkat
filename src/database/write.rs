@@ -535,7 +535,7 @@ impl Write for DatabaseWriter<'_> {
 
 /// How many bins of `entries` records, as a power of two: up to as many as
 /// there are partitions of tables, so that each is one or more of them.
-fn bin_bits(entries: usize, most: u32) -> u32 {
+pub(crate) fn bin_bits(entries: usize, most: u32) -> u32 {
     (entries / BIN_RECORDS).max(1).ilog2().min(most)
 }
 

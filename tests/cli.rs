@@ -1087,3 +1087,97 @@ fn queries_find_kmers_without_loading_the_database() {
         }
     }
 }
+
+#[test]
+fn ops_combine_databases_as_the_expression_says() {
+    let temp = TempDir::new();
+    let fasta = [
+        b">a\nACGTACGTTTGACCATTGACGGA\n>b\nAAAAAAAAAACGTACG\n".as_slice(),
+        b">c\nCGTACGTTTGACCATTCCCCCCAAAA\n",
+        b">d\nTTTTTTTTGGGGACGTAC\n",
+    ];
+    let mut databases = Vec::new();
+    let mut tables = Vec::new();
+    for (index, input) in fasta.iter().enumerate() {
+        let path = temp.file(&format!("{index}.merkat"), b"");
+        let counted = run(&["count", "-k", "5", "--format", "binary", "-o", &path], input);
+        assert!(counted.status.success());
+        tables.push(table(&run(&["dump", &path], b"")));
+        databases.push(path);
+    }
+    let named = |name: &str, index: usize| format!("{name}={}", databases[index]);
+    let out = temp.file("out.merkat", b"");
+    let combined = |expression: &str, extra: &[&str]| {
+        let given: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| expression.contains(**name))
+            .map(|(index, name)| named(name, index))
+            .collect();
+        let mut args = vec!["ops", expression, "-o", &out];
+        args.extend(given.iter().map(String::as_str));
+        args.extend(extra);
+        let made = run(&args, b"");
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        table(&run(&["dump", &out], b""))
+    };
+    let (a, b, c) = (&tables[0], &tables[1], &tables[2]);
+    let mut expected = a.clone();
+    for (kmer, count) in b.iter().chain(c) {
+        *expected.entry(kmer.clone()).or_insert(0) += count;
+    }
+    assert_eq!(combined("a + b + c", &[]), expected);
+    let mut both: BTreeMap<String, u64> = BTreeMap::new();
+    for (kmer, &count) in a {
+        if let Some(&other) = b.get(kmer) {
+            both.insert(kmer.clone(), count.max(other));
+        }
+    }
+    assert_eq!(combined("a *[max] b", &[]), both);
+    // ((a * b) + c) - c, which leaves out those of c.
+    both.retain(|kmer, _| !c.contains_key(kmer));
+    assert!(!both.is_empty());
+    assert_eq!(combined("a *[max] b + c - c", &[]), both);
+    let mut only = a.clone();
+    only.retain(|kmer, _| !b.contains_key(kmer) && !c.contains_key(kmer));
+    assert_eq!(combined("a - (b + c)", &[]), only);
+    let mut repeated = expected.clone();
+    repeated.retain(|_, count| *count >= 2);
+    assert_eq!(combined("c + b + a", &["--min-count", "2", "-t", "1"]), repeated);
+
+    // The histogram alone, of all k-mers of the result.
+    let (a, b) = (named("a", 0), named("b", 1));
+    let histogram = run(&["ops", "a + b", &a, &b, "--min-count", "3", "--histogram", "-"], b"");
+    let mut rows: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut union = tables[0].clone();
+    for (kmer, count) in &tables[1] {
+        *union.entry(kmer.clone()).or_insert(0) += count;
+    }
+    union.values().for_each(|&count| *rows.entry(count).or_insert(0) += 1);
+    let shown: String = rows
+        .iter()
+        .map(|(count, kmers)| format!("{count}\t{kmers}\n"))
+        .collect();
+    assert_eq!(String::from_utf8(histogram.stdout).unwrap(), shown);
+
+    for (args, message) in [
+        (vec!["ops", "a + b", &a, &b], "nothing to write"),
+        (vec!["ops", "a + b", &a, "b", "-o", &out], "expected NAME=FILE, not 'b'"),
+        (vec!["ops", "a + b", &a, &a, "-o", &out], "'a' is given twice"),
+        (vec!["ops", "a + b", &a, "-o", &out], "no database for 'b'"),
+        (vec!["ops", "a", &a, &b, "-o", &out], "the expression has no 'b'"),
+        (vec!["ops", "a +", &a, "-o", &out], "expression: expected a name"),
+        (vec!["ops", "a", &a, "-o", &databases[0]], "output must not be an input file"),
+    ] {
+        let failed = run(&args, b"");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && stderr.contains(message), "{args:?}: {stderr}");
+    }
+    // Databases of another k.
+    let other = temp.file("other.merkat", b"");
+    let counted = run(&["count", "-k", "6", "--format", "binary", "-o", &other], fasta[0]);
+    assert!(counted.status.success());
+    let other = format!("b={other}");
+    let failed = run(&["ops", "a + b", &a, &other, "-o", &out], b"");
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("'a' has k = 5, but 'b' k = 6"));
+}
