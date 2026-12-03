@@ -6,7 +6,7 @@ use super::{
     Binning, DatabaseHeader, END_MAGIC, HEADER_BYTES, Keys, Kind, LENGTH_BITS, LONG, MAX_SECTION,
     PART_HEADER, PartHeader, Summary, hash_whole, pack_bases,
 };
-use crate::block::{self, Encoder, MAX_RECORDS, Records, TARGET_RECORDS, mask};
+use crate::block::{self, Encoder, MAX_RECORDS, TARGET_RECORDS, mask};
 use crate::histogram::{Tallies, Tally};
 use crate::sink::{Output, write_ordered};
 use crate::table::{self, PackedCounts};
@@ -61,21 +61,36 @@ impl Group {
 }
 
 /// Records of which the values ascend.
-#[derive(Default)]
-struct Pending {
-    values: Vec<u64>,
-    counts: Vec<u64>,
-    extra: Vec<u8>,
+#[derive(Clone, Default)]
+pub(crate) struct Records {
+    pub(crate) values: Vec<u64>,
+    pub(crate) counts: Vec<u64>,
+    /// What every key has beside its value, the same number of bytes each.
+    pub(crate) extra: Vec<u8>,
 }
 
-impl Pending {
-    fn push(&mut self, values: &[u64], counts: &[u64], extra: &[u8]) {
+impl Records {
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub(crate) fn append(&mut self, values: &[u64], counts: &[u64], extra: &[u8]) {
         self.values.extend_from_slice(values);
         self.counts.extend_from_slice(counts);
         self.extra.extend_from_slice(extra);
     }
 
-    fn clear(&mut self) {
+    /// Add the record of `from` at `index`, with keys of `size` bytes beside
+    /// their values, and that count.
+    #[inline(always)]
+    pub(crate) fn push(&mut self, from: &Self, index: usize, size: usize, count: u64) {
+        self.values.push(from.values[index]);
+        self.counts.push(count);
+        self.extra
+            .extend_from_slice(&from.extra[index * size..][..size]);
+    }
+
+    pub(crate) fn clear(&mut self) {
         self.values.clear();
         self.counts.clear();
         self.extra.clear();
@@ -119,7 +134,7 @@ pub(crate) struct SectionWriter {
     encoder: Box<Encoder>,
     /// Records that have not been written: the first part, or a block that may
     /// not be complete.
-    pending: Pending,
+    pending: Records,
     /// The bits of the values of a block, once they are known.
     shift: Option<u32>,
     directory: Vec<u32>,
@@ -138,7 +153,7 @@ impl SectionWriter {
         Self {
             group,
             encoder: Encoder::new(),
-            pending: Pending::default(),
+            pending: Records::default(),
             shift: None,
             directory: Vec::new(),
             start: 0,
@@ -170,7 +185,7 @@ impl SectionWriter {
                 let (first, rest) = values.split_at(within);
                 let (first_counts, rest_counts) = counts.split_at(within);
                 let (first_extra, rest_extra) = extra.split_at(within * self.group.extra);
-                self.pending.push(first, first_counts, first_extra);
+                self.pending.append(first, first_counts, first_extra);
                 if rest.is_empty() {
                     return Ok(());
                 }
@@ -250,7 +265,7 @@ impl SectionWriter {
                 )?;
                 continue;
             }
-            self.pending.push(block_values, block_counts, block_extra);
+            self.pending.append(block_values, block_counts, block_extra);
         }
         Ok(())
     }
@@ -302,7 +317,7 @@ impl SectionWriter {
         // Blocks in between have no records.
         let before = self.end_in_section(output);
         self.directory.resize(block, before);
-        let records = Records {
+        let records = block::Records {
             values,
             base: self.group.base + ((block as u64) << (shift / 2) << (shift - shift / 2)),
             bits: shift,
@@ -533,9 +548,15 @@ impl Write for DatabaseWriter<'_> {
     }
 }
 
-/// How many bins of `entries` records, as a power of two: up to as many as
-/// there are partitions of tables, so that each is one or more of them.
-pub(crate) fn bin_bits(entries: usize, most: u32) -> u32 {
+/// How many bins by values a database of `entries` records of k-mers of `k`
+/// bases has, as a power of two: up to as many as there are partitions of
+/// tables, so that each is one or more of them.
+pub(crate) fn value_bin_bits(k: usize, entries: u64) -> u32 {
+    let most = match k {
+        ..=32 => table::partition_bits(table::key_bits(k), PACKED_PARTITION_BITS),
+        _ => PACKED_PARTITION_BITS,
+    };
+    let entries = usize::try_from(entries).unwrap_or(usize::MAX);
     (entries / BIN_RECORDS).max(1).ilog2().min(most)
 }
 
@@ -553,17 +574,12 @@ impl Counter {
         filter: CountFilter,
         mut writer: impl Write,
     ) -> io::Result<Summary> {
-        let most = match &self.counts {
-            Counts::Packed(_) => {
-                table::partition_bits(table::key_bits(self.k), PACKED_PARTITION_BITS)
-            }
-            _ => PACKED_PARTITION_BITS,
-        };
+        let entries = self.len_filtered(filter) as u64;
         let header = DatabaseHeader {
             k: self.k,
             strand: self.strand,
             binning: Binning::Value,
-            bins: 1 << bin_bits(self.len_filtered(filter), most),
+            bins: 1 << value_bin_bits(self.k, entries),
         };
         let mut writer = DatabaseWriter::new(&mut writer, header)?;
         let tallies = Tallies::default();
@@ -669,7 +685,7 @@ fn write_wide<H: HighKey>(
         sorted: Vec::new(),
         buckets: Vec::new(),
     };
-    let mut records = Pending::default();
+    let mut records = Records::default();
     for partition in bin.partitions(counts.tables().len()) {
         let table = &counts.tables()[partition];
         scratch.found.clear();
@@ -703,7 +719,7 @@ struct WideScratch<H> {
 impl<H: HighKey> WideScratch<H> {
     /// Set `records` to the entries by value, of which the top `same` bits are
     /// the same. Keys have `size` bytes besides.
-    fn sort(&mut self, same: u32, size: usize, records: &mut Pending) {
+    fn sort(&mut self, same: u32, size: usize, records: &mut Records) {
         let n = self.found.len();
         // Sort the top bits of the rest, with where the entry is below them.
         let place = mask(usize::BITS - n.leading_zeros());

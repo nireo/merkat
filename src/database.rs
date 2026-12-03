@@ -119,7 +119,7 @@ mod write;
 
 pub use read::DatabaseReader;
 pub(crate) use read::{Decoded, Section, Sections};
-pub(crate) use write::{DatabaseWriter, Group, SectionWriter, bin_bits};
+pub(crate) use write::{DatabaseWriter, Group, Records, SectionWriter, value_bin_bits};
 
 const MAGIC: &[u8; 8] = b"MERKATDB";
 const END_MAGIC: &[u8; 8] = b"MRKT_END";
@@ -138,6 +138,10 @@ const FLAG_CANONICAL: u8 = 1 << 0;
 
 pub(crate) fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+pub(crate) fn damaged() -> io::Error {
+    invalid("damaged database")
 }
 
 /// The checksum of contents with that header; see the module documentation.

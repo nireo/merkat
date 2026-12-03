@@ -240,18 +240,23 @@ pub(crate) fn write_ordered(
     writer: &mut dyn Write,
     encode: impl Fn(usize, &mut Output<'_>) -> io::Result<()> + Sync,
 ) -> io::Result<()> {
-    write_ordered_ahead(threads, items, 4, writer, encode)
+    write_ordered_sized(threads, items, 0, writer, encode)
 }
 
-/// [`write_ordered`], with encoders `ahead` chunks ahead of the writer at most:
-/// more where items are large, so that each need not wait for the one before.
-pub(crate) fn write_ordered_ahead(
+/// [`write_ordered`] of items of up to about `bytes` each. An encoder may run
+/// ahead of the writer by some chunks, enough to keep it fed without buffering
+/// too much, and by most of an item if items are large, so that the encoder of
+/// each need not wait for the item before to be written.
+pub(crate) fn write_ordered_sized(
     threads: usize,
     items: usize,
-    ahead: usize,
+    bytes: u64,
     writer: &mut dyn Write,
     encode: impl Fn(usize, &mut Output<'_>) -> io::Result<()> + Sync,
 ) -> io::Result<()> {
+    const AHEAD: u64 = 4;
+    const MOST_AHEAD: u64 = 32;
+    let ahead = (AHEAD + bytes / OUTPUT_CHUNK as u64).min(MOST_AHEAD) as usize;
     let threads = threads.min(items);
     if threads <= 1 {
         let mut write = |buffer: &mut Vec<u8>| {
@@ -267,9 +272,7 @@ pub(crate) fn write_ordered_ahead(
         let (recycle, recycled) = crossbeam_channel::unbounded::<Vec<u8>>();
         let mut streams = Vec::with_capacity(threads);
         for first in 0..threads {
-            // Each encoder may run this many chunks ahead of the writer;
-            // enough to keep the writer fed without buffering excessive output.
-            let (sender, receiver) = crossbeam_channel::bounded::<EncodedChunk>(ahead.max(1));
+            let (sender, receiver) = crossbeam_channel::bounded::<EncodedChunk>(ahead);
             streams.push(receiver);
             let (encode, recycled) = (&encode, recycled.clone());
             std::thread::Builder::new()

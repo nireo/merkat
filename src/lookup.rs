@@ -24,7 +24,7 @@ use memmap2::Mmap;
 use crate::block::{LOOKUP_SLACK, Place, UNCERTAIN};
 use crate::database::{
     Binning, DatabaseHeader, DatabaseReader, Keys, LENGTH_BITS, LONG, PART_HEADER, PartHeader,
-    Positioned, Summary, Tail, hash_whole, invalid, pack_bases,
+    Positioned, Summary, Tail, damaged, hash_whole, pack_bases,
 };
 use crate::query::{normalize_bytes, pack_kmer128, pack_kmer192, pack_kmer256, revcomp64};
 use crate::superkmer::{Cutter, Minimizers, Scratch};
@@ -67,12 +67,12 @@ pub struct Database {
 
 /// Where the records of a group are.
 #[derive(Clone, Copy, Default)]
-struct Group {
+pub(crate) struct Group {
     /// Where the contents of its directory are, zero if it has no records.
-    directory: usize,
-    first_section: usize,
+    pub(crate) directory: usize,
+    pub(crate) first_section: usize,
     /// The bits of values in a block.
-    shift: u32,
+    pub(crate) shift: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -142,8 +142,10 @@ fn long_section(map: &[u8], at: u64) -> io::Result<u64> {
 /// What a directory says, before and in its entry, of a block without records.
 static NOTHING: [u32; 2] = [0; 2];
 
-fn damaged() -> io::Error {
-    invalid("damaged database")
+/// Where a directory's entry says its block ends in its section, in bytes.
+#[inline(always)]
+fn block_end(entry: u32) -> u32 {
+    8 * (entry & 0xffff)
 }
 
 impl Database {
@@ -305,16 +307,14 @@ impl Database {
         self.bins[bin as usize].passes
     }
 
-    /// Where the records of a group of a bin are: the bits of values of each
-    /// of its blocks, its first section, and where its directory is; `None`
-    /// if it has no records.
-    pub(crate) fn group(&self, bin: u32, pass: u32) -> Option<(u32, usize, usize)> {
+    /// Where the records of a group of a bin are; `None` if it has none.
+    pub(crate) fn group(&self, bin: u32, pass: u32) -> Option<Group> {
         let bin = self.bins[bin as usize];
         let group = match bin.passes {
             1 => bin.only,
             _ => self.groups[(bin.first + pass) as usize],
         };
-        (group.directory != 0).then_some((group.shift, group.first_section, group.directory))
+        (group.directory != 0).then_some(group)
     }
 
     /// Where the contents of a section are, and their length: zero if it has
@@ -323,16 +323,16 @@ impl Database {
         self.sections[index]
     }
 
-    /// What the directory at `directory` says of a block: where it ends in its
-    /// section, in units of eight bytes.
-    pub(crate) fn block_end(&self, directory: usize, block: u64) -> io::Result<u32> {
+    /// Where the directory of a group says a block of it ends in its section,
+    /// in bytes.
+    pub(crate) fn block_end(&self, group: &Group, block: u64) -> io::Result<u32> {
         // (Every entry was found to be in the file when it was opened.)
         let at = usize::try_from(block)
             .ok()
-            .and_then(|block| directory.checked_add(block.checked_mul(4)?))
+            .and_then(|block| group.directory.checked_add(block.checked_mul(4)?))
             .and_then(|at| self.map.get(at..at.checked_add(4)?))
             .ok_or_else(damaged)?;
-        Ok(u32::from_le_bytes(at.try_into().unwrap()) & 0xffff)
+        Ok(block_end(u32::from_le_bytes(at.try_into().unwrap())))
     }
 
     /// A reader of all its k-mers, in no particular order.
@@ -550,12 +550,8 @@ impl Database {
             return (None, false);
         }
         let (start, bytes) = self.sections[entry.section];
-        let from = if entry.number == 0 {
-            0
-        } else {
-            8 * (before & 0xffff)
-        };
-        let to = if self.section_bits == 0 { bytes } else { 8 * (end & 0xffff) };
+        let from = if entry.number == 0 { 0 } else { block_end(before) };
+        let to = if self.section_bits == 0 { bytes } else { block_end(end) };
         if from > to || to > bytes {
             return (None, true);
         }

@@ -398,6 +398,15 @@ fn open(path: &Path) -> io::Result<Source> {
     })
 }
 
+/// The database in a file, which it must be in to be read in any order: `why`
+/// says so otherwise.
+fn open_database(path: &Path, why: &str) -> io::Result<Database> {
+    let Source::File(file) = open(path)? else {
+        return Err(about(path)(io::Error::other(why)));
+    };
+    Database::of_file(file).map_err(about(path))
+}
+
 fn dump(args: DumpArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
     let dump = Dump::new(args.resources.threads)
@@ -420,13 +429,8 @@ fn query(args: QueryArgs) -> io::Result<()> {
         inputs.push(args.file.clone());
     }
     check_outputs(&inputs, &[&args.output])?;
-    let Source::File(database) = open(&args.database)? else {
-        let error = io::Error::other("k-mers can only be looked up in a file");
-        return Err(about(&args.database)(error));
-    };
-    let database = Database::of_file(database)
-        .map_err(about(&args.database))?
-        .with_threads(args.threads);
+    let why = "k-mers can only be looked up in a file";
+    let database = open_database(&args.database, why)?.with_threads(args.threads);
     let mut writer = LazyOutput::new(&args.output);
     if args.kmers.is_empty() {
         let kmers: Box<dyn Read + Send> = match open(&args.file)? {
@@ -527,11 +531,8 @@ fn ops(args: OpsArgs) -> io::Result<()> {
         .filter(args.filter.filter());
     let mut databases = Vec::with_capacity(named.len());
     for (_, path) in &named {
-        let Source::File(file) = open(path)? else {
-            let error = io::Error::other("databases are read in any order, so must be files");
-            return Err(about(path)(error));
-        };
-        databases.push(Database::of_file(file).map_err(about(path))?);
+        let why = "databases are read in any order, so must be files";
+        databases.push(open_database(path, why)?);
     }
     for ((name, _), database) in named.iter().zip(&databases) {
         operation = operation.input(name, database)?;
