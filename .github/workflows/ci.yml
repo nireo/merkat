@@ -35,7 +35,6 @@ jobs:
           workspaces: |
             . -> target
             bindings/python -> target
-            bindings/r/src/rust -> target
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
       # The vector code is chosen at compile time, so each instruction set
@@ -51,10 +50,10 @@ jobs:
           for target in aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
             cargo clippy --locked --release --lib --bins --target $target -- -D warnings
           done
-      - name: Clippy for the bindings
-        run: |
-          (cd bindings/python && cargo clippy --locked --release --all-targets -- -D warnings)
-          (cd bindings/r/src/rust && cargo clippy --locked --release --all-targets -- -D warnings)
+      # The R crate is linted in the R job: its build needs R.
+      - name: Clippy for the Python bindings
+        working-directory: bindings/python
+        run: cargo clippy --locked --release --all-targets -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -134,10 +133,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bindings/r/src/rust -> target
       - uses: r-lib/actions/setup-r@v2
+      - name: Clippy
+        working-directory: bindings/r/src/rust
+        run: cargo clippy --locked --release --all-targets -- -D warnings
       - name: Build and test
         run: |
           R CMD INSTALL bindings/r
