@@ -47,6 +47,11 @@ db[c("ACGTACGTACGTACGTACGTACGTACGTACG", "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT")]
 coverage <- merkat_database_counts_along(db, "ACGTACGTACGTACGTACGTACGTACGTACGTT")
 chunk <- merkat_database_read(db, n = 100000)
 merkat_database_close(db)
+
+# Union, intersection and differences of databases (see ?merkat_ops), by name;
+# returns the spectrum of the result
+spectrum <- merkat_ops("(a + b) - c", c(a = "x.merkat", b = "y.merkat", c = "z.merkat"),
+                       output = "out.merkat", threads = 8)
 ```
 
 ## Notes

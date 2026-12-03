@@ -605,3 +605,51 @@ def test_database_is_shared_by_threads(tmp_path: Path) -> None:
             thread.join()
         assert db.counts_along(sequence) == expected
     assert results == [expected] * 4
+
+
+@pytest.mark.parametrize("k", [5, 31, 40])
+def test_ops_combine_databases(tmp_path: Path, k: int) -> None:
+    samples = [
+        ["ACGTTGCAAGGCTTACGATCGATCGGATTACAGG" * 3, "A" * 60],
+        ["GGCTTACGATCGATCGGATTACAGGCCCATTAGA" * 2, "A" * 50],
+        ["TTTTGGGGCCCCAAAA" * 5],
+    ]
+    expected = [reference_counts(records, k, True) for records in samples]
+    paths = []
+    for index, records in enumerate(samples):
+        path = tmp_path / f"{index}.merkat"
+        merkat.count_records(records, k).write_binary(path)
+        paths.append(path)
+    a, b, c = expected
+    union = PyCounterRef(a) + PyCounterRef(b)
+    both = {kmer: max(count, b[kmer]) for kmer, count in a.items() if kmer in b}
+
+    def spectrum(counts: dict[str, int]) -> list[tuple[int, int]]:
+        return sorted(PyCounterRef(counts.values()).items())
+
+    out = tmp_path / "out.merkat"
+    with merkat.Database(paths[0]) as first:
+        rows = merkat.ops("x + y", {"x": first, "y": paths[1]}, out, threads=2)
+        assert rows == spectrum(union)
+        with merkat.Database(out) as made:
+            assert dict(made.items()) == union
+        # Without an output, only the spectrum.
+        assert merkat.ops("x *[max] y", {"x": first, "y": str(paths[1])}) == spectrum(both)
+    rows = merkat.ops("(a + b) - c", dict(zip("abc", paths)), out, min_count=2)
+    left = {kmer: count for kmer, count in union.items() if kmer not in c}
+    assert rows == spectrum(left)
+    with merkat.Database(out) as made:
+        assert dict(made.items()) == {kmer: count for kmer, count in left.items() if count >= 2}
+
+    with pytest.raises(ValueError, match="expected a name"):
+        merkat.ops("a +", {"a": paths[0]})
+    with pytest.raises(ValueError, match="no database for 'b'"):
+        merkat.ops("a + b", {"a": paths[0]})
+    with pytest.raises(ValueError, match="the expression has no 'c'"):
+        merkat.ops("a", {"a": paths[0], "c": paths[1]})
+    with pytest.raises(ValueError, match="must not be an input"):
+        merkat.ops("a", {"a": paths[0]}, paths[0])
+    with pytest.raises(TypeError):
+        merkat.ops("a", {"a": 7})  # type: ignore[dict-item]
+    with pytest.raises(OSError):
+        merkat.ops("a", {"a": tmp_path / "missing.merkat"})

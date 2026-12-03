@@ -360,6 +360,40 @@ merkat_database_read <- function(db, n = 100000) {
   .as_df(.unwrap(.Call(wrap__rust_merkat_database_read, db, n)))
 }
 
+#' Make the union, intersection or difference of databases
+#'
+#' `expression` says what to make of the databases by their names: `a + b` has
+#' the k-mers of either, `a * b` those of both, `a - b` those of `a` that `b`
+#' does not have, and `a ~ b` those of `a` with the counts in `b` subtracted,
+#' if more is left. `*` goes first, the others from left to right, and
+#' parentheses group. After `+` or `*`, a rule in brackets says how the count
+#' of a k-mer of both sides is made: `sum` (the default of `+`), `min` (that of
+#' `*`), `max`, `left`, `right`, or for `*` also `diff`; `a +[max] b`, for
+#' instance. `databases` names the files, as `c(a = "x.merkat", b =
+#' "y.merkat")`. The result is written to `output` if there is one, with the
+#' k-mers whose counts are within limits. Returns its count spectrum as a
+#' data.frame, of all its k-mers.
+#' @export
+merkat_ops <- function(expression, databases, output = NULL, threads = 1,
+                       min_count = 1, max_count = NULL) {
+  expression <- .check_scalar_string(expression, "expression")
+  databases <- unlist(databases)
+  if (!is.character(databases) || is.null(names(databases)) || any(names(databases) == "")) {
+    stop("`databases` must name every file, as c(a = \"x.merkat\")", call. = FALSE)
+  }
+  paths <- path.expand(unname(databases))
+  if (!is.null(output)) {
+    output <- path.expand(.check_scalar_string(output, "output"))
+  }
+  threads <- .check_scalar_numeric(threads, "threads")
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  max_count <- .check_optional_numeric(max_count, "max_count")
+  .as_df(.unwrap(.Call(
+    wrap__rust_merkat_ops, expression, names(databases), paths, output, threads,
+    min_count, max_count
+  )))
+}
+
 #' Have merkat_database_read start from the first entry again
 #' @export
 merkat_database_rewind <- function(db) {

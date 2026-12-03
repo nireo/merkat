@@ -382,6 +382,41 @@ assert_error(
   merkat_count_files_to_disk(fa, output = file.path(tmp, "missing_dir", "out.merkat"), k = 5, memory = "64M")
 )
 
+# Set operations on databases.
+ops_a <- file.path(tmp, "ops_a.merkat")
+ops_b <- file.path(tmp, "ops_b.merkat")
+ops_out <- file.path(tmp, "ops_out.merkat")
+merkat_write_binary(merkat_count_records(c("ACGTTGCAAGGCTTACGATCG", "AAAAAAAA"), k = 5), ops_a)
+merkat_write_binary(merkat_count_records(c("GGCTTACGATCGATCGGATTA", "AAAAAAA"), k = 5), ops_b)
+read_all <- function(path) {
+  db <- merkat_open_database(path)
+  rows <- sort_df(merkat_database_read(db, n = 1000))
+  merkat_database_close(db)
+  rows
+}
+a_rows <- read_all(ops_a)
+b_rows <- read_all(ops_b)
+both <- merge(a_rows, b_rows, by = "kmer")
+spectrum_of <- function(counts) {
+  tab <- table(counts)
+  data.frame(count = as.numeric(names(tab)), frequency = as.numeric(tab))
+}
+rows <- merkat_ops("a *[max] b", c(a = ops_a, b = ops_b), output = ops_out, threads = 2)
+assert_equal(rows, spectrum_of(pmax(both$count.x, both$count.y)))
+made <- read_all(ops_out)
+assert_equal(made$kmer, sort(both$kmer))
+assert_equal(made$count, pmax(both$count.x, both$count.y)[order(both$kmer)])
+only_a <- a_rows[!(a_rows$kmer %in% b_rows$kmer), ]
+assert_equal(merkat_ops("x - y", list(x = ops_a, y = ops_b)), spectrum_of(only_a$count))
+union_rows <- merkat_ops("a + b", c(a = ops_a, b = ops_b), output = ops_out, min_count = 2)
+assert_equal(sum(union_rows$frequency), as.double(nrow(a_rows) + nrow(b_rows) - nrow(both)))
+assert_true(nrow(read_all(ops_out)) > 0 && all(read_all(ops_out)$count >= 2))
+assert_error(merkat_ops("a +", c(a = ops_a)), "expected a name")
+assert_error(merkat_ops("a + b", c(a = ops_a)), "no database for 'b'")
+assert_error(merkat_ops("a", c(ops_a)), "must name every file")
+assert_error(merkat_ops("a", c(a = ops_a), output = ops_a), "must not be an input")
+assert_error(merkat_ops("a", c(a = file.path(tmp, "missing.merkat"))))
+
 # 5. Argument validation & error handling
 assert_error(merkat_counter(0))
 assert_error(merkat_counter(-1))

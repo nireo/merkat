@@ -10,6 +10,7 @@ from merkat._merkat import (
     count_files_to_disk,
     count_records,
     open_database,
+    ops,
     read_binary,
 )
 
@@ -23,5 +24,6 @@ __all__ = [
     "count_files_to_disk",
     "count_records",
     "open_database",
+    "ops",
     "read_binary",
 ]

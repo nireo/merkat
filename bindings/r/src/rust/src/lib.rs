@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use extendr_api::prelude::*;
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::{
-    CountFilter, Counter, Database, DiskCounter, Dump, Histogram, ParallelCounter, StrandMode,
+    CountFilter, Counter, Database, DiskCounter, Dump, Histogram, ParallelCounter, SetOperation,
+    StrandMode,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -668,6 +669,51 @@ fn rust_merkat_database_close(db: Robj) -> Result<()> {
     Ok(())
 }
 
+/// Make the union, intersection or difference of the databases at `paths`,
+/// named `names`, as `expression` says, write it to `output` if there is one,
+/// and return its spectrum.
+#[extendr]
+fn rust_merkat_ops(
+    expression: &str,
+    names: Strings,
+    paths: Strings,
+    output: Nullable<&str>,
+    threads: f64,
+    min_count: f64,
+    max_count: Nullable<f64>,
+) -> Result<List> {
+    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let filter = parse_filter(min_count, max_count)?;
+    let paths = parse_paths(paths)?;
+    let mut operation = SetOperation::parse(expression)
+        .map_err(r_err)?
+        .threads(threads)
+        .filter(filter);
+    let databases = paths
+        .iter()
+        .map(|path| Database::open(path).map_err(|error| r_err(format!("{}: {error}", path.display()))))
+        .collect::<Result<Vec<_>>>()?;
+    for (name, database) in names.iter().zip(&databases) {
+        if name.is_na() {
+            return Err(r_err("database names must not be NA"));
+        }
+        operation = operation.input(name.as_ref(), database).map_err(r_err)?;
+    }
+    let summary = match output {
+        Nullable::NotNull(output) => {
+            let output = parse_path(output, "output")?;
+            check_output_path(&paths, &output)?;
+            let file = File::create(&output).map_err(r_err)?;
+            let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+            let summary = operation.write_binary(&mut writer).map_err(r_err)?;
+            writer.flush().map_err(r_err)?;
+            summary
+        }
+        Nullable::Null => operation.summary().map_err(r_err)?,
+    };
+    Ok(spectrum(&summary.histogram))
+}
+
 extendr_module! {
     mod merkat;
     fn rust_merkat_counter;
@@ -699,4 +745,5 @@ extendr_module! {
     fn rust_merkat_database_verify;
     fn rust_merkat_database_is_open;
     fn rust_merkat_database_close;
+    fn rust_merkat_ops;
 }
