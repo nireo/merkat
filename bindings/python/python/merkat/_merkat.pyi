@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 import os
 import sys
 from typing import Any, Literal, TypeVar, overload
@@ -216,3 +216,12 @@ def count_records(
 
 def read_binary(path: PathLike) -> Counter: ...
 def open_database(path: PathLike, *, threads: int = 1) -> Database: ...
+def ops(
+    expression: str,
+    databases: Mapping[str, Database | PathLike],
+    output: PathLike | None = None,
+    *,
+    threads: int = 1,
+    min_count: int = 1,
+    max_count: int | None = None,
+) -> list[tuple[int, int]]: ...

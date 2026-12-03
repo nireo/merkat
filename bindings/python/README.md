@@ -38,6 +38,11 @@ with merkat.open_database("counts.merkat", threads=8) as db:
     coverage = db.counts_along("ACGTACGT...")
     for kmer, count in db.items():
         ...
+
+# Union, intersection and differences of databases (see `merkat ops --help`),
+# by name: Database objects or paths. Returns the spectrum of the result.
+spectrum = merkat.ops("(a + b) - c", {"a": "x.merkat", "b": "y.merkat", "c": "z.merkat"},
+                      "out.merkat", threads=8)
 ```
 
 ## Notes

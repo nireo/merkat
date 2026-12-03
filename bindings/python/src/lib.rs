@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::input::{self, Progress};
 use merkat::{
-    CountFilter, Counter, Database, DiskCounter, Dump, InputStats, ParallelCounter, StrandMode,
+    CountFilter, Counter, Database, DiskCounter, Dump, InputStats, ParallelCounter, SetOperation,
+    StrandMode,
 };
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
@@ -1535,6 +1536,77 @@ fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDa
     PyDatabase::new(py, path, threads)
 }
 
+/// Make the union, intersection or difference of databases, as `expression`
+/// says of them by their names (see `merkat ops --help`), and write it to
+/// `output` if there is one. `databases` maps names to `Database` objects or
+/// paths. Returns the count spectrum of the result, as sorted `(count,
+/// frequency)` pairs, of all its k-mers, including those that `min_count` and
+/// `max_count` leave out of `output`.
+#[pyfunction]
+#[pyo3(signature = (expression, databases, output = None, *, threads = 1, min_count = 1, max_count = None))]
+fn ops(
+    py: Python<'_>,
+    expression: &str,
+    databases: &Bound<'_, PyDict>,
+    output: Option<PathBuf>,
+    threads: usize,
+    min_count: u64,
+    max_count: Option<u64>,
+) -> PyResult<Vec<(u64, u64)>> {
+    if threads == 0 {
+        return Err(map_error(merkat::Error::InvalidThreads));
+    }
+    let mut operation = SetOperation::parse(expression)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?
+        .threads(threads)
+        .filter(make_filter(min_count, max_count));
+    let mut named: Vec<(String, Arc<Database>)> = Vec::with_capacity(databases.len());
+    let mut paths = Vec::new();
+    for (name, database) in databases.iter() {
+        let name: String = name
+            .extract()
+            .map_err(|_| PyTypeError::new_err("database names must be strings"))?;
+        let opened = if let Ok(database) = database.cast::<PyDatabase>() {
+            let database = database.get();
+            paths.push(database.path.clone());
+            database.get_open()?
+        } else {
+            let path: PathBuf = database.extract().map_err(|_| {
+                PyTypeError::new_err("databases must be Database objects or paths")
+            })?;
+            let opened = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
+            paths.push(path);
+            Arc::new(opened)
+        };
+        named.push((name, opened));
+    }
+    if let Some(output) = &output {
+        check_output_path(&paths, output)?;
+    }
+    for (name, database) in &named {
+        operation = operation
+            .input(name, database)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    }
+    let result = py.detach(|| -> std::io::Result<_> {
+        let summary = match &output {
+            Some(output) => {
+                let file = File::create(output)?;
+                let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+                let summary = operation.write_binary(&mut writer)?;
+                writer.flush()?;
+                summary
+            }
+            None => operation.summary()?,
+        };
+        Ok(summary.histogram.rows().to_vec())
+    });
+    result.map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput => PyValueError::new_err(error.to_string()),
+        _ => map_io_error(error),
+    })
+}
+
 #[pymodule]
 fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1548,5 +1620,6 @@ fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(count_records, m)?)?;
     m.add_function(wrap_pyfunction!(read_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_database, m)?)?;
+    m.add_function(wrap_pyfunction!(ops, m)?)?;
     Ok(())
 }
