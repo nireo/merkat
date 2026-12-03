@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so that new clippy lints arrive with a deliberate bump, not
+  # unannounced; 1.99 already adds six.
+  RUST_VERSION: 1.95.0
+
+jobs:
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: clippy
+          targets: aarch64-unknown-linux-gnu, x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            bindings/python -> target
+            bindings/r/src/rust -> target
+      - name: Clippy
+        run: cargo clippy --locked --release --all-targets -- -D warnings
+      # The vector code is chosen at compile time, so each instruction set
+      # is its own build. --target keeps the flags off build scripts.
+      - name: Clippy for AVX2 and AVX-512
+        run: |
+          for cpu in x86-64-v3 x86-64-v4; do
+            RUSTFLAGS="-C target-cpu=$cpu" cargo clippy --locked --release --lib --bins \
+              --target x86_64-unknown-linux-gnu --target-dir target/$cpu -- -D warnings
+          done
+      - name: Clippy for Arm Linux and Windows
+        run: |
+          for target in aarch64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+            cargo clippy --locked --release --lib --bins --target $target -- -D warnings
+          done
+      - name: Clippy for the bindings
+        run: |
+          (cd bindings/python && cargo clippy --locked --release --all-targets -- -D warnings)
+          (cd bindings/r/src/rust && cargo clippy --locked --release --all-targets -- -D warnings)
+
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64, SSE2
+            os: ubuntu-latest
+          - name: Linux x86-64, AVX2
+            os: ubuntu-latest
+            cpu: x86-64-v3
+          - name: Linux Arm
+            os: ubuntu-24.04-arm
+          - name: macOS Arm
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.cpu }}
+      - name: Test
+        env:
+          RUSTFLAGS: ${{ matrix.cpu && format('-C target-cpu={0}', matrix.cpu) || '' }}
+        run: cargo test --locked --release
+
+  asan:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-29
+      - uses: Swatinem/rust-cache@v2
+      - name: Library tests under AddressSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          # Some tests ask for impossible allocations on purpose; without
+          # this ASan aborts instead of letting the allocation fail.
+          ASAN_OPTIONS: allocator_may_return_null=1
+        run: cargo test --locked --release --lib --target x86_64-unknown-linux-gnu
+
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/python -> target
+      - uses: actions/setup-python@v7
+        with:
+          # The oldest Python the abi3 wheel supports
+          python-version: "3.11"
+      - name: Build and test
+        working-directory: bindings/python
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin pytest numpy
+          maturin develop --release
+          pytest -q tests
+
+  r:
+    name: R bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/r/src/rust -> target
+      - uses: r-lib/actions/setup-r@v2
+      - name: Build and test
+        run: |
+          R CMD INSTALL bindings/r
+          Rscript bindings/r/tests/test_merkat.R
