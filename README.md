@@ -74,6 +74,24 @@ there, merkat takes 0.4 to 0.7 s. The results are the same.
 | Subtraction, merkat | **1.04 s** | 3.6 s | 176 MB |
 | Subtraction, KMC | 6.25 s | 17.5 s | 2.6 GB |
 
+**Conversions** of the database of the C. elegans R1 reads (263 million
+31-mers), on all 10 cores: wall time and peak memory, the median of 3 runs, and
+of one within 1 GiB. KMC converts between its databases and KFF files. Every
+result holds the k-mers that were counted, as kmc_tools reads them.
+
+| | merkat | merkat, `-m 1G` | KMC |
+|---|---:|---:|---:|
+| KMC to KFF | **0.70 s**, 486 MB | 0.70 s, 468 MB | 2.03 s, 585 MB |
+| KFF to KMC | **1.17 s**, 2.6 GB | 1.73 s, 705 MB | 1.37 s, 770 MB |
+| merkat to KMC | 1.43 s, 2.8 GB | 2.41 s, 725 MB | |
+| merkat to KFF | 0.93 s, 31 MB | 0.92 s, 31 MB | |
+| KMC to merkat | 0.92 s, 3.1 GB | 1.38 s, 525 MB | |
+| KFF to merkat | 0.95 s, 3.0 GB | 1.35 s, 354 MB | |
+
+Counting the R1 reads straight into a KMC database takes 4.9 s, and into a KFF
+file 4.3 s, against 3.6 s into merkat's own, also within 1 GiB; KMC takes 22 s
+for either.
+
 ## Usage
 
 ```sh
@@ -100,6 +118,12 @@ merkat histogram counts.merkat > counts.hist
 # Combine databases: the k-mers of both, and those of either but not of a third
 merkat ops 'a * b' a=sample1.merkat b=sample2.merkat -o shared.merkat
 merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.merkat
+
+# KMC databases and KFF files, counted straight into or converted
+merkat count -k 31 --format kmc reads.fastq.gz -o counts  # counts.kmc_pre, counts.kmc_suf
+merkat count -k 31 --format kff reads.fastq.gz -o counts.kff
+merkat convert counts.kmc_pre -o counts.merkat
+merkat convert counts.merkat -o counts.kff --min-count 2
 ```
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.
@@ -114,8 +138,14 @@ merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.m
   counts. `*` goes first. Counts of k-mers on both sides are added by `+` and
   the smaller kept by `*`; `+[max]`, `*[sum]` and the like choose another of
   sum, min, max, left, right, and for `*`, diff.
+- `convert` reads merkat databases, KMC databases (of KMC 1 or 2, named by either
+  file or by what their names start with) and KFF files of any kind of section,
+  and writes any of them, as the output's extension or `--to` says. KMC holds
+  k-mers of up to 256 bases, and counts up to 4294967295. KFF files are written
+  as sorted sections with an index, which kmc_tools reads.
 - All cores are used unless you set `-t`.
-- Memory is limited for k up to 32. Longer k-mers are counted in memory.
+- Memory is limited when counting k up to 32; longer k-mers are counted in
+  memory. `convert` stays within it for any k.
 
 See `merkat <command> --help` for the rest.
 
@@ -153,7 +183,9 @@ fn main() -> std::io::Result<()> {
 
 `ParallelCounter` counts on several threads, `DiskCounter` within a memory limit,
 `Database` looks k-mers up in a file without loading it, `SetOperation` combines
-databases, and `Dump` exports them.
+databases, and `Dump` exports them. `Convert` converts between merkat databases,
+KMC databases and KFF files, and `Convert::from(counter)` writes what a `Counter`
+counted as any of them.
 
 ## Python
 
@@ -221,5 +253,6 @@ cargo clippy --all-targets -- -D warnings
 
 `RUSTFLAGS="-C target-cpu=native"` builds for the machine's own vector
 instructions. The benchmarks are in `benches/`: `reads.py` for the read sets,
-`compare.py` for the small inputs, `lookups.py` for lookups, and `ab.py` to
+`compare.py` for the small inputs, `lookups.py` for lookups, `setops.py` and
+`convert.py` for set operations and conversions against KMC's, and `ab.py` to
 compare two builds.

@@ -1181,3 +1181,129 @@ fn ops_combine_databases_as_the_expression_says() {
     let failed = run(&["ops", "a + b", &a, &other, "-o", &out], b"");
     assert!(String::from_utf8_lossy(&failed.stderr).contains("'a' has k = 5, but 'b' k = 6"));
 }
+
+/// A run that must succeed.
+fn succeed(args: &[&str]) -> Output {
+    let output = run(args, b"");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn kmers_stay_the_same_through_kmc_and_kff() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(300, 170));
+    let scratch = temp.0.join("scratch");
+    fs::create_dir(&scratch).unwrap();
+    let scratch = scratch.to_str().unwrap();
+    let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
+    let (merkat, kmc, kff, back) = (path("c.merkat"), path("c"), path("c.kff"), path("b.merkat"));
+    // What a merkat database of a KMC database or a KFF file holds.
+    let held = |file: &str, to: &str| {
+        succeed(&["convert", file, "-o", &back, "--to", to]);
+        table(&succeed(&["dump", &back]))
+    };
+    let strands: [&[&str]; 2] = [&[], &["--forward"]];
+    for (k, strand) in [("5", 0), ("31", 1), ("32", 0), ("45", 0), ("64", 1), ("140", 0)] {
+        let common = [&["count", "-k", k, "-t", "3"], strands[strand], &[&input]].concat();
+        let expected = table(&succeed(&common));
+        assert!(!expected.is_empty());
+        succeed(&[&common[..], &["--format", "binary", "-o", &merkat]].concat());
+        let histogram = succeed(&["histogram", &merkat]).stdout;
+
+        // From merkat to KMC, to KFF, and back; then the other way round,
+        // within a limit on memory, which leaves no temporary files. (Sorting
+        // on disk takes more k-mers than these: the unit tests set a smaller
+        // limit.)
+        succeed(&["convert", &merkat, "-o", &kmc, "--to", "kmc", "-t", "2"]);
+        succeed(&["convert", &format!("{kmc}.kmc_suf"), "-o", &kff]);
+        assert_eq!(held(&kff, "merkat"), expected, "k={k}");
+        assert_eq!(succeed(&["histogram", &back]).stdout, histogram, "k={k}");
+        let disk = ["-m", "64M", "--temp-dir", scratch];
+        succeed(&[&["convert", &merkat, "-o", &kff][..], &disk].concat());
+        succeed(&[&["convert", &kff, "-o", &kmc, "--to", "kmc"][..], &disk].concat());
+        assert_eq!(held(&kmc, "merkat"), expected, "k={k} on disk");
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+
+        // Counted straight into either, in memory and, where it can be, on
+        // disk.
+        let mut ways = vec![common.clone()];
+        if k.parse::<usize>().unwrap() <= 32 {
+            ways.push([&common[..], &disk].concat());
+        }
+        for way in ways {
+            succeed(&[&way[..], &["--format", "kmc", "-o", &kmc]].concat());
+            assert_eq!(held(&kmc, "merkat"), expected, "{way:?} to KMC");
+            succeed(&[&way[..], &["--format", "kff", "-o", &kff]].concat());
+            assert_eq!(held(&kff, "merkat"), expected, "{way:?} to KFF");
+        }
+
+        // Filtered: a merkat database keeps the histogram of all it was
+        // given.
+        let mut repeated = expected.clone();
+        repeated.retain(|_, count| (2..=5).contains(count));
+        let filter = ["--min-count", "2", "--max-count", "5"];
+        for to in [&format!("{kmc}.kmc_pre"), &kff] {
+            succeed(&[&["convert", &merkat, "-o", to][..], &filter].concat());
+            assert_eq!(held(to, "merkat"), repeated, "k={k} filtered to {to}");
+        }
+        succeed(&["convert", &merkat, "-o", &kff]);
+        succeed(&[&["convert", &kff, "-o", &back][..], &filter].concat());
+        assert_eq!(table(&succeed(&["dump", &back])), repeated, "k={k} filtered");
+        assert_eq!(succeed(&["histogram", &back, "--all"]).stdout, histogram, "k={k}");
+    }
+}
+
+#[test]
+fn conversions_say_what_is_wrong() {
+    let temp = TempDir::new();
+    let merkat = temp.file("c.merkat", b"");
+    let fasta = temp.file("r.fa", b">a\nACGTACGTTTGACCATTGACGGA\n");
+    succeed(&["count", "-k", "5", &fasta, "--format", "binary", "-o", &merkat]);
+    let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
+    let (kmc, kff) = (path("c"), path("c.kff"));
+    succeed(&["convert", &merkat, "-o", &kmc, "--to", "kmc"]);
+    succeed(&["convert", &merkat, "-o", &kff]);
+    let long = temp.file("long.fa", &[b">a\n".as_slice(), &[b'A'; 300], b"\n"].concat());
+    let missing = path("missing.merkat");
+    let (prefixes, suffixes) = (format!("{kmc}.kmc_pre"), format!("{kmc}.kmc_suf"));
+    for (args, message) in [
+        (vec!["convert", &merkat, "-o", &path("x")], "say what to convert to with --to"),
+        (vec!["convert", &merkat, "-o", &path("x.merkat")], "of that format already"),
+        (vec!["convert", &prefixes, "-o", &suffixes], "of that format already"),
+        (vec!["convert", &kmc, "-o", &prefixes, "--to", "kff"], "output must not be an input"),
+        (vec!["convert", &kff, "-o", &kff, "--to", "merkat"], "output must not be an input"),
+        (vec!["convert", &merkat, "-o", "-", "--to", "kmc"], "a KMC database is two files"),
+        (vec!["convert", "-", "-o", &kff], "only a file can be converted"),
+        (vec!["convert", &missing, "-o", &kff], "missing.merkat"),
+        (vec!["convert", &fasta, "-o", &kff], "not a merkat database, KMC database or KFF"),
+        (vec!["count", "-k", "5", &fasta, "--format", "kmc"], "a KMC database is two files"),
+        (vec!["count", "-k", "5", &fasta, "--format", "kmc", "--sorted", "-o", &kmc], "leave out --sorted"),
+        (vec!["count", "-k", "5", &fasta, "--format", "kff", "--sorted", "-o", &kff], "leave out --sorted"),
+        (vec!["count", "-k", "257", &long, "--format", "kmc", "-o", &path("l")], "up to 256 bases"),
+    ] {
+        let failed = run(&args, b"");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && stderr.contains(message), "{args:?}: {stderr}");
+    }
+    // Nothing was written in place of what was refused.
+    let mut left: Vec<String> = fs::read_dir(&temp.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["c.kff", "c.kmc_pre", "c.kmc_suf", "c.merkat", "long.fa", "r.fa"]);
+    // A damaged KMC database or KFF file.
+    let bytes = fs::read(&suffixes).unwrap();
+    fs::write(&suffixes, &bytes[..bytes.len() - 3]).unwrap();
+    let failed = run(&["convert", &kmc, "-o", &path("y.merkat")], b"");
+    assert!(!failed.status.success(), "{}", String::from_utf8_lossy(&failed.stderr));
+    let bytes = fs::read(&kff).unwrap();
+    fs::write(&kff, &bytes[..bytes.len() / 2]).unwrap();
+    let failed = run(&["convert", &kff, "-o", &path("y.merkat")], b"");
+    assert!(!failed.status.success(), "{}", String::from_utf8_lossy(&failed.stderr));
+}

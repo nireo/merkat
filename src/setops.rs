@@ -29,7 +29,7 @@ use std::sync::{Mutex, PoisonError};
 use crate::block::{Block, SLACK, TARGET_RECORDS, mask};
 use crate::database::{
     Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, Kind, PART_HEADER, PartHeader,
-    Positioned, Records, SectionWriter, Summary, damaged, invalid, value_bin_bits,
+    Positioned, Records, SectionWriter, Summary, compare, damaged, invalid, value_bin_bits,
 };
 use crate::histogram::Tally;
 use crate::lookup;
@@ -261,20 +261,6 @@ fn flatten(node: Node) -> Node {
         }
     }
     Node::Apply(op, rule, flat)
-}
-
-/// How two keys compare: by their values, and then by what keys have beside
-/// them, as a little-endian number for k <= 128, and by its bytes for longer k.
-#[inline(always)]
-fn compare(keys: Keys, size: usize, a: &Records, i: usize, b: &Records, j: usize) -> Ordering {
-    a.values[i].cmp(&b.values[j]).then_with(|| {
-        let (x, y) = (&a.extra[i * size..][..size], &b.extra[j * size..][..size]);
-        match keys {
-            Keys::Packed => Ordering::Equal,
-            Keys::Wide => x.iter().rev().cmp(y.iter().rev()),
-            Keys::Whole => x.cmp(y),
-        }
-    })
 }
 
 /// Make `out` what `op` with `rule` makes of `a` and `b`.

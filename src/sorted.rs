@@ -31,6 +31,10 @@ use crate::table::{self, Buckets, PackedCounts};
 use crate::table_wide::{self, HighKey, PackedCountsWide};
 use crate::{CountFilter, Counter, Counts, dispatch_wide};
 
+mod long;
+
+pub(crate) use long::{LongBatch, LongSorter, merge_records, sort_records};
+
 /// Bytes of a record in a bucket.
 const WORD: usize = 8;
 /// Records collected before they are grouped and handed to their buckets

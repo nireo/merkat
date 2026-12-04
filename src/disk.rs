@@ -44,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use crate::convert::{KffFile, KmcWriter, Sections};
 use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWriter, Summary};
 use crate::histogram::{Histogram, Tallies};
 use crate::parallel::{ParallelCounter, ParallelInput};
@@ -1026,6 +1027,65 @@ impl DiskCounts {
         let summary = Summary::of(tallies.finish(), filter);
         writer.finish(&summary)?;
         Ok(summary)
+    }
+
+    /// Count every bin and write a KMC database, of the first version, to its
+    /// two files: that of prefixes (`.kmc_pre`) and that of suffixes
+    /// (`.kmc_suf`). K-mers are sorted as [`DiskCounts::sorted`] sorts them.
+    /// Counts above 4294967295, which KMC does not hold, are written as that.
+    /// Does not flush; failures may leave partial output.
+    pub fn write_kmc(self, mut prefixes: impl Write, mut suffixes: impl Write) -> io::Result<Summary> {
+        // Every k-mer of the input may be a distinct one, and of any count.
+        let kmc = KmcWriter::new(self.k, self.strand, self.kmers(), u64::MAX, self.filter)?;
+        suffixes.write_all(b"KMCS")?;
+        let summary = self.count_sorted(&mut suffixes, |entries, output| {
+            kmc.encode(entries.map(|(key, count)| ([key], count)), output)
+        })?;
+        suffixes.write_all(b"KMCS")?;
+        kmc.finish(&mut prefixes)?;
+        Ok(summary)
+    }
+
+    /// Count every bin and write a KFF file, of sections of up to 65,536
+    /// k-mers as they are counted, each sorted, which is what KMC needs of
+    /// them. Counts above 4294967295 are written as that, as KMC does. Does
+    /// not flush; failures may leave partial output.
+    pub fn write_kff(self, mut writer: impl Write) -> io::Result<Summary> {
+        /// Records of a section, at most.
+        const SECTION: usize = 1 << 16;
+        let (k, filter) = (self.k, self.filter);
+        let sections = Sections::new(k, u64::from(u32::MAX), filter);
+        let mut file = KffFile::new(&mut writer, self.strand, true, sections)?;
+        let tallies = Tallies::default();
+        // A section, of records of a k-mer and its count, sorted and written.
+        let section = |records: &mut Vec<u64>, output: &mut Output<'_>| {
+            sorted::sort_records(records, 2);
+            sections.push(records, 2, output.buffer());
+            records.clear();
+            output.added()
+        };
+        self.count(&mut file, 0, |_, updates, output| {
+            let mixer = updates.mixer();
+            let mut tally = tallies.take();
+            let mut records = Vec::with_capacity(2 * SECTION);
+            let drained = updates.drain(filter, Some(&mut tally), |keys, counts| {
+                for (&key, &count) in keys.iter().zip(counts) {
+                    records.extend_from_slice(&[mixer.unmix(key), count]);
+                    if records.len() == 2 * SECTION {
+                        section(&mut records, output)?;
+                    }
+                }
+                Ok(())
+            });
+            tallies.put(tally);
+            drained?;
+            match records.is_empty() {
+                true => Ok(()),
+                false => section(&mut records, output),
+            }
+        })?;
+        file.finish()?;
+        Ok(Summary::of(tallies.finish(), filter))
     }
 
     /// Count every bin into a sorter, then write its buckets, each as

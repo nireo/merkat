@@ -323,6 +323,11 @@ impl Database {
         self.sections[index]
     }
 
+    /// How many sections there are, of which some may have no records.
+    pub(crate) fn sections(&self) -> usize {
+        self.sections.len()
+    }
+
     /// Where the directory of a group says a block of it ends in its section,
     /// in bytes.
     pub(crate) fn block_end(&self, group: &Group, block: u64) -> io::Result<u32> {
@@ -832,6 +837,45 @@ impl Wanted for KeysAlong<'_> {
     }
 }
 
+/// The value of a k-mer of more than 32 bases, of the strand that `strand`
+/// keeps, and with what its key has beside it, of `size` bytes, added to
+/// `extra`; `None` if it has other bases than A, C, G and T. `scratch` holds
+/// the strands of the longest.
+pub(crate) fn long_value(
+    kmer: &[u8],
+    strand: StrandMode,
+    size: usize,
+    extra: &mut Vec<u8>,
+    scratch: &mut (Vec<u8>, Vec<u8>),
+) -> Option<u64> {
+    /// The low word is said by the value and the high part.
+    fn seek<H: HighKey>((hi, lo): (H, u64), size: usize, extra: &mut Vec<u8>) -> u64 {
+        extra.extend_from_slice(&hi.to_extra()[..size]);
+        mix_lo(hi, lo)
+    }
+    let start = extra.len();
+    let value = match kmer.len() {
+        ..=40 => {
+            let (hi, lo) = pack_kmer128(kmer, strand)?;
+            seek((hi as u16, lo), size, extra)
+        }
+        41..=48 => {
+            let (hi, lo) = pack_kmer128(kmer, strand)?;
+            seek((hi as u32, lo), size, extra)
+        }
+        49..=64 => seek(pack_kmer128(kmer, strand)?, size, extra),
+        65..=96 => seek(pack_kmer192(kmer, strand)?, size, extra),
+        97..=128 => seek(pack_kmer256(kmer, strand)?, size, extra),
+        _ => {
+            let (forward, reverse) = scratch;
+            pack_bases(normalize_bytes(kmer, strand, forward, reverse)?, extra);
+            hash_whole(&extra[start..])
+        }
+    };
+    debug_assert_eq!(extra.len() - start, size);
+    Some(value)
+}
+
 /// Keys of k > 32.
 struct LongKeys<'a> {
     database: &'a Database,
@@ -875,37 +919,9 @@ impl<'a> LongKeys<'a> {
 
     /// The value of a k-mer, what is beside it having been added.
     fn value(&mut self, kmer: &[u8]) -> Option<u64> {
-        /// The low word is said by the value and the high part.
-        fn seek<H: HighKey>((hi, lo): (H, u64), size: usize, extra: &mut Vec<u8>) -> u64 {
-            extra.extend_from_slice(&hi.to_extra()[..size]);
-            mix_lo(hi, lo)
-        }
-        let size = self.database.extra;
-        let strand = self.database.header.strand;
-        let start = self.extra.len();
-        let value = match kmer.len() {
-            ..=40 => {
-                let (hi, lo) = pack_kmer128(kmer, strand)?;
-                seek((hi as u16, lo), size, &mut self.extra)
-            }
-            41..=48 => {
-                let (hi, lo) = pack_kmer128(kmer, strand)?;
-                seek((hi as u32, lo), size, &mut self.extra)
-            }
-            49..=64 => seek(pack_kmer128(kmer, strand)?, size, &mut self.extra),
-            65..=96 => seek(pack_kmer192(kmer, strand)?, size, &mut self.extra),
-            97..=128 => seek(pack_kmer256(kmer, strand)?, size, &mut self.extra),
-            _ => {
-                let (forward, reverse) = &mut self.scratch;
-                pack_bases(
-                    normalize_bytes(kmer, strand, forward, reverse)?,
-                    &mut self.extra,
-                );
-                hash_whole(&self.extra[start..])
-            }
-        };
-        debug_assert_eq!(self.extra.len() - start, self.database.extra);
-        Some(value)
+        let database = self.database;
+        let (strand, size) = (database.header.strand, database.extra);
+        long_value(kmer, strand, size, &mut self.extra, &mut self.scratch)
     }
 }
 

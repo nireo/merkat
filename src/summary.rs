@@ -47,6 +47,8 @@ pub(crate) fn write(
     let format = match args.format {
         OutputFormat::Tsv => "tsv",
         OutputFormat::Binary => "binary",
+        OutputFormat::Kmc => "kmc",
+        OutputFormat::Kff => "kff",
     };
     let output = or_null(args.output.as_deref(), |output| {
         format!(

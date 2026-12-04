@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 mod block;
+mod convert;
 pub mod database;
 mod disk;
 mod dump;
@@ -25,6 +26,7 @@ mod superkmer;
 mod table;
 mod table_wide;
 
+pub use convert::{Convert, Format, kmc_paths};
 pub use database::Summary;
 #[doc(hidden)]
 pub use disk::bypass_cache;

@@ -11,8 +11,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
-    CountFilter, Database, DiskCounter, Dump, Histogram, ParallelCounter, ParallelInput,
-    SetOperation, StrandMode,
+    Convert, CountFilter, Database, DiskCounter, Dump, Format, Histogram, ParallelCounter,
+    ParallelInput, SetOperation, StrandMode, kmc_paths,
 };
 use output::OutputFile;
 
@@ -42,12 +42,35 @@ enum Command {
     /// Make a database of the union, intersection or difference of others,
     /// which are read through once and not loaded
     Ops(OpsArgs),
+    /// Convert between merkat databases, KMC databases and KFF files
+    Convert(ConvertArgs),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FormatArg {
+    Merkat,
+    Kmc,
+    Kff,
+}
+
+impl From<FormatArg> for Format {
+    fn from(format: FormatArg) -> Self {
+        match format {
+            FormatArg::Merkat => Format::Merkat,
+            FormatArg::Kmc => Format::Kmc,
+            FormatArg::Kff => Format::Kff,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum OutputFormat {
     Tsv,
     Binary,
+    /// A KMC database, of two files: '.kmc_pre' and '.kmc_suf'
+    Kmc,
+    /// A KFF file
+    Kff,
 }
 
 /// Which k-mers to write, by how often they were seen.
@@ -79,8 +102,9 @@ struct ResourceArgs {
           hide_default_value = true)]
     threads: usize,
     /// Work within about this much memory, such as 4G or 500M, and keep what
-    /// does not fit in a temporary file (k <= 32) [default: three quarters of
-    /// the machine's memory]
+    /// does not fit in temporary files: for k <= 32 when counting or sorting a
+    /// dump, for any k when converting [default: three quarters of the
+    /// machine's memory]
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,
     /// Directory for temporary files, where they are needed [default: the
@@ -131,10 +155,13 @@ struct CountArgs {
     /// Print the wall time of each phase on stderr
     #[arg(long)]
     timings: bool,
-    /// Output encoding (binary files can be exported with 'merkat dump')
+    /// Output encoding (binary files can be exported with 'merkat dump'). KMC
+    /// databases, and KFF files of k <= 32, hold counts of up to 4294967295,
+    /// and larger ones as that
     #[arg(long = "format", value_enum, default_value = "tsv")]
     format: OutputFormat,
-    /// Output file; '-' means stdout [default: - unless there is a --histogram]
+    /// Output file; '-' means stdout [default: - unless there is a --histogram].
+    /// For a KMC database, what the names of its two files start with
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Report periodic progress and a final summary on stderr
@@ -245,6 +272,29 @@ struct OpsArgs {
     threads: usize,
 }
 
+#[derive(Args)]
+#[command(after_help = "Examples:
+  merkat convert counts.kmc_pre -o counts.merkat
+  merkat convert counts.merkat -o counts.kff
+  merkat convert counts.kff -o counts --to kmc")]
+struct ConvertArgs {
+    /// A merkat database, a KMC database (either of its files, or what their
+    /// names start with) or a KFF file, as its first bytes say
+    input: PathBuf,
+    /// Output file; for a KMC database, what the names of its two files start
+    /// with
+    #[arg(short, long)]
+    output: PathBuf,
+    /// What to convert to [default: what the extension of the output says:
+    /// .merkat, .kmc_pre or .kmc_suf, or .kff]
+    #[arg(long, value_enum)]
+    to: Option<FormatArg>,
+    #[command(flatten)]
+    filter: FilterArgs,
+    #[command(flatten)]
+    resources: ResourceArgs,
+}
+
 fn all_cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -326,6 +376,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Query(args) => query(args),
         Command::Histogram(args) => histogram(args),
         Command::Ops(args) => ops(args),
+        Command::Convert(args) => convert(args),
     }
 }
 
@@ -364,6 +415,19 @@ fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Write a KMC database, of which `stem` names the files, as `write` does.
+fn write_kmc(
+    stem: &Path,
+    write: impl FnOnce(&mut dyn Write, &mut dyn Write) -> io::Result<Summary>,
+) -> io::Result<Summary> {
+    let (prefixes, suffixes) = kmc_paths(stem);
+    let (mut prefixes, mut suffixes) = (LazyOutput::new(&prefixes), LazyOutput::new(&suffixes));
+    let summary = write(&mut prefixes, &mut suffixes)?;
+    prefixes.flush()?;
+    suffixes.flush()?;
+    Ok(summary)
 }
 
 fn output_writer(output: &Path) -> io::Result<Box<dyn Write>> {
@@ -552,6 +616,65 @@ fn ops(args: OpsArgs) -> io::Result<()> {
     Ok(())
 }
 
+fn convert(args: ConvertArgs) -> io::Result<()> {
+    let to = match args.to {
+        Some(format) => Format::from(format),
+        None => Format::of_name(&args.output).ok_or_else(|| {
+            io::Error::other("say what to convert to with --to, or by the output's extension")
+        })?,
+    };
+    if is_stdio(&args.input) {
+        return Err(io::Error::other("only a file can be converted, not '-'"));
+    }
+    let convert = Convert::open(&args.input)
+        .map_err(about(&args.input))?
+        .threads(args.resources.threads)
+        .memory(args.resources.memory())
+        .directory(args.resources.directory())
+        .filter(args.filter.filter());
+    if convert.format() == to {
+        return Err(io::Error::other("the input is of that format already"));
+    }
+    if to == Format::Kmc && is_stdio(&args.output) {
+        return Err(io::Error::other(
+            "a KMC database is two files: name them with --output, not '-'",
+        ));
+    }
+    let inputs = match convert.format() {
+        Format::Kmc => {
+            let (prefixes, suffixes) = kmc_paths(&args.input);
+            vec![prefixes, suffixes]
+        }
+        _ => vec![args.input.clone()],
+    };
+    let outputs = match to {
+        Format::Kmc => {
+            let (prefixes, suffixes) = kmc_paths(&args.output);
+            vec![prefixes, suffixes]
+        }
+        _ => vec![args.output.clone()],
+    };
+    let named: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
+    check_outputs(&inputs, &named)?;
+    let written = match to {
+        Format::Merkat | Format::Kff => {
+            let mut writer = LazyOutput::new(&args.output);
+            let written = match to {
+                Format::Merkat => convert.write_merkat(&mut writer),
+                _ => convert.write_kff(&mut writer),
+            };
+            written.and_then(|_| writer.flush())
+        }
+        Format::Kmc => {
+            let (mut prefixes, mut suffixes) =
+                (LazyOutput::new(&outputs[0]), LazyOutput::new(&outputs[1]));
+            let written = convert.write_kmc(&mut prefixes, &mut suffixes);
+            written.and_then(|_| prefixes.flush().and(suffixes.flush()))
+        }
+    };
+    written.map_err(about(&args.input))
+}
+
 fn write_histogram(
     histogram: &Histogram,
     full: Option<CountFilter>,
@@ -594,16 +717,35 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
         return Err(io::Error::other("stdin ('-') may only be specified once"));
     }
-    if args.sorted && args.format == OutputFormat::Binary {
-        return Err(io::Error::other(
-            "databases are not sorted; use 'merkat dump --sorted' to write one so",
-        ));
+    if args.sorted && args.format != OutputFormat::Tsv {
+        return Err(io::Error::other(match args.format {
+            OutputFormat::Kmc => "KMC databases are sorted: leave out --sorted",
+            OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out --sorted",
+            _ => "databases are not sorted; use 'merkat dump --sorted' to write one so",
+        }));
     }
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
-    let outputs = [&args.output, &args.histogram, &args.summary];
-    let outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
+    let kmc = match (&args.output, args.format) {
+        (Some(output), OutputFormat::Kmc) if is_stdio(output) => {
+            return Err(io::Error::other(
+                "a KMC database is two files: name them with --output, not '-'",
+            ));
+        }
+        (Some(output), OutputFormat::Kmc) => {
+            Format::Kmc.check_k(args.k)?;
+            let (prefixes, suffixes) = kmc_paths(output);
+            vec![prefixes, suffixes]
+        }
+        _ => Vec::new(),
+    };
+    let outputs = match kmc.is_empty() {
+        true => [&args.output, &args.histogram, &args.summary],
+        false => [&None, &args.histogram, &args.summary],
+    };
+    let mut outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
+    outputs.extend(kmc.iter().map(PathBuf::as_path));
     // Open outputs only after all input has been read and validated.
     check_outputs(&args.inputs, &outputs)?;
     let started = Instant::now();
@@ -693,11 +835,15 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     let temporary_bytes = bins.temporary_bytes();
     let summary = match (&args.output, args.format) {
         (None, _) => Summary::of(bins.histogram()?, filter),
+        (Some(output), OutputFormat::Kmc) => {
+            write_kmc(output, |prefixes, suffixes| bins.write_kmc(prefixes, suffixes))?
+        }
         (Some(output), format) => {
             let mut writer = output_writer(output)?;
             let summary = match format {
                 OutputFormat::Tsv => bins.write_tsv(&mut writer)?,
                 OutputFormat::Binary => bins.write_binary(&mut writer)?,
+                _ => bins.write_kff(&mut writer)?,
             };
             writer.flush()?;
             summary
@@ -726,14 +872,27 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
     let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
     let output_started = Instant::now();
     let filter = args.filter.filter();
+    let convert = |counter| {
+        let resources = &args.resources;
+        Convert::from(counter)
+            .threads(resources.threads)
+            .memory(resources.memory())
+            .directory(resources.directory())
+            .filter(filter)
+    };
     let summary = match &args.output {
         None => counter.summary(filter),
+        Some(output) if args.format == OutputFormat::Kmc => {
+            let convert = convert(counter);
+            write_kmc(output, |prefixes, suffixes| convert.write_kmc(prefixes, suffixes))?
+        }
         Some(output) => {
             let mut writer = output_writer(output)?;
             let summary = match (args.format, args.sorted) {
                 (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
                 (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
                 (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, &mut writer)?,
+                _ => convert(counter).write_kff(&mut writer)?,
             };
             writer.flush()?;
             summary

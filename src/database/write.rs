@@ -1,5 +1,6 @@
 //! Writing databases.
 
+use std::cmp::Ordering;
 use std::io::{self, Write};
 
 use super::{
@@ -121,6 +122,20 @@ impl Records {
         self.extra.truncate(n * size);
         ascend
     }
+}
+
+/// How two keys compare: by their values, and then by what keys have beside
+/// them, as a little-endian number for k <= 128, and by its bytes for longer k.
+#[inline(always)]
+pub(crate) fn compare(keys: Keys, size: usize, a: &Records, i: usize, b: &Records, j: usize) -> Ordering {
+    a.values[i].cmp(&b.values[j]).then_with(|| {
+        let (x, y) = (&a.extra[i * size..][..size], &b.extra[j * size..][..size]);
+        match keys {
+            Keys::Packed => Ordering::Equal,
+            Keys::Wide => x.iter().rev().cmp(y.iter().rev()),
+            Keys::Whole => x.cmp(y),
+        }
+    })
 }
 
 /// Writes the records of a group as sections and a directory, into the buffer
