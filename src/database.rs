@@ -123,7 +123,7 @@ pub(crate) use write::{
     DatabaseWriter, Group, Records, SectionWriter, compare, value_bin_bits,
 };
 
-const MAGIC: &[u8; 8] = b"MERKATDB";
+pub(crate) const MAGIC: &[u8; 8] = b"MERKATDB";
 const END_MAGIC: &[u8; 8] = b"MRKT_END";
 /// The only version read or written.
 const VERSION: u16 = 4;

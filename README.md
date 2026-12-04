@@ -185,7 +185,7 @@ fn main() -> std::io::Result<()> {
 `Database` looks k-mers up in a file without loading it, `SetOperation` combines
 databases, and `Dump` exports them. `Convert` converts between merkat databases,
 KMC databases and KFF files, and `Convert::from(counter)` writes what a `Counter`
-counted as any of them.
+counted as one of them, letting go of each table once it is written.
 
 ## Python
 

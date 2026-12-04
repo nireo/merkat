@@ -73,6 +73,11 @@ impl TempDir {
         fs::write(&path, contents).unwrap();
         path.to_str().unwrap().to_owned()
     }
+
+    /// Where a file of that name goes, which need not be there.
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
 }
 
 impl Drop for TempDir {
@@ -1200,7 +1205,7 @@ fn kmers_stay_the_same_through_kmc_and_kff() {
     let scratch = temp.0.join("scratch");
     fs::create_dir(&scratch).unwrap();
     let scratch = scratch.to_str().unwrap();
-    let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
+    let path = |name| temp.path(name);
     let (merkat, kmc, kff, back) = (path("c.merkat"), path("c"), path("c.kff"), path("b.merkat"));
     // What a merkat database of a KMC database or a KFF file holds.
     let held = |file: &str, to: &str| {
@@ -1264,7 +1269,7 @@ fn conversions_say_what_is_wrong() {
     let merkat = temp.file("c.merkat", b"");
     let fasta = temp.file("r.fa", b">a\nACGTACGTTTGACCATTGACGGA\n");
     succeed(&["count", "-k", "5", &fasta, "--format", "binary", "-o", &merkat]);
-    let path = |name: &str| temp.0.join(name).to_str().unwrap().to_owned();
+    let path = |name| temp.path(name);
     let (kmc, kff) = (path("c"), path("c.kff"));
     succeed(&["convert", &merkat, "-o", &kmc, "--to", "kmc"]);
     succeed(&["convert", &merkat, "-o", &kff]);

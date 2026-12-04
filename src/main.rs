@@ -122,6 +122,14 @@ impl ResourceArgs {
     fn directory(&self) -> PathBuf {
         self.temp_dir.clone().unwrap_or_else(std::env::temp_dir)
     }
+
+    /// A conversion on these threads, within this memory.
+    fn convert(&self, convert: Convert) -> Convert {
+        convert
+            .threads(self.threads)
+            .memory(self.memory())
+            .directory(self.directory())
+    }
 }
 
 #[derive(Args)]
@@ -417,6 +425,33 @@ fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
+/// The files that `path` names: itself, or the two of a KMC database, which
+/// cannot be stdout.
+fn files(path: &Path, kmc: bool) -> io::Result<Vec<PathBuf>> {
+    if !kmc {
+        return Ok(vec![path.to_owned()]);
+    }
+    if is_stdio(path) {
+        return Err(io::Error::other(
+            "a KMC database is two files: name them with --output, not '-'",
+        ));
+    }
+    let (prefixes, suffixes) = kmc_paths(path);
+    Ok(vec![prefixes, suffixes])
+}
+
+/// Write the file at `path` as `write` does, creating it only once something
+/// is written.
+fn write_to(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<Summary>,
+) -> io::Result<Summary> {
+    let mut writer = LazyOutput::new(path);
+    let summary = write(&mut writer)?;
+    writer.flush()?;
+    Ok(summary)
+}
+
 /// Write a KMC database, of which `stem` names the files, as `write` does.
 fn write_kmc(
     stem: &Path,
@@ -626,53 +661,21 @@ fn convert(args: ConvertArgs) -> io::Result<()> {
     if is_stdio(&args.input) {
         return Err(io::Error::other("only a file can be converted, not '-'"));
     }
-    let convert = Convert::open(&args.input)
-        .map_err(about(&args.input))?
-        .threads(args.resources.threads)
-        .memory(args.resources.memory())
-        .directory(args.resources.directory())
-        .filter(args.filter.filter());
+    let convert = Convert::open(&args.input).map_err(about(&args.input))?;
+    let convert = args.resources.convert(convert).filter(args.filter.filter());
     if convert.format() == to {
         return Err(io::Error::other("the input is of that format already"));
     }
-    if to == Format::Kmc && is_stdio(&args.output) {
-        return Err(io::Error::other(
-            "a KMC database is two files: name them with --output, not '-'",
-        ));
-    }
-    let inputs = match convert.format() {
-        Format::Kmc => {
-            let (prefixes, suffixes) = kmc_paths(&args.input);
-            vec![prefixes, suffixes]
-        }
-        _ => vec![args.input.clone()],
-    };
-    let outputs = match to {
-        Format::Kmc => {
-            let (prefixes, suffixes) = kmc_paths(&args.output);
-            vec![prefixes, suffixes]
-        }
-        _ => vec![args.output.clone()],
-    };
-    let named: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
-    check_outputs(&inputs, &named)?;
+    let inputs = files(&args.input, convert.format() == Format::Kmc)?;
+    let outputs = files(&args.output, to == Format::Kmc)?;
+    let outputs: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
+    check_outputs(&inputs, &outputs)?;
     let written = match to {
-        Format::Merkat | Format::Kff => {
-            let mut writer = LazyOutput::new(&args.output);
-            let written = match to {
-                Format::Merkat => convert.write_merkat(&mut writer),
-                _ => convert.write_kff(&mut writer),
-            };
-            written.and_then(|_| writer.flush())
-        }
-        Format::Kmc => {
-            let (mut prefixes, mut suffixes) =
-                (LazyOutput::new(&outputs[0]), LazyOutput::new(&outputs[1]));
-            let written = convert.write_kmc(&mut prefixes, &mut suffixes);
-            written.and_then(|_| prefixes.flush().and(suffixes.flush()))
-        }
+        Format::Merkat => write_to(&args.output, |writer| convert.write_merkat(writer)),
+        Format::Kmc => write_kmc(&args.output, |prefixes, suffixes| convert.write_kmc(prefixes, suffixes)),
+        Format::Kff => write_to(&args.output, |writer| convert.write_kff(writer)),
     };
-    written.map_err(about(&args.input))
+    written.map(drop).map_err(about(&args.input))
 }
 
 fn write_histogram(
@@ -727,25 +730,16 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
-    let kmc = match (&args.output, args.format) {
-        (Some(output), OutputFormat::Kmc) if is_stdio(output) => {
-            return Err(io::Error::other(
-                "a KMC database is two files: name them with --output, not '-'",
-            ));
-        }
-        (Some(output), OutputFormat::Kmc) => {
+    let kmc = args.format == OutputFormat::Kmc;
+    let written = match &args.output {
+        Some(output) if kmc => {
             Format::Kmc.check_k(args.k)?;
-            let (prefixes, suffixes) = kmc_paths(output);
-            vec![prefixes, suffixes]
+            files(output, true)?
         }
-        _ => Vec::new(),
+        output => output.iter().cloned().collect(),
     };
-    let outputs = match kmc.is_empty() {
-        true => [&args.output, &args.histogram, &args.summary],
-        false => [&None, &args.histogram, &args.summary],
-    };
-    let mut outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
-    outputs.extend(kmc.iter().map(PathBuf::as_path));
+    let others = [&args.histogram, &args.summary].into_iter().flatten();
+    let outputs: Vec<&Path> = written.iter().chain(others).map(PathBuf::as_path).collect();
     // Open outputs only after all input has been read and validated.
     check_outputs(&args.inputs, &outputs)?;
     let started = Instant::now();
@@ -872,14 +866,7 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
     let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
     let output_started = Instant::now();
     let filter = args.filter.filter();
-    let convert = |counter| {
-        let resources = &args.resources;
-        Convert::from(counter)
-            .threads(resources.threads)
-            .memory(resources.memory())
-            .directory(resources.directory())
-            .filter(filter)
-    };
+    let convert = |counter| args.resources.convert(Convert::from(counter)).filter(filter);
     let summary = match &args.output {
         None => counter.summary(filter),
         Some(output) if args.format == OutputFormat::Kmc => {

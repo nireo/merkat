@@ -2,18 +2,8 @@ use std::collections::HashMap;
 use std::io::Write;
 
 use super::*;
-use crate::database::tests::{opened, random_sequence};
+use crate::database::tests::{opened, random_sequence, reverse_complement};
 use crate::{CountFilter, Counter, DiskCounter, Dump, ParallelCounter};
-
-fn reverse_complement(kmer: &[u8]) -> Vec<u8> {
-    let other = |base: &u8| match base {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        _ => b'A',
-    };
-    kmer.iter().rev().map(other).collect()
-}
 
 /// Sequence of which some is repeated, on either strand.
 fn sequences() -> Vec<Vec<u8>> {

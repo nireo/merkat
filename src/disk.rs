@@ -1036,13 +1036,12 @@ impl DiskCounts {
     /// Does not flush; failures may leave partial output.
     pub fn write_kmc(self, mut prefixes: impl Write, mut suffixes: impl Write) -> io::Result<Summary> {
         // Every k-mer of the input may be a distinct one, and of any count.
-        let kmc = KmcWriter::new(self.k, self.strand, self.kmers(), u64::MAX, self.filter)?;
-        suffixes.write_all(b"KMCS")?;
+        let (k, kmers) = (self.k, self.kmers());
+        let kmc = KmcWriter::new(k, self.strand, kmers, u64::MAX, self.filter, &mut suffixes)?;
         let summary = self.count_sorted(&mut suffixes, |entries, output| {
             kmc.encode(entries.map(|(key, count)| ([key], count)), output)
         })?;
-        suffixes.write_all(b"KMCS")?;
-        kmc.finish(&mut prefixes)?;
+        kmc.finish(&mut prefixes, &mut suffixes)?;
         Ok(summary)
     }
 
@@ -1060,7 +1059,7 @@ impl DiskCounts {
         // A section, of records of a k-mer and its count, sorted and written.
         let section = |records: &mut Vec<u64>, output: &mut Output<'_>| {
             sorted::sort_records(records, 2);
-            sections.push(records, 2, output.buffer());
+            sections.push(records, output.buffer());
             records.clear();
             output.added()
         };

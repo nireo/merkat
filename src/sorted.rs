@@ -55,8 +55,41 @@ const ROWS: usize = 256;
 const MIN_BLOCK: usize = 4 * 1024;
 const MAX_BLOCK: usize = 256 * 1024;
 
-fn poisoned<T>(_: T) -> io::Error {
+pub(crate) fn poisoned<T>(_: T) -> io::Error {
     io::Error::other("a sorting thread failed")
+}
+
+/// Whether `records` records of `bytes` each are sorted in `memory`: if they
+/// fit half of it, twice over, as they are sorted from one buffer into
+/// another.
+fn fits(records: u64, bytes: u64, memory: u64) -> bool {
+    records.saturating_mul(2 * bytes) <= memory / 2
+}
+
+/// How a sorter with a temporary file divides `memory` on `threads` threads
+/// for up to `records` records of `bytes` each: into how many buckets, at
+/// most; bytes of a bucket's block, which is moved on when full; and bytes to
+/// sort buckets in.
+fn disk_plan(records: u64, bytes: u64, memory: u64, threads: usize) -> (u64, usize, u64) {
+    // Up to half the memory holds the buckets being sorted, minus room for
+    // the open bucket buffers, ordered output pipeline, and allocator
+    // headroom. One bucket should fit an eighth of sorting memory per
+    // thread even if it is several times the average.
+    let open_bytes = memory / 8;
+    let output_bytes = (5 * threads.max(1) * crate::OUTPUT_CHUNK) as u64;
+    let headroom = (memory / 10).clamp(64 << 20, 256 << 20);
+    let sorting = memory
+        .saturating_sub(open_bytes + output_bytes + headroom)
+        .min(memory / 2)
+        .max(memory / 4)
+        .max(1);
+    let bucket = (sorting / 8 / threads.max(1) as u64 / bytes).max(1);
+    let most = 1_u64 << (open_bytes / MIN_BLOCK as u64).max(1).ilog2();
+    let buckets = records.div_ceil(bucket).min(most);
+    let block = usize::try_from(open_bytes / buckets.max(1).next_power_of_two())
+        .unwrap_or(MAX_BLOCK)
+        .clamp(MIN_BLOCK, MAX_BLOCK);
+    (buckets, block, sorting)
 }
 
 /// The bytes of `words`, as they are kept in the temporary file.
@@ -143,24 +176,7 @@ impl Sorter {
         threads: usize,
         directory: &Path,
     ) -> io::Result<Self> {
-        // Up to half the memory holds the buckets being sorted, minus room for
-        // the open bucket buffers, ordered output pipeline, and allocator
-        // headroom. One bucket should fit an eighth of sorting memory per
-        // thread even if it is several times the average.
-        let open_bytes = memory / 8;
-        let output_bytes = (5 * threads.max(1) * crate::OUTPUT_CHUNK) as u64;
-        let headroom = (memory / 10).clamp(64 << 20, 256 << 20);
-        let sorting = memory
-            .saturating_sub(open_bytes + output_bytes + headroom)
-            .min(memory / 2)
-            .max(memory / 4)
-            .max(1);
-        let bucket = (sorting / 8 / threads.max(1) as u64 / WORD as u64).max(1);
-        let most = 1_u64 << (open_bytes / MIN_BLOCK as u64).max(1).ilog2();
-        let buckets = records.div_ceil(bucket).min(most);
-        let block = usize::try_from(open_bytes / buckets.max(1).next_power_of_two())
-            .unwrap_or(MAX_BLOCK)
-            .clamp(MIN_BLOCK, MAX_BLOCK);
+        let (buckets, block, sorting) = disk_plan(records, WORD as u64, memory, threads);
         Ok(Self::new(
             key_bits,
             buckets,
@@ -168,6 +184,21 @@ impl Sorter {
             Some(Spill::create(directory)?),
             Some(Admission::new(sorting)),
         ))
+    }
+
+    /// A sorter of up to `records` records in `memory`, if they fit, and
+    /// otherwise with a temporary file under `directory`.
+    pub(crate) fn within(
+        key_bits: u32,
+        records: u64,
+        memory: u64,
+        threads: usize,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        match fits(records, WORD as u64, memory) {
+            true => Ok(Self::in_memory(key_bits, records)),
+            false => Self::on_disk(key_bits, records, memory, threads, directory),
+        }
     }
 
     /// A sorter with at least `buckets` buckets, if the key has the bits,

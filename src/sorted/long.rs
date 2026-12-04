@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
-use super::{Admission, MAX_BLOCK, MAX_BUCKET_BITS, MIN_BLOCK, WORD, bytes, bytes_mut, poisoned};
+use super::{Admission, MAX_BLOCK, MAX_BUCKET_BITS, WORD, bytes, bytes_mut, disk_plan, fits, poisoned};
 use crate::disk::Spill;
 use crate::sink::{Output, write_ordered};
 
@@ -78,24 +78,25 @@ impl LongSorter {
         threads: usize,
         directory: &Path,
     ) -> io::Result<Self> {
-        // As `super::Sorter::on_disk` divides it.
-        let open_bytes = memory / 8;
-        let output_bytes = (5 * threads.max(1) * crate::OUTPUT_CHUNK) as u64;
-        let headroom = (memory / 10).clamp(64 << 20, 256 << 20);
-        let sorting = memory
-            .saturating_sub(open_bytes + output_bytes + headroom)
-            .min(memory / 2)
-            .max(memory / 4)
-            .max(1);
-        let record = (width * WORD) as u64;
-        let bucket = (sorting / 8 / threads.max(1) as u64 / record).max(1);
-        let most = 1_u64 << (open_bytes / MIN_BLOCK as u64).max(1).ilog2();
-        let buckets = records.div_ceil(bucket).min(most);
-        let block = usize::try_from(open_bytes / buckets.max(1).next_power_of_two())
-            .unwrap_or(MAX_BLOCK)
-            .clamp(MIN_BLOCK, MAX_BLOCK);
+        let (buckets, block, sorting) = disk_plan(records, (width * WORD) as u64, memory, threads);
         let spill = Some(Spill::create(directory)?);
         Ok(Self::new(width, first_bits, buckets, block, spill, Some(Admission::new(sorting))))
+    }
+
+    /// A sorter of up to `records` records in `memory`, if they fit, and
+    /// otherwise with a temporary file under `directory`.
+    pub(crate) fn within(
+        width: usize,
+        first_bits: u32,
+        records: u64,
+        memory: u64,
+        threads: usize,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        match fits(records, (width * WORD) as u64, memory) {
+            true => Ok(Self::in_memory(width, first_bits, records)),
+            false => Self::on_disk(width, first_bits, records, memory, threads, directory),
+        }
     }
 
     fn new(
@@ -124,9 +125,9 @@ impl LongSorter {
         self.width
     }
 
-    /// Buckets, as a power of two: those of records are their leading bits.
-    pub(crate) fn bucket_bits(&self) -> u32 {
-        self.bits
+    /// Buckets, a power of two: those of records are their leading bits.
+    pub(crate) fn buckets(&self) -> usize {
+        self.buckets.len()
     }
 
     #[inline(always)]
@@ -411,7 +412,7 @@ mod tests {
                 for sorter in sorters {
                     let (words, buckets) = sorted_by(&sorter, &all, threads);
                     assert!(words == expected, "width={width} first_bits={first_bits}");
-                    assert_eq!(buckets.len(), 1 << sorter.bucket_bits());
+                    assert_eq!(buckets.len(), sorter.buckets());
                 }
             }
         }
@@ -420,7 +421,7 @@ mod tests {
     #[test]
     fn buckets_are_the_leading_bits() {
         let sorter = LongSorter::in_memory(3, 6, 1 << 20);
-        let bits = sorter.bucket_bits();
+        let bits = sorter.bits;
         assert!(bits >= 5);
         // Six bits in the first word, then the second.
         let record = [0b10_1101, 0b1011 << 60, 1];

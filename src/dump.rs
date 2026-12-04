@@ -397,11 +397,7 @@ impl Dump {
     ) -> io::Result<Summary> {
         let (bits, mixer) = (key_bits(header.k), header.mixer());
         let entries = self.entries.unwrap_or(UNKNOWN);
-        let sorter = if entries.saturating_mul(16) <= self.memory / 2 {
-            Sorter::in_memory(bits, entries)
-        } else {
-            Sorter::on_disk(bits, entries, self.memory, self.threads, &self.directory)?
-        };
+        let sorter = Sorter::within(bits, entries, self.memory, self.threads, &self.directory)?;
         let summary = self.decode(
             header,
             source,

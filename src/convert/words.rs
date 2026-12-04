@@ -9,6 +9,11 @@ use crate::database::{Keys, hash_whole};
 use crate::query::revcomp64;
 use crate::table_wide::{HighKey, mix_lo, unmix_lo};
 
+/// What keys of 33 to 128 bases have above their lowest word, as the widest
+/// of them have it: the words of the narrower ones, with zeros above, mix to
+/// the same values.
+type High = [u64; 3];
+
 /// Words of a k-mer of `k` bases.
 #[inline(always)]
 pub(super) fn words_of(k: usize) -> usize {
@@ -131,10 +136,10 @@ pub(super) fn canonicalize(words: &mut [u64], k: usize, scratch: &mut [u64]) {
 /// k-mer, and back.
 #[derive(Clone, Copy)]
 pub(super) struct LongKeys {
-    pub(super) k: usize,
-    pub(super) keys: Keys,
+    k: usize,
+    keys: Keys,
     /// Bytes beside the value, and the words they are as a record.
-    pub(super) size: usize,
+    size: usize,
 }
 
 impl LongKeys {
@@ -155,25 +160,17 @@ impl LongKeys {
     /// beside it, `1 + self.extra_words()` words, with `bytes` to work in.
     #[inline]
     pub(super) fn record(&self, words: &[u64], record: &mut [u64], bytes: &mut Vec<u8>) {
-        fn wide<H: HighKey>(words: &[u64], size: usize, record: &mut [u64]) {
-            let n = words.len();
-            let mut extra = [0; 24];
-            for (index, &word) in words[..n - 1].iter().rev().enumerate() {
-                extra[8 * index..8 * index + 8].copy_from_slice(&word.to_le_bytes());
-            }
-            let hi = H::from_extra(&extra[..size]);
-            record[0] = mix_lo(hi, words[n - 1]);
-            // The words above the lowest, as they are.
-            record[1..].copy_from_slice(&words[..n - 1]);
-        }
         match self.keys {
-            Keys::Wide => match self.k {
-                ..=40 => wide::<u16>(words, self.size, record),
-                41..=48 => wide::<u32>(words, self.size, record),
-                49..=64 => wide::<u64>(words, self.size, record),
-                65..=96 => wide::<[u64; 2]>(words, self.size, record),
-                _ => wide::<[u64; 3]>(words, self.size, record),
-            },
+            Keys::Wide => {
+                let (lowest, above) = words.split_last().expect("k-mers have words");
+                let mut high = High::default();
+                for (to, &word) in high.iter_mut().zip(above.iter().rev()) {
+                    *to = word;
+                }
+                record[0] = mix_lo(high, *lowest);
+                // The words above the lowest, as they are.
+                record[1..].copy_from_slice(above);
+            }
             _ => {
                 // The bytes of the key are those of the number, little-endian.
                 bytes.clear();
@@ -215,34 +212,29 @@ impl LongKeys {
     /// beside it.
     #[inline]
     pub(super) fn push_words(&self, value: u64, extra: &[u8], words: &mut Vec<u64>) {
-        fn wide<H: HighKey>(value: u64, extra: &[u8], words: &mut [u64]) {
-            let hi = H::from_extra(extra);
-            let n = words.len();
-            words[n - 1] = unmix_lo(hi, value);
-            let mut bytes = [0; 24];
-            bytes[..extra.len()].copy_from_slice(extra);
-            for (index, word) in words[..n - 1].iter_mut().rev().enumerate() {
-                *word = u64::from_le_bytes(bytes[8 * index..8 * index + 8].try_into().unwrap());
-            }
+        if self.keys == Keys::Wide {
+            return push_wide(self.k, value, extra, words);
         }
         let start = words.len();
         words.resize(start + words_of(self.k), 0);
-        let words = &mut words[start..];
-        match self.keys {
-            Keys::Wide => match self.k {
-                ..=40 => wide::<u16>(value, extra, words),
-                41..=48 => wide::<u32>(value, extra, words),
-                49..=64 => wide::<u64>(value, extra, words),
-                65..=96 => wide::<[u64; 2]>(value, extra, words),
-                _ => wide::<[u64; 3]>(value, extra, words),
-            },
-            _ => {
-                for (word, eight) in words.iter_mut().rev().zip(extra.chunks(8)) {
-                    let mut bytes = [0; 8];
-                    bytes[..eight.len()].copy_from_slice(eight);
-                    *word = u64::from_le_bytes(bytes);
-                }
-            }
+        for (word, eight) in words[start..].iter_mut().rev().zip(extra.chunks(8)) {
+            let mut bytes = [0; 8];
+            bytes[..eight.len()].copy_from_slice(eight);
+            *word = u64::from_le_bytes(bytes);
         }
+    }
+}
+
+/// Append the words of the k-mer of `k` bases, 33 to 128, of which a key has
+/// that value and those bytes above its lowest word, little-endian.
+#[inline]
+pub(super) fn push_wide(k: usize, value: u64, extra: &[u8], words: &mut Vec<u64>) {
+    let high = High::from_extra(&extra[..extra.len().min(size_of::<High>())]);
+    let start = words.len();
+    words.resize(start + words_of(k), 0);
+    let (lowest, above) = words[start..].split_last_mut().expect("k-mers have words");
+    *lowest = unmix_lo(high, value);
+    for (word, &from) in above.iter_mut().rev().zip(&high) {
+        *word = from;
     }
 }

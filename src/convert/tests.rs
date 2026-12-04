@@ -3,7 +3,8 @@ use std::fs;
 
 use super::words::{self, LongKeys, words_of};
 use super::*;
-use crate::database::tests::random_sequence;
+use crate::database::tests::{random_sequence, reverse_complement};
+use crate::histogram::Tally;
 use crate::{Counter, DiskCounter, Histogram};
 
 type Model = BTreeMap<Vec<u8>, u64>;
@@ -32,18 +33,6 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn reverse_complement(kmer: &[u8]) -> Vec<u8> {
-    kmer.iter()
-        .rev()
-        .map(|&base| match base {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            _ => b'A',
-        })
-        .collect()
 }
 
 fn canonical(kmer: &[u8], strand: StrandMode) -> Vec<u8> {
@@ -193,13 +182,15 @@ fn words_are_numbers_of_bases() {
 
 #[test]
 fn long_keys_come_back_and_sort_as_databases_have_them() {
-    use crate::database::{Keys, compare};
+    use crate::database::compare;
     for k in [33_usize, 40, 41, 48, 49, 64, 65, 96, 97, 128, 129, 150, 300] {
-        let keys_of = if k <= 128 { Keys::Wide } else { Keys::Whole };
-        let size = match keys_of {
-            Keys::Wide => (2 * k - 64).div_ceil(8),
-            _ => k.div_ceil(4),
+        let header = DatabaseHeader {
+            k,
+            strand: StrandMode::Canonical,
+            binning: Binning::Value,
+            bins: 1,
         };
+        let (keys_of, size) = (header.keys(), header.extra());
         let keys = LongKeys::new(k, keys_of, size);
         let width = 1 + keys.extra_words();
         let (mut records, mut database) = (Vec::new(), Records::default());
@@ -708,6 +699,23 @@ fn damaged_kff_files_are_refused() {
     file.values(&[("k", 21), ("max", 4), ("data_size", 1)]);
     file.raw(1, 1, &[(&sequence[..21 + 4], &[1; 5])], 21);
     refused(file, "more k-mers in a block than max");
+}
+
+#[test]
+fn sorted_kmers_are_made_one_tallied_and_filtered() {
+    let entries = [(1, 2), (1, 3), (2, 1), (5, 1), (5, 1), (5, u64::MAX), (7, 4), (9, 1)];
+    let mut tally = Tally::default();
+    let filter = CountFilter {
+        min_count: 2,
+        max_count: Some(10),
+    };
+    let kept: Vec<(u64, u64)> = Kept::new(entries.into_iter(), &mut tally, filter).collect();
+    assert_eq!(kept, [(1, 5), (7, 4)]);
+    // All of them, filtered or not, the sum of the counts of 5 the largest.
+    let rows = [(1, 2), (4, 1), (5, 1), (u64::MAX, 1)];
+    assert_eq!(tally.finish().rows(), rows);
+    let mut tally = Tally::default();
+    assert_eq!(Kept::new([].into_iter(), &mut tally, filter).count(), 0);
 }
 
 #[test]

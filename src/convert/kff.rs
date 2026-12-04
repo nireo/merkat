@@ -30,7 +30,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use super::words::{self, words_of};
-use super::{About, Chunk, Convert, Source, bytes_for, write_chunks};
+use super::{About, Chunk, Convert, Source, bytes_for, largest, write_chunks};
 use crate::database::{Positioned, Summary, invalid};
 use crate::histogram::Tallies;
 use crate::sorted::{merge_records, sort_records};
@@ -230,10 +230,10 @@ impl Kff {
                         return Err(invalid("KFF section of an unknown kind"));
                     }
                     let data = data as usize;
+                    // No data: counts of 1.
                     most = most.max(match data {
                         0 => 1,
-                        8 => u64::MAX,
-                        bytes => (1 << (8 * bytes)) - 1,
+                        bytes => largest(bytes),
                     });
                     let minimizer = if kind == b'm' {
                         let m = usize::try_from(value("m")?).ok().filter(|&m| m <= this);
@@ -337,7 +337,8 @@ impl Source for Kff {
             k: self.k,
             strand: if self.canonical { StrandMode::Canonical } else { StrandMode::Forward },
             kmers: self.kmers,
-            most: self.most,
+            // Counts of a k-mer that comes more than once are added up.
+            most: if self.unique { self.most } else { u64::MAX },
             unique: self.unique,
             // Sections may be in order, but their k-mers need not be: those
             // that blocks share, and those made canonical, are not.
@@ -350,7 +351,6 @@ impl Source for Kff {
     }
 
     fn read(&self, index: usize, chunk: &mut Chunk) -> io::Result<()> {
-        chunk.clear();
         let run = &self.runs[index];
         let mut bytes = std::mem::take(&mut chunk.bytes);
         bytes.resize(run.bytes as usize, 0);
@@ -457,9 +457,7 @@ impl Kff {
 pub(super) fn write(convert: &Convert, writer: &mut dyn Write) -> io::Result<Summary> {
     let about = convert.source.about();
     let k = about.k;
-    // Counts of a k-mer that comes twice in a chunk are added.
-    let most = if about.unique { about.most } else { u64::MAX };
-    let sections = Sections::new(k, most, convert.filter);
+    let sections = Sections::new(k, about.most, convert.filter);
     let mut file = KffFile::new(writer, about.strand, about.unique, sections)?;
     let (n, tallies) = (words_of(k), Tallies::default());
     let width = n + 1;
@@ -486,7 +484,7 @@ pub(super) fn write(convert: &Convert, writer: &mut dyn Write) -> io::Result<Sum
         let mut tally = tallies.take();
         records.chunks_exact(width).for_each(|record| tally.add(record[n], 1));
         tallies.put(tally);
-        sections.push(records, width, output.buffer());
+        sections.push(records, output.buffer());
         output.added()
     })?;
     file.finish()?;
@@ -514,16 +512,16 @@ impl Sections {
             k,
             sequence: packed(k),
             data,
-            largest: u64::MAX >> (64 - 8 * data),
+            largest: largest(data),
             filter,
         }
     }
 
-    /// Append a raw section of records of `width` words, a k-mer (see
+    /// Append a raw section of records, each the words of a k-mer (see
     /// `super::words`) and its count, in order, of those whose counts match
     /// the filter, unless there are none.
-    pub(crate) fn push(&self, records: &[u64], width: usize, buffer: &mut Vec<u8>) {
-        debug_assert_eq!(width, words_of(self.k) + 1);
+    pub(crate) fn push(&self, records: &[u64], buffer: &mut Vec<u8>) {
+        let width = words_of(self.k) + 1;
         let start = buffer.len();
         buffer.push(b'r');
         buffer.extend_from_slice(&[0; 8]);

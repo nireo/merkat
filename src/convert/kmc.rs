@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::words::{self, words_of};
-use super::{About, Chunk, Convert, Format, Source, bytes_for};
+use super::{About, Chunk, Convert, Format, Source, bytes_for, largest};
 use crate::database::{Positioned, Summary, invalid};
 use crate::query::revcomp64;
 use crate::sink::Output;
@@ -175,10 +175,7 @@ impl Kmc {
 
 impl Source for Kmc {
     fn about(&self) -> About {
-        let most = match self.counter {
-            8 => u64::MAX,
-            bytes => (1 << (8 * bytes)) - 1,
-        };
+        let most = largest(self.counter);
         About {
             k: self.k,
             strand: if self.canonical { StrandMode::Canonical } else { StrandMode::Forward },
@@ -194,7 +191,6 @@ impl Source for Kmc {
     }
 
     fn read(&self, index: usize, chunk: &mut Chunk) -> io::Result<()> {
-        chunk.clear();
         let (k, suffix, record) = (self.k, self.suffix, self.record);
         let each = 1_usize << (2 * self.prefix);
         let (first, end) = (self.chunks[index], self.chunks[index + 1]);
@@ -264,18 +260,11 @@ pub(super) fn write(
 ) -> io::Result<Summary> {
     let about = convert.source.about();
     let k = about.k;
-    // Counts of a k-mer that comes twice are added, so may be larger.
-    let most = if about.unique { about.most } else { u64::MAX };
-    let kmc = KmcWriter::new(k, about.strand, about.kmers, most, convert.filter)?;
-    suffixes.write_all(b"KMCS")?;
+    let kmc = KmcWriter::new(k, about.strand, about.kmers, about.most, convert.filter, suffixes)?;
     let summary = if k <= 32 {
         let sorter = convert.sorter(2 * k as u32, about.kmers)?;
-        convert.sort_packed(sorter, |key| key, suffixes, |pieces, output| {
-            while let Some(records) = pieces.next() {
-                let kmers = records.values.iter().map(|&key| [key]);
-                kmc.encode(kmers.zip(records.counts.iter().copied()), output)?;
-            }
-            Ok(())
+        convert.sort_packed(sorter, |key| key, suffixes, |kept, output| {
+            kmc.encode(kept.map(|(key, count)| ([key], count)), output)
         })?
     } else {
         let width = words_of(k) + 1;
@@ -288,14 +277,14 @@ pub(super) fn write(
             kmc.encode(kmers, output)
         })?
     };
-    suffixes.write_all(b"KMCS")?;
-    kmc.finish(prefixes)?;
+    kmc.finish(prefixes, suffixes)?;
     Ok(summary)
 }
 
 /// Writes a KMC database of the first version, of k-mers that are given in
-/// order: the records of the file of suffixes, after its marker, and then the
-/// file of prefixes.
+/// order: the marker that starts the file of suffixes when it is made, then
+/// their records, and when it is finished, the marker that ends that file
+/// and then the file of prefixes.
 pub(crate) struct KmcWriter {
     k: usize,
     strand: StrandMode,
@@ -312,15 +301,17 @@ pub(crate) struct KmcWriter {
 
 impl KmcWriter {
     /// A writer of up to `kmers` k-mers of k bases, whose counts are up to
-    /// `most`, of those whose counts match `filter`.
+    /// `most`, of those whose counts match `filter`, to `suffixes`.
     pub(crate) fn new(
         k: usize,
         strand: StrandMode,
         kmers: u64,
         most: u64,
         filter: CountFilter,
+        suffixes: &mut dyn Write,
     ) -> io::Result<Self> {
         Format::Kmc.check_k(k)?;
+        suffixes.write_all(b"KMCS")?;
         let prefix = prefix_bases(k, kmers);
         let counter = bytes_for(most.min(MOST_COUNT));
         Ok(Self {
@@ -330,10 +321,7 @@ impl KmcWriter {
             prefix,
             suffix: (k - prefix) / 4,
             counter,
-            largest: match counter {
-                4 => MOST_COUNT,
-                bytes => (1 << (8 * bytes)) - 1,
-            },
+            largest: largest(counter),
             counts: (0..1_usize << (2 * prefix)).map(|_| AtomicU64::new(0)).collect(),
         })
     }
@@ -371,8 +359,10 @@ impl KmcWriter {
         output.added()
     }
 
-    /// Write the file of prefixes: the table, then the header.
-    pub(crate) fn finish(self, prefixes: &mut dyn Write) -> io::Result<()> {
+    /// End the file of suffixes, and write the file of prefixes: the table,
+    /// then the header.
+    pub(crate) fn finish(self, prefixes: &mut dyn Write, suffixes: &mut dyn Write) -> io::Result<()> {
+        suffixes.write_all(b"KMCS")?;
         let mut bytes = Vec::with_capacity(4 + 8 * self.counts.len() + FIRST + 8);
         bytes.extend_from_slice(b"KMCP");
         let mut start = 0_u64;

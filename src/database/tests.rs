@@ -66,6 +66,17 @@ fn read(bytes: &[u8]) -> io::Result<Vec<(Vec<u8>, u64)>> {
     Ok(entries)
 }
 
+/// The reverse complement of a k-mer of A, C, G and T.
+pub(crate) fn reverse_complement(kmer: &[u8]) -> Vec<u8> {
+    let other = |base: &u8| match base {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'A',
+    };
+    kmer.iter().rev().map(other).collect()
+}
+
 pub(crate) fn random_sequence(length: usize, mut state: u64) -> Vec<u8> {
     (0..length)
         .map(|_| {

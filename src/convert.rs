@@ -29,12 +29,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::block::SLACK;
 use crate::database::{
-    Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, PART_HEADER, PartHeader,
-    Positioned, Records, Section, SectionWriter, Summary, invalid,
+    Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, MAGIC, PART_HEADER,
+    PartHeader, Positioned, Records, Section, SectionWriter, Summary, invalid,
 };
 use crate::histogram::{Tallies, Tally};
 use crate::sink::{Output, write_ordered};
-use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter};
+use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter, poisoned};
 use crate::{CountFilter, Database, StrandMode};
 use words::{LongKeys, words_of};
 
@@ -64,10 +64,10 @@ impl Format {
             }
             Err(error) => return Err(error),
         };
-        let mut start = Vec::with_capacity(8);
-        file.take(8).read_to_end(&mut start)?;
+        let mut start = Vec::with_capacity(MAGIC.len());
+        file.take(MAGIC.len() as u64).read_to_end(&mut start)?;
         match start.as_slice() {
-            [b'M', b'E', b'R', b'K', b'A', b'T', ..] => Ok(Self::Merkat),
+            start if start.starts_with(MAGIC) => Ok(Self::Merkat),
             [b'K', b'F', b'F', ..] => Ok(Self::Kff),
             [b'K', b'M', b'C', b'P' | b'S', ..] => Ok(Self::Kmc),
             _ => Err(invalid("not a merkat database, KMC database or KFF file")),
@@ -149,14 +149,20 @@ impl Convert {
             }
             Format::Kff => Box::new(kff::Kff::open(path)?),
         };
-        Ok(Self {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        Ok(Self::new(source, format, threads))
+    }
+
+    /// A conversion of `source`, of that format, with the defaults.
+    fn new(source: Box<dyn Source>, format: Format, threads: usize) -> Self {
+        Self {
             source,
             format,
-            threads: std::thread::available_parallelism().map_or(1, usize::from),
+            threads: threads.max(1),
             memory: crate::total_memory() / 4 * 3,
             directory: std::env::temp_dir(),
             filter: CountFilter::default(),
-        })
+        }
     }
 
     /// The format of what is converted.
@@ -231,41 +237,27 @@ impl Convert {
         kff::write(self, &mut writer)
     }
 
-    /// Whether `records` records of `bytes` each are sorted in memory: if they
-    /// fit half of it, twice over.
-    fn in_memory(&self, records: u64, bytes: u64) -> bool {
-        records.saturating_mul(2 * bytes) <= self.memory / 2
-    }
-
     /// A sorter of `records` records of keys of `bits` bits, for k <= 32.
     fn sorter(&self, bits: u32, records: u64) -> io::Result<Sorter> {
-        if self.in_memory(records, 8) {
-            Ok(Sorter::in_memory(bits, records))
-        } else {
-            Sorter::on_disk(bits, records, self.memory, self.threads, &self.directory)
-        }
+        Sorter::within(bits, records, self.memory, self.threads, &self.directory)
     }
 
     /// A sorter of `records` records of `width` words, of which the first has
     /// `first_bits`, for longer k.
     fn long_sorter(&self, width: usize, first_bits: u32, records: u64) -> io::Result<LongSorter> {
-        if self.in_memory(records, 8 * width as u64) {
-            Ok(LongSorter::in_memory(width, first_bits, records))
-        } else {
-            let (memory, threads) = (self.memory, self.threads);
-            LongSorter::on_disk(width, first_bits, records, memory, threads, &self.directory)
-        }
+        let (memory, threads) = (self.memory, self.threads);
+        LongSorter::within(width, first_bits, records, memory, threads, &self.directory)
     }
 
     /// Sort the k-mers of k <= 32 by `key` with `sorter`, and write each
-    /// bucket, in order, as `encode` makes of its pieces. Returns the summary
-    /// of the k-mers.
+    /// bucket, in order, as `encode` makes of its k-mers (see [`Kept`]).
+    /// Returns the summary of the k-mers.
     fn sort_packed(
         &self,
         sorter: Sorter,
         key: impl Fn(u64) -> u64 + Sync,
         writer: &mut dyn Write,
-        encode: impl Fn(&mut Pieces<'_, '_>, &mut Output<'_>) -> io::Result<()> + Sync,
+        encode: impl Fn(&mut Kept<'_, Sorted<'_>>, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<Summary> {
         let source = &*self.source;
         let batches = each_chunk(source, self.threads, Batch::default, |batch, chunk| {
@@ -278,20 +270,10 @@ impl Convert {
             sorter.flush(&mut batch)?;
         }
         let tallies = Tallies::default();
-        let pool = Mutex::new(Vec::new());
         sorter.write(self.threads, writer, |entries, output| {
-            let mut records: Records = pool.lock().map_err(poisoned)?.pop().unwrap_or_default();
             let mut tally = tallies.take();
-            let mut pieces = Pieces {
-                entries,
-                last: None,
-                records: &mut records,
-                tally: &mut tally,
-                filter: self.filter,
-            };
-            let result = encode(&mut pieces, output);
+            let result = encode(&mut Kept::new(entries, &mut tally, self.filter), output);
             tallies.put(tally);
-            pool.lock().map_err(poisoned)?.push(records);
             result
         })?;
         Ok(Summary::of(tallies.finish(), self.filter))
@@ -337,7 +319,6 @@ impl Convert {
         Ok(Summary::of(tallies.finish(), self.filter))
     }
 
-    /// Leave out the records whose counts do not match the filter.
     /// A database of k <= 32: k-mers are sorted by value, and each bucket of the
     /// sorter is a bin.
     fn packed_database(
@@ -355,17 +336,24 @@ impl Convert {
         let mut database = DatabaseWriter::new(writer, header)?;
         let bin_bits = header.bin_bits();
         let mix = |key| mixer.mix(key);
-        let summary = self.sort_packed(sorter, mix, &mut database, |pieces, output| {
-            let Some(records) = pieces.next() else {
-                return Ok(());
-            };
-            let bin = records.values[0].checked_shr(bin_bits).unwrap_or(0) as u32;
-            let mut sections = SectionWriter::new(Group::of_bin(&header, bin), None);
-            sections.add(&records.values, &records.counts, &[], output)?;
-            while let Some(records) = pieces.next() {
-                sections.add(&records.values, &records.counts, &[], output)?;
+        let summary = self.sort_packed(sorter, mix, &mut database, |kept, output| {
+            let (mut sections, mut part) = (None, Records::default());
+            loop {
+                part.clear();
+                for (value, count) in kept.by_ref().take(PIECE) {
+                    part.values.push(value);
+                    part.counts.push(count);
+                }
+                let Some(&first) = part.values.first() else {
+                    break;
+                };
+                let sections = sections.get_or_insert_with(|| {
+                    let bin = first.checked_shr(bin_bits).unwrap_or(0) as u32;
+                    SectionWriter::new(Group::of_bin(&header, bin), None)
+                });
+                sections.add(&part.values, &part.counts, &[], output)?;
             }
-            sections.finish(output).map(drop)
+            sections.map_or(Ok(()), |sections| sections.finish(output).map(drop))
         })?;
         database.finish(&summary)?;
         Ok(summary)
@@ -383,11 +371,10 @@ impl Convert {
         let width = 2 + keys.extra_words();
         let sorter = self.long_sorter(width, 64, about.kmers)?;
         let header = DatabaseHeader {
-            bins: 1 << sorter.bucket_bits(),
+            bins: sorter.buckets() as u32,
             ..header
         };
         let mut database = DatabaseWriter::new(writer, header)?;
-        let pool = Mutex::new(Vec::new());
         let record = |words: &[u64], record: &mut [u64], bytes: &mut Vec<u8>| {
             keys.record(words, record, bytes);
         };
@@ -395,19 +382,18 @@ impl Convert {
             if records.is_empty() {
                 return Ok(());
             }
-            let mut part: Records = pool.lock().map_err(poisoned)?.pop().unwrap_or_default();
-            part.clear();
-            for record in records.chunks_exact(width) {
-                part.values.push(record[0]);
-                part.counts.push(record[width - 1]);
-                keys.push_extra(&record[..width - 1], &mut part.extra);
-            }
             let mut sections = SectionWriter::new(Group::of_bin(&header, bin as u32), None);
-            let result = sections
-                .add(&part.values, &part.counts, &part.extra, output)
-                .and_then(|()| sections.finish(output).map(drop));
-            pool.lock().map_err(poisoned)?.push(part);
-            result
+            let mut part = Records::default();
+            for piece in records.chunks(PIECE * width) {
+                part.clear();
+                for record in piece.chunks_exact(width) {
+                    part.values.push(record[0]);
+                    part.counts.push(record[width - 1]);
+                    keys.push_extra(&record[..width - 1], &mut part.extra);
+                }
+                sections.add(&part.values, &part.counts, &part.extra, output)?;
+            }
+            sections.finish(output).map(drop)
         })?;
         database.finish(&summary)?;
         Ok(summary)
@@ -433,10 +419,6 @@ fn keep_records(records: &mut [u64], width: usize, filter: CountFilter) -> usize
     kept
 }
 
-fn poisoned<T>(_: T) -> io::Error {
-    io::Error::other("a conversion thread failed")
-}
-
 /// What a source of k-mers holds.
 #[derive(Clone, Copy, Debug)]
 struct About {
@@ -444,7 +426,8 @@ struct About {
     strand: StrandMode,
     /// How many k-mers there are, at most.
     kmers: u64,
-    /// The largest count there may be.
+    /// The largest count there may be, of a k-mer whose counts are added up
+    /// if it comes twice.
     most: u64,
     /// Whether no k-mer comes twice, and whether those of every chunk come in
     /// order.
@@ -458,7 +441,8 @@ trait Source: Send + Sync {
 
     fn chunks(&self) -> usize;
 
-    /// Make `chunk` the k-mers of the chunk with that number.
+    /// Add the k-mers of the chunk with that number to `chunk`, which is
+    /// empty of them.
     fn read(&self, index: usize, chunk: &mut Chunk) -> io::Result<()>;
 }
 
@@ -502,6 +486,7 @@ fn each_chunk<T: Send>(
                         if index >= chunks {
                             return Ok(own);
                         }
+                        chunk.clear();
                         let read = source.read(index, &mut chunk);
                         if let Err(error) = read.and_then(|()| visit(&mut own, &chunk)) {
                             // Others stop at their next chunk.
@@ -529,7 +514,8 @@ fn write_chunks(
 ) -> io::Result<()> {
     let pool = Mutex::new(Vec::new());
     write_ordered(threads, source.chunks(), writer, |index, output| {
-        let mut chunk = pool.lock().map_err(poisoned)?.pop().unwrap_or_default();
+        let mut chunk: Chunk = pool.lock().map_err(poisoned)?.pop().unwrap_or_default();
+        chunk.clear();
         let read = source.read(index, &mut chunk);
         let result = read.and_then(|()| encode(index, &mut chunk, output));
         pool.lock().map_err(poisoned)?.push(chunk);
@@ -580,7 +566,6 @@ impl Source for Merkat {
     }
 
     fn read(&self, index: usize, chunk: &mut Chunk) -> io::Result<()> {
-        chunk.clear();
         let header = self.database.header();
         let (at, bytes) = self.database.section(self.sections[index]);
         let length = PART_HEADER + bytes as usize;
@@ -611,70 +596,59 @@ impl Source for Merkat {
     }
 }
 
-/// Records of a bucket of k <= 32 are read a piece of up to this many at a
-/// time; in tests, few, so that k-mers of one key and filters meet the ends
-/// of pieces.
-const PIECE: usize = if cfg!(test) { 3 } else { 1 << 14 };
+/// Records handed to a section writer at a time, so that no bucket, which
+/// may be several times the size of others, is copied whole.
+const PIECE: usize = 1 << 14;
 
-/// The k-mers of a sorted bucket of k <= 32, a piece at a time: so that no
-/// bucket, which may be several times the size of others, is copied whole.
-/// Those of one key are made one, and the counts of all are tallied, but only
-/// those that match the filter are read.
-pub(crate) struct Pieces<'a, 'b> {
-    entries: Sorted<'a>,
-    /// The last k-mer of the bucket so far, to which another of it is added.
-    last: Option<(u64, u64)>,
-    records: &'b mut Records,
-    tally: &'b mut Tally,
+/// The k-mers of a sorted bucket, those of one key made one with the sum of
+/// their counts, of those whose counts match a filter; the counts of all are
+/// tallied.
+struct Kept<'t, I> {
+    entries: I,
+    /// The k-mer after the last that was given, if it has been read.
+    ahead: Option<(u64, u64)>,
+    tally: &'t mut Tally,
     filter: CountFilter,
 }
 
-impl Pieces<'_, '_> {
-    /// The next piece, of at least one k-mer, unless the bucket has no more.
-    pub(crate) fn next(&mut self) -> Option<&Records> {
+impl<'t, I: Iterator<Item = (u64, u64)>> Kept<'t, I> {
+    fn new(entries: I, tally: &'t mut Tally, filter: CountFilter) -> Self {
+        Self {
+            entries,
+            ahead: None,
+            tally,
+            filter,
+        }
+    }
+}
+
+impl<I: Iterator<Item = (u64, u64)>> Iterator for Kept<'_, I> {
+    type Item = (u64, u64);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u64, u64)> {
         loop {
-            let records = &mut *self.records;
-            records.clear();
-            let mut ended = true;
-            for (key, count) in self.entries.by_ref() {
-                match &mut self.last {
-                    Some((last, sum)) if *last == key => *sum = sum.saturating_add(count),
-                    last => {
-                        if let Some((key, count)) = last.replace((key, count)) {
-                            records.values.push(key);
-                            records.counts.push(count);
-                            if records.len() == PIECE {
-                                ended = false;
-                                break;
-                            }
-                        }
+            let (key, mut count) = self.ahead.take().or_else(|| self.entries.next())?;
+            loop {
+                match self.entries.next() {
+                    Some((next, more)) if next == key => count = count.saturating_add(more),
+                    after => {
+                        self.ahead = after;
+                        break;
                     }
                 }
             }
-            if ended {
-                let (key, count) = self.last.take()?;
-                records.values.push(key);
-                records.counts.push(count);
-            }
-            self.tally.add_all(&records.counts);
-            if !self.filter.is_all() {
-                let mut kept = 0;
-                for index in 0..records.len() {
-                    let count = records.counts[index];
-                    if self.filter.matches(count) {
-                        records.values[kept] = records.values[index];
-                        records.counts[kept] = count;
-                        kept += 1;
-                    }
-                }
-                records.values.truncate(kept);
-                records.counts.truncate(kept);
-            }
-            if !records.values.is_empty() {
-                return Some(&*self.records);
+            self.tally.add(count, 1);
+            if self.filter.matches(count) {
+                return Some((key, count));
             }
         }
     }
+}
+
+/// The largest number that `bytes` bytes, 1 to 8, hold.
+fn largest(bytes: usize) -> u64 {
+    u64::MAX >> (64 - 8 * bytes)
 }
 
 /// Bytes that hold numbers up to `most`, at least one.
