@@ -307,6 +307,23 @@ for (k in c(1, 31, 32, 33, 64, 129)) {
   }
 }
 
+# The same, counted within a memory budget
+records_fa <- file.path(tmp, "records.fa")
+writeLines(as.vector(rbind(">r", records)), records_fa)
+for (k in c(31, 33, 64, 129)) {
+  for (canonical in c(TRUE, FALSE)) {
+    counter <- merkat_counter(k, canonical = canonical)
+    merkat_add_records(counter, records)
+    path <- file.path(tmp, "keys_disk.merkat")
+    merkat_count_files_to_disk(records_fa, output = path, k = k, memory = "64M", canonical = canonical)
+    db <- merkat_open_database(path)
+    kmers <- as.data.frame(counter)$kmer
+    queries <- c(kmers, vapply(kmers, revcomp, character(1), USE.NAMES = FALSE))
+    assert_equal(db[queries], counter[queries], sprintf("on disk, k=%d canonical=%s", k, canonical))
+    merkat_database_close(db)
+  }
+}
+
 # A truncated or damaged database is refused, or found by verifying
 broken_path <- file.path(tmp, "broken.merkat")
 raw_bytes <- readBin(bin_path, "raw", n = file.info(bin_path)$size)
@@ -426,7 +443,7 @@ assert_error(merkat_count_files(fa, k = 5, threads = 1, readers = 0))
 assert_error(merkat_count_files(fa, k = 5, threads = 2, readers = 0))
 assert_error(merkat_count_files(c(fa, NA_character_), k = 5))
 assert_error(merkat_count_files(file.path(tmp, "missing.fa"), k = 5))
-assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 33, memory = "64M"))
+assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 257, memory = "64M"))
 assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "1M"))
 assert_error(merkat_count_files_to_disk(fa, output = disk_bin, k = 5, memory = "64M", readers = 0))
 assert_error(merkat_get("not_a_counter", "ACG"))

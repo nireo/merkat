@@ -17,11 +17,12 @@ use crate::database::{
     DatabaseHeader, Decoded, HEADER_BYTES, Keys, Kind, PART_HEADER, PartHeader, Positioned,
     Section, Sections, Summary, Tail, invalid, unpack_bases,
 };
-use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row};
-use crate::sorted::{self, Batch, Sorter};
+use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row, push_word_rows};
+use crate::convert::LongKeys;
+use crate::sorted::{self, Batch, LongBatch, LongSorter, Sorter};
 use crate::table::key_bits;
 use crate::table_wide::{HighKey, unmix_lo};
-use crate::{CountFilter, Counter, Error, OUTPUT_CHUNK};
+use crate::{CountFilter, Error, OUTPUT_CHUNK};
 
 /// Bytes of sections that a thread reads at a time.
 const READ: usize = 256 * 1024;
@@ -191,9 +192,9 @@ impl Dump {
     }
 
     /// Write k-mers in ascending order (A < C < G < T). They are sorted for
-    /// that, for k <= 32 in about the memory that [`Self::memory`] allows, with
-    /// the rest in a temporary file of 8 bytes per k-mer, and for longer k all
-    /// in memory.
+    /// that in about the memory that [`Self::memory`] allows, with the rest in
+    /// a temporary file: of 8 bytes per k-mer for k <= 32, and 8 more for every
+    /// 32 bases of longer k.
     pub fn sorted(mut self, sorted: bool) -> Self {
         self.sorted = sorted;
         self
@@ -228,15 +229,11 @@ impl Dump {
     ) -> io::Result<Summary> {
         let sections = Sections::new(reader)?;
         let header = sections.header;
-        if !self.sorted {
-            return self.write_rows(header, sections, None, &mut writer);
+        match (self.sorted, header.k) {
+            (false, _) => self.write_rows(header, sections, None, &mut writer),
+            (true, ..=32) => self.sort(header, sections, None, &mut writer),
+            (true, _) => self.sort_long(header, sections, None, &mut writer),
         }
-        if header.k <= 32 {
-            return self.sort(header, sections, None, &mut writer);
-        }
-        let (counter, summary) = Counter::read_sections(sections, self.threads)?;
-        counter.write_tsv_sorted(self.filter, writer)?;
-        Ok(summary)
     }
 
     /// Do the same for a file, which threads can read at the same time. Its
@@ -245,9 +242,6 @@ impl Dump {
         let tail = Tail::read(&mut Positioned::new(file), false)?;
         let (header, summary) = (tail.info.header, tail.info.summary);
         let dump = self.clone().entries(summary.entries);
-        if self.sorted && header.k > 32 {
-            return dump.write_tsv(Positioned::new(file), writer);
-        }
         let source = FileSections {
             file,
             summary,
@@ -255,10 +249,10 @@ impl Dump {
             end: tail.index_at,
             records: 0,
         };
-        if self.sorted {
-            dump.sort(header, source, Some(file), &mut writer)
-        } else {
-            dump.write_rows(header, source, Some(file), &mut writer)
+        match (self.sorted, header.k) {
+            (false, _) => dump.write_rows(header, source, Some(file), &mut writer),
+            (true, ..=32) => dump.sort(header, source, Some(file), &mut writer),
+            (true, _) => dump.sort_long(header, source, Some(file), &mut writer),
         }
     }
 
@@ -413,6 +407,46 @@ impl Dump {
             |mut batch| sorter.flush(&mut batch),
         )?;
         sorter.write(self.threads, writer, sorted::tsv_rows(header.k))?;
+        Ok(summary)
+    }
+
+    /// [`Self::sort`] for k > 32: k-mers are sorted as records of their words
+    /// and counts.
+    fn sort_long<S: Source>(
+        &self,
+        header: DatabaseHeader,
+        source: S,
+        file: Option<&File>,
+        writer: &mut dyn Write,
+    ) -> io::Result<Summary> {
+        let (k, size) = (header.k, header.extra());
+        let n = k.div_ceil(32);
+        let first_bits = (2 * k - 64 * (n - 1)) as u32;
+        let entries = self.entries.unwrap_or(UNKNOWN);
+        let (memory, threads, directory) = (self.memory, self.threads, &self.directory);
+        let sorter = LongSorter::within(n + 1, first_bits, entries, memory, threads, directory)?;
+        let keys = LongKeys::new(k, header.keys(), size);
+        let summary = self.decode(
+            header,
+            source,
+            file,
+            writer,
+            || (LongBatch::default(), Vec::with_capacity(n + 1)),
+            |(batch, record), records, _| {
+                let extra = records.extra.chunks_exact(size);
+                for ((&value, &count), extra) in records.values.iter().zip(records.counts).zip(extra) {
+                    record.clear();
+                    keys.push_words(value, extra, record);
+                    record.push(count);
+                    sorter.push(batch, record)?;
+                }
+                Ok(())
+            },
+            |(mut batch, _)| sorter.flush(&mut batch),
+        )?;
+        sorter.write(self.threads, writer, |_, records, output| {
+            push_word_rows(records, k, output)
+        })?;
         Ok(summary)
     }
 }

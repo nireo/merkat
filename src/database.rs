@@ -25,7 +25,7 @@
 //!   ([`hash_whole`]), and the whole key is stored, in `ceil(k / 4)` bytes.
 //!
 //! K-mers are divided into **bins**, by the top bits of their values, or by
-//! their minimizer (k <= 32; `crate::superkmer`), as they are counted. A bin
+//! their minimizer (k <= 256; `crate::superkmer`), as they are counted. A bin
 //! that was counted in several **passes** has as many groups, each of the
 //! values that leave some remainder modulo the number of passes; others have
 //! one. Within a **group**, values are less the least of the bin, and the
@@ -358,7 +358,9 @@ impl DatabaseHeader {
         };
         // (What comes back as it was read has nothing else in it.)
         let bins = match header.binning {
-            Binning::Minimizer => k <= 32 && header.bins as usize == crate::superkmer::BINS,
+            Binning::Minimizer => {
+                k <= crate::superkmer::MAX_K && header.bins as usize == crate::superkmer::BINS
+            }
             Binning::Value => {
                 header.bins.is_power_of_two()
                     && header.bins <= 1 << 16

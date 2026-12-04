@@ -18,7 +18,11 @@
 //!   visited then are arrays of keys and of their counts, in ascending order,
 //!   the order in which the output wants them.
 
+mod long;
+
 use std::io;
+
+pub(crate) use long::{LongMerger, LongUpdates, Shape};
 
 use crate::histogram::Tally;
 use crate::superkmer::{MAX_RUN, record_bytes};
@@ -433,11 +437,134 @@ impl Updates {
     }
 }
 
-fn grow(values: &mut Vec<u64>, length: usize) {
+/// What counts the k-mers of a bin, a pass at a time: [`Updates`] for
+/// k <= 32 and [`LongUpdates`] for longer k, each with its merger of records.
+pub(crate) trait BinCounter: Send + Sized {
+    type Merger: Send;
+
+    fn new(k: usize, canonical: bool) -> Self;
+    /// Bytes to reserve for a bin of `updates` updates at most.
+    fn needed(updates: u64) -> u64;
+    fn reserve(&mut self, updates: u64) -> Result<(), Error>;
+    fn set_pass(&mut self, pass: u64, passes: u64);
+    fn add_block(&mut self, block: &[u8]) -> io::Result<()>;
+    fn added(&self) -> u64;
+    fn bytes(&self) -> u64;
+    fn clear(&mut self);
+
+    /// A merger of records of k-mers of `k` bases within about `bytes`.
+    fn merger(bytes: u64, k: usize) -> Self::Merger;
+    /// Bytes a merger takes for a bin of `records` records.
+    fn merger_needed(records: u64) -> u64;
+    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error>;
+    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()>;
+    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error>;
+    fn merging_was_useful(merger: &Self::Merger) -> bool;
+}
+
+impl BinCounter for Updates {
+    type Merger = Merger;
+
+    fn new(k: usize, canonical: bool) -> Self {
+        Updates::new(k, canonical)
+    }
+    fn needed(updates: u64) -> u64 {
+        Updates::needed(updates)
+    }
+    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
+        Updates::reserve(self, updates)
+    }
+    fn set_pass(&mut self, pass: u64, passes: u64) {
+        Updates::set_pass(self, pass, passes);
+    }
+    #[inline]
+    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        Updates::add_block(self, block)
+    }
+    fn added(&self) -> u64 {
+        Updates::added(self)
+    }
+    fn bytes(&self) -> u64 {
+        Updates::bytes(self)
+    }
+    fn clear(&mut self) {
+        Updates::clear(self);
+    }
+    fn merger(bytes: u64, _k: usize) -> Merger {
+        Merger::new(bytes)
+    }
+    fn merger_needed(records: u64) -> u64 {
+        Merger::needed(records)
+    }
+    fn reserve_merger(merger: &mut Merger, records: u64) -> Result<(), Error> {
+        merger.reserve(records)
+    }
+    #[inline]
+    fn merge_block(&mut self, merger: &mut Merger, block: &[u8]) -> io::Result<()> {
+        merger.add_block(block, self)
+    }
+    fn finish_merging(&mut self, merger: &mut Merger) -> Result<(), Error> {
+        merger.finish(self)
+    }
+    fn merging_was_useful(merger: &Merger) -> bool {
+        merger.was_useful()
+    }
+}
+
+impl<const N: usize, const W: usize, const R: usize> BinCounter for LongUpdates<N, W, R> {
+    type Merger = LongMerger<N, W, R>;
+
+    fn new(k: usize, canonical: bool) -> Self {
+        LongUpdates::new(k, canonical)
+    }
+    fn needed(updates: u64) -> u64 {
+        LongUpdates::<N, W, R>::needed(updates)
+    }
+    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
+        LongUpdates::reserve(self, updates)
+    }
+    fn set_pass(&mut self, pass: u64, passes: u64) {
+        LongUpdates::set_pass(self, pass, passes);
+    }
+    #[inline]
+    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        LongUpdates::add_block(self, block)
+    }
+    fn added(&self) -> u64 {
+        LongUpdates::added(self)
+    }
+    fn bytes(&self) -> u64 {
+        LongUpdates::bytes(self)
+    }
+    fn clear(&mut self) {
+        LongUpdates::clear(self);
+    }
+    fn merger(bytes: u64, k: usize) -> Self::Merger {
+        LongMerger::new(bytes, k)
+    }
+    fn merger_needed(records: u64) -> u64 {
+        LongMerger::<N, W, R>::needed(records)
+    }
+    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error> {
+        merger.reserve(records)
+    }
+    #[inline]
+    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()> {
+        merger.add_block(block, self)
+    }
+    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error> {
+        merger.finish(self)
+    }
+    fn merging_was_useful(merger: &Self::Merger) -> bool {
+        merger.was_useful()
+    }
+}
+
+fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
     if values.len() < length {
         // Nothing in it is needed any more, so there is nothing to move.
         *values = Vec::new();
-        values.resize(length + length / 4, 0);
+        values.resize(length + length / 4, zero);
     }
 }
 
@@ -464,9 +591,9 @@ impl GroupScratch {
         if length == 0 {
             return 0;
         }
-        grow(&mut self.sorted, length + 1);
-        grow(&mut self.keys, length);
-        grow(&mut self.counts, length);
+        grow(&mut self.sorted, length + 1, 0);
+        grow(&mut self.keys, length, 0);
+        grow(&mut self.counts, length, 0);
         sort_updates(updates, &mut self.sorted[..length], &mut self.buckets);
         // A key that differs from the last one ends it.
         self.sorted[length] = !self.sorted[length - 1];

@@ -519,7 +519,7 @@ def test_validation_and_error_handling(tmp_path: Path) -> None:
         merkat.count_files(b"reads.fa", 31)  # type: ignore[arg-type]
 
     with pytest.raises(ValueError):
-        merkat.count_files_to_disk([], tmp_path / "out.merkat", 33, memory="64M")
+        merkat.count_files_to_disk([], tmp_path / "out.merkat", 257, memory="64M")
     with pytest.raises(ValueError):
         merkat.count_files_to_disk([], tmp_path / "out.merkat", 5, memory="1M")
     with pytest.raises(ValueError):
@@ -528,7 +528,7 @@ def test_validation_and_error_handling(tmp_path: Path) -> None:
         merkat.count_files_to_disk([], tmp_path / "out.merkat", 5, memory="64M", format="csv")  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("k", [1, 5, 31, 32, 33, 64, 129])
+@pytest.mark.parametrize("k", [1, 5, 31, 32, 33, 64, 129, 200])
 @pytest.mark.parametrize("canonical", [True, False])
 @pytest.mark.parametrize("on_disk", [False, True])
 def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool) -> None:
@@ -536,8 +536,6 @@ def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool
     expected = reference_counts(records, k, canonical)
     path = tmp_path / "counts.merkat"
     if on_disk:
-        if k > 32:
-            return
         fasta = tmp_path / "reads.fa"
         fasta.write_text("".join(f">r\n{record}\n" for record in records))
         merkat.count_files_to_disk(fasta, path, k, memory="64M", canonical=canonical)

@@ -1338,7 +1338,7 @@ fn count_files(
     Ok(PyCounter { inner: inner? })
 }
 
-/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 32`) and
+/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
 /// write the result straight to `output`, returning the distinct k-mer count.
 #[pyfunction]
 #[pyo3(signature = (paths, output, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None, format = "binary", sorted = false, min_count = 1, max_count = None))]
@@ -1364,10 +1364,11 @@ fn count_files_to_disk(
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
     }
-    if !(1..=32).contains(&k) {
-        return Err(PyValueError::new_err(
-            "count_files_to_disk supports k from 1 to 32",
-        ));
+    if !(1..=DiskCounter::MAX_K).contains(&k) {
+        return Err(PyValueError::new_err(format!(
+            "count_files_to_disk supports k from 1 to {}",
+            DiskCounter::MAX_K
+        )));
     }
     let binary = match format {
         "binary" => true,
@@ -1411,7 +1412,7 @@ fn count_files_to_disk(
     finish_with_signal(result, interrupted)
 }
 
-/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 32`) and
+/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
 /// return only their count spectrum, as sorted `(count, frequency)` pairs.
 #[pyfunction]
 #[pyo3(signature = (paths, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None))]
@@ -1432,10 +1433,11 @@ fn count_files_histogram(
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
     }
-    if !(1..=32).contains(&k) {
-        return Err(PyValueError::new_err(
-            "count_files_histogram supports k from 1 to 32",
-        ));
+    if !(1..=DiskCounter::MAX_K).contains(&k) {
+        return Err(PyValueError::new_err(format!(
+            "count_files_histogram supports k from 1 to {}",
+            DiskCounter::MAX_K
+        )));
     }
     let memory_bytes = parse_memory_size(memory)?;
     let paths = extract_paths(paths)?;

@@ -148,7 +148,7 @@ merkat_count_records <- function(
   .unwrap(.Call(wrap__rust_merkat_count_records, records, k, canonical, threads, capacity))
 }
 
-#' Count k-mers from files within a memory budget on disk (k <= 32)
+#' Count k-mers from files within a memory budget on disk (k <= 256)
 #' @export
 merkat_count_files_to_disk <- function(
   paths,
@@ -199,7 +199,7 @@ merkat_count_files_to_disk <- function(
   ))
 }
 
-#' Compute the k-mer count spectrum of files within a memory budget (k <= 32)
+#' Compute the k-mer count spectrum of files within a memory budget (k <= 256)
 #' @export
 merkat_count_files_histogram <- function(
   paths,

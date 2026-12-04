@@ -116,7 +116,7 @@ fn every_kmer_is_found_and_no_other() {
             assert_eq!(database.header().strand, strand);
             check(&database, &queries);
             check(&database.with_threads(3), &queries);
-            if k <= 32 {
+            if k <= DiskCounter::MAX_K {
                 let filter = CountFilter::default();
                 let bytes = counted_in_bins(k, strand, 1 << 30, filter);
                 check(&opened(&bytes).unwrap(), &queries);
@@ -127,7 +127,7 @@ fn every_kmer_is_found_and_no_other() {
 
 #[test]
 fn bins_counted_in_several_passes_are_found() {
-    for k in [15, 31, 32] {
+    for k in [15, 31, 32, 33, 64, 100, 129, 256] {
         let counter = count(k, StrandMode::Canonical);
         let queries = queries(&counter);
         for memory in [4096, 64 << 10] {
@@ -172,7 +172,7 @@ fn counts_along_a_sequence_are_those_of_its_kmers() {
             let mut bytes = Vec::new();
             counter.write_binary(&mut bytes).unwrap();
             let mut databases = vec![opened(&bytes).unwrap()];
-            if k <= 32 {
+            if k <= DiskCounter::MAX_K {
                 let filter = CountFilter::default();
                 let bytes = counted_in_bins(k, strand, 1 << 30, filter);
                 databases.push(opened(&bytes).unwrap());
@@ -212,7 +212,7 @@ fn kmers_that_were_left_out_are_not_found() {
         assert_eq!(database.summary(), &summary);
         assert_eq!(summary.filter, filter);
         check(&database, &queries);
-        if k <= 32 {
+        if k <= DiskCounter::MAX_K {
             let bytes = counted_in_bins(k, StrandMode::Canonical, 1 << 30, filter);
             check(&opened(&bytes).unwrap(), &queries);
         }
@@ -417,6 +417,36 @@ fn a_database_can_be_read_and_dumped_as_well() {
         counter.write_tsv_sorted(CountFilter::default(), &mut sorted).unwrap();
         assert!(dumped == sorted);
         database.verify().unwrap();
+    }
+}
+
+#[test]
+fn sorted_dumps_of_any_k_stay_within_memory() {
+    for k in [40, 64, 100, 130, 256, 300] {
+        let counter = count(k, StrandMode::Canonical);
+        let mut bytes = Vec::new();
+        counter.write_binary(&mut bytes).unwrap();
+        let database = opened(&bytes).unwrap();
+        let mut sorted = Vec::new();
+        counter.write_tsv_sorted(CountFilter::default(), &mut sorted).unwrap();
+        let filter = CountFilter::at_least(2);
+        let mut filtered = Vec::new();
+        let again = count(k, StrandMode::Canonical);
+        again.write_tsv_sorted(filter, &mut filtered).unwrap();
+        // All in memory, and with a limit below what they take, in a file; of
+        // a file and of a stream.
+        for memory in [1 << 30, 4096] {
+            let dump = Dump::new(3).sorted(true).memory(memory);
+            let mut dumped = Vec::new();
+            dump.write_file_tsv(database.file(), &mut dumped).unwrap();
+            assert!(dumped == sorted, "k={k} memory={memory}");
+            let mut streamed = Vec::new();
+            dump.write_tsv(bytes.as_slice(), &mut streamed).unwrap();
+            assert!(streamed == sorted, "k={k} memory={memory}");
+            let mut kept = Vec::new();
+            dump.filter(filter).write_file_tsv(database.file(), &mut kept).unwrap();
+            assert!(kept == filtered, "k={k} memory={memory}");
+        }
     }
 }
 

@@ -92,6 +92,18 @@ Counting the R1 reads straight into a KMC database takes 4.9 s, and into a KFF
 file 4.3 s, against 3.6 s into merkat's own, also within 1 GiB; KMC takes 22 s
 for either.
 
+**Longer k-mers**, counted to a histogram on all 10 cores, median of 3 runs:
+the first 10 million C. elegans R1 reads (1 Gbp), and 1.6 million simulated
+300-base reads (480 Mbp). The histograms are the same as KMC's.
+
+| | k | merkat, `-m 1G` | KMC, `-m4` |
+|---|---:|---:|---:|
+| C. elegans reads | 41 | **0.96 s**, 0.7 GiB | 4.26 s, 3.6 GiB |
+|  | 63 | **0.87 s**, 0.7 GiB | 3.38 s, 3.7 GiB |
+| 300-base reads | 129 | **0.68 s**, 0.5 GiB | 3.68 s, 3.5 GiB |
+|  | 200 | **0.58 s**, 0.4 GiB | 3.45 s, 3.6 GiB |
+|  | 256 | **0.35 s**, 0.3 GiB | 2.55 s, 3.8 GiB |
+
 ## Usage
 
 ```sh
@@ -144,7 +156,7 @@ merkat convert counts.merkat -o counts.kff --min-count 2
   k-mers of up to 256 bases, and counts up to 4294967295. KFF files are written
   as sorted sections with an index, which kmc_tools reads.
 - All cores are used unless you set `-t`.
-- Memory is limited when counting k up to 32; longer k-mers are counted in
+- Memory is limited when counting k up to 256; longer k-mers are counted in
   memory. `convert` stays within it for any k.
 
 See `merkat <command> --help` for the rest.

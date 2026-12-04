@@ -190,6 +190,54 @@ unsafe fn push_row_with(k: usize, count: u64, buffer: &mut Vec<u8>, decode: impl
     }
 }
 
+/// Append the row of a k-mer of `k` bases, 33 to 256, given as its `WORDS`
+/// words (see `crate::convert::words`).
+#[inline(always)]
+pub(crate) fn push_words_row<const WORDS: usize>(
+    words: [u64; WORDS],
+    k: usize,
+    count: u64,
+    buffer: &mut Vec<u8>,
+) {
+    assert!(k.div_ceil(32) == WORDS);
+    // SAFETY: `write_words` writes the bases of a k-mer of so many words.
+    unsafe { push_row_with(k, count, buffer, |at| crate::table_wide::write_words(at, k, words)) }
+}
+
+/// Append the rows of records of k-mers of `k` bases, more than 32, each the
+/// words of a k-mer (see `crate::convert::words`) and its count.
+pub(crate) fn push_word_rows(records: &[u64], k: usize, output: &mut Output<'_>) -> io::Result<()> {
+    fn rows<const WORDS: usize>(records: &[u64], k: usize, output: &mut Output<'_>) -> io::Result<()> {
+        for record in records.chunks_exact(WORDS + 1) {
+            let words = record[..WORDS].try_into().expect("a record has the words of a k-mer");
+            push_words_row::<WORDS>(words, k, record[WORDS], output.buffer());
+            output.added()?;
+        }
+        Ok(())
+    }
+    let n = k.div_ceil(32);
+    match n {
+        2 => rows::<2>(records, k, output),
+        3 => rows::<3>(records, k, output),
+        4 => rows::<4>(records, k, output),
+        5 => rows::<5>(records, k, output),
+        6 => rows::<6>(records, k, output),
+        7 => rows::<7>(records, k, output),
+        8 => rows::<8>(records, k, output),
+        _ => {
+            let mut bases = vec![0; k];
+            for record in records.chunks_exact(n + 1) {
+                for (at, base) in bases.iter_mut().enumerate() {
+                    let bit = 2 * (k - 1 - at);
+                    *base = b"ACGT"[(record[n - 1 - bit / 64] >> (bit % 64) & 3) as usize];
+                }
+                push_row(&bases, record[n], output)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Append the row of a key in ASCII.
 #[inline(always)]
 pub(crate) fn push_row(key: &[u8], count: u64, output: &mut Output<'_>) -> io::Result<()> {

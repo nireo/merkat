@@ -331,8 +331,11 @@ fn rust_merkat_count_files_to_disk(
 ) -> Result<f64> {
     let filter = parse_filter(min_count, max_count)?;
     let k = parse_usize_arg(k, "k", 1)?;
-    if k > 32 {
-        return Err(r_err("merkat_count_files_to_disk supports k from 1 to 32"));
+    if k > DiskCounter::MAX_K {
+        return Err(r_err(format!(
+            "merkat_count_files_to_disk supports k from 1 to {}",
+            DiskCounter::MAX_K
+        )));
     }
     let threads = parse_usize_arg(threads, "threads", 1)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
@@ -387,8 +390,11 @@ fn rust_merkat_count_files_histogram(
     temp_dir: Nullable<String>,
 ) -> Result<List> {
     let k = parse_usize_arg(k, "k", 1)?;
-    if k > 32 {
-        return Err(r_err("merkat_count_files_histogram supports k from 1 to 32"));
+    if k > DiskCounter::MAX_K {
+        return Err(r_err(format!(
+            "merkat_count_files_histogram supports k from 1 to {}",
+            DiskCounter::MAX_K
+        )));
     }
     let threads = parse_usize_arg(threads, "threads", 1)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;

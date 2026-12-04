@@ -384,7 +384,8 @@ fn rejects_headers_of_other_files_and_kinds() {
         header(3, false, Binning::Value, 0),
         header(31, false, Binning::Value, 1 << 17),
         header(31, false, Binning::Minimizer, 1),
-        header(33, false, Binning::Minimizer, BINS),
+        header(33, false, Binning::Minimizer, 1),
+        header(crate::superkmer::MAX_K + 1, false, Binning::Minimizer, BINS),
     ] {
         let mut bytes = wrong.to_bytes().to_vec();
         bytes.extend_from_slice(&empty[HEADER_BYTES..]);

@@ -746,7 +746,7 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
     }
     let first = temp.file("first.fa", &reads);
     let second = temp.file("second.fa.gz", &gzip(&reads[..reads.len() / 2]));
-    for k in ["5", "21", "32"] {
+    for k in ["5", "21", "32", "33", "64", "90"] {
         for strand in [&[][..], &["--forward"]] {
             let common = [&["count", "-k", k, "-t", "3"], strand, &[&first, &second]].concat();
             let expected = table(&run(&common, b""));
@@ -772,7 +772,7 @@ fn memory_limit_counts_on_disk_with_the_same_results() {
     assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
 
     for (arguments, message) in [
-        (&["count", "-k", "33", "-m", "64M"][..], "k from 1 to 32"),
+        (&["count", "-k", "257", "-m", "64M"][..], "k from 1 to 256"),
         (&["count", "-k", "5", "-m", "1M"], "at least 64M"),
         (&["count", "-k", "5", "-m", "lots"], "such as 4G"),
         (

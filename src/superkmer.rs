@@ -2,7 +2,7 @@
 //! a minimizer, the smallest hash among a k-mer's canonical m-mers.
 //!
 //! Finding minimizers base by base takes a dozen cycles per base, most of
-//! them spent mispredicting where the minimum changes. Here up to [`BLOCK`]
+//! them spent mispredicting where the minimum changes. Here hundreds of
 //! bases are taken at a time, and every step is the same for each of them, so
 //! that it can be done on vectors:
 //!
@@ -27,29 +27,59 @@
 //! A record is one header byte, `kmers - 1`, then the `kmers + k - 1` bases,
 //! four to a byte, the first in the top bits. The unused bits of the last
 //! byte are arbitrary.
+//!
+//! Any k up to [`MAX_K`] is cut the same way. Longer k-mers have longer
+//! windows, and are cut in longer blocks, so that the bases a block shares
+//! with the next are a small part of it.
 
 /// Bins that super-k-mers are divided into; a power of two.
 pub(crate) const BINS: usize = 2048;
 /// Longest minimizer. Shorter k use half their length.
 const MINIMIZER: usize = 11;
-/// Most k-mers in one super-k-mer, so that its bases fit in three words.
+/// Most k-mers in one super-k-mer, so that its bases fit in three words for
+/// k <= 32.
 pub(crate) const MAX_RUN: usize = 64;
-/// Bytes of the longest record, and how many are written to store any.
+/// Bytes of the longest record of k <= 32, and how many are written to store
+/// any.
 pub(crate) const MAX_RECORD: usize = 1 + (MAX_RUN + 31).div_ceil(4);
 pub(crate) const RECORD_ROOM: usize = 32;
 const _: () = assert!(MAX_RECORD <= 25 && 25 <= RECORD_ROOM);
+/// The longest k-mers that are cut.
+pub(crate) const MAX_K: usize = 256;
 
-/// Bases cut at once.
+/// Bases cut at once, for k <= 32 and for longer k.
 const BLOCK: usize = 512;
+const LONG_BLOCK: usize = 2048;
 /// Elements kept after a block's, which vector loads and stores run into.
-const SLACK: usize = 64;
-const PACKED: usize = BLOCK / 4 + SLACK;
-const HASHES: usize = BLOCK + SLACK;
+const SLACK: usize = 320;
+const PACKED: usize = LONG_BLOCK / 4 + SLACK;
+const HASHES: usize = LONG_BLOCK + SLACK;
 /// Bytes kept before the complemented bases; reversing them loads from there.
 const LEAD: usize = 16;
-/// Most hashes in a window: k = 32 with the longest minimizer, or less.
+/// Most hashes in a window that `Minimizers` finds the least of: k = 32 with
+/// the longest minimizer, or less.
 const MAX_WINDOW: usize = 22;
-const _: () = assert!(MAX_WINDOW + 16 <= SLACK);
+/// Most hashes in the window of any k that is cut.
+const LONGEST_WINDOW: usize = MAX_K - MINIMIZER + 1;
+const _: () = assert!(LONGEST_WINDOW + 16 <= SLACK);
+// A block must leave room for progress past what it shares with the next.
+const _: () = assert!(MAX_K + MAX_RUN < LONG_BLOCK / 2);
+
+/// Bytes of the longest record of `k`-mers.
+#[inline]
+pub(crate) fn max_record(k: usize) -> usize {
+    record_bytes(MAX_RUN, k)
+}
+
+/// Bytes that [`Run::write`] (k <= 32) or [`Run::write_long`] writes to store
+/// any record of `k`-mers.
+#[inline]
+pub(crate) fn record_room(k: usize) -> usize {
+    match k {
+        ..=32 => RECORD_ROOM,
+        _ => 1 + 8 * (MAX_RUN + k - 1).div_ceil(32),
+    }
+}
 
 /// XORed into an m-mer before it is mixed: `mix` takes this to the largest
 /// hash, so that poly-A, which is zero, is the last choice for a minimizer.
@@ -60,7 +90,6 @@ const C2: u32 = 0x846c_a68b;
 
 /// A bijective 32-bit mix, giving minimizers a pseudo-random order. The
 /// vector kernels have their own version of it.
-#[cfg(any(test, not(target_arch = "aarch64")))]
 #[inline(always)]
 const fn mix(mut x: u32) -> u32 {
     x ^= x >> 16;
@@ -96,6 +125,30 @@ const fn minimizer(k: usize) -> usize {
     } else {
         k.div_ceil(2)
     }
+}
+
+/// The bin of a k-mer of any length, given as its bases (A, C, G and T, of
+/// either case), or `None` if it has others: what cutting it would find.
+pub(crate) fn bin_of(kmer: &[u8]) -> Option<usize> {
+    let m = minimizer(kmer.len());
+    let mask = u32::MAX >> (32 - 2 * m);
+    let high = 2 * (m - 1);
+    let (mut forward, mut reverse) = (0_u32, 0_u32);
+    let mut least = u32::MAX;
+    for (index, &base) in kmer.iter().enumerate() {
+        let code = crate::DNA_BASES[usize::from(base)];
+        if code == u8::MAX {
+            return None;
+        }
+        let code = u32::from(code);
+        forward = ((forward << 2) | code) & mask;
+        reverse = (reverse >> 2) | ((code ^ 3) << high);
+        if index + 1 >= m {
+            // The bit below the bin says the strand, which does not matter.
+            least = least.min(mix(forward.min(reverse) ^ SEED) >> 1);
+        }
+    }
+    Some(least as usize & (BINS - 1))
 }
 
 /// Vectors of four m-mers that those of any k-mer fit in.
@@ -183,6 +236,8 @@ pub(crate) struct Cutter {
     k: usize,
     minimizer: usize,
     canonical: bool,
+    /// Bases cut at once.
+    block: usize,
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
@@ -255,6 +310,41 @@ impl Run<'_> {
     }
 }
 
+impl Run<'_> {
+    /// Store the record of k-mers of `k` bases, more than 32, given room for
+    /// [`record_room`] bytes.
+    ///
+    /// # Safety
+    /// That many bytes at `target` must be writable.
+    #[inline(always)]
+    pub(crate) unsafe fn write_long(&self, target: *mut u8, k: usize) {
+        let words = (self.kmers + k - 1).div_ceil(32);
+        debug_assert!(self.at / 4 + 8 * (words + 1) <= PACKED);
+        // SAFETY: the run lies in the block, so its first base is in the first
+        // `LONG_BLOCK / 4` bytes of `packed`, and a word past its last is in
+        // the `SLACK` after them; the rest is guaranteed by the caller.
+        unsafe {
+            let source = self.packed.as_ptr().add(self.at / 4);
+            let word =
+                |index: usize| u64::from_be(source.add(8 * index).cast::<u64>().read_unaligned());
+            let shift = 2 * (self.at % 4) as u32;
+            *target = (self.kmers - 1) as u8;
+            let bases = target.add(1);
+            let mut high = word(0);
+            for index in 0..words {
+                let low = word(index + 1);
+                // A shift by 64 in two steps, for when there is none to do.
+                let joined = (high << shift) | ((low >> 1) >> (63 - shift));
+                bases
+                    .add(8 * index)
+                    .cast::<u64>()
+                    .write_unaligned(joined.to_be());
+                high = low;
+            }
+        }
+    }
+}
+
 /// Bytes of a record of `kmers` k-mers.
 #[inline(always)]
 pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
@@ -262,13 +352,14 @@ pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
 }
 
 impl Cutter {
-    /// `k` must be from 1 to 32.
+    /// `k` must be from 1 to [`MAX_K`].
     pub(crate) fn new(k: usize, canonical: bool) -> Self {
-        assert!((1..=32).contains(&k));
+        assert!((1..=MAX_K).contains(&k));
         Self {
             k,
             minimizer: minimizer(k),
             canonical,
+            block: if k <= 32 { BLOCK } else { LONG_BLOCK },
             #[cfg(target_arch = "x86_64")]
             avx2: std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("popcnt")
@@ -286,7 +377,7 @@ impl Cutter {
     ) -> Result<(), E> {
         let mut rest = sequence;
         while rest.len() >= self.k {
-            let length = rest.len().min(BLOCK);
+            let length = rest.len().min(self.block);
             let block = &rest[..length];
             if self.pack(block, scratch) {
                 let last = length == rest.len();
@@ -367,11 +458,11 @@ impl Cutter {
         Ok(start)
     }
 
-    /// Pack `bases` (at most `BLOCK`) into `scratch`. Returns false if any is
-    /// not one of the four.
+    /// Pack `bases` (at most `LONG_BLOCK`) into `scratch`. Returns false if
+    /// any is not one of the four.
     #[inline(always)]
     fn pack(&self, bases: &[u8], scratch: &mut Scratch) -> bool {
-        debug_assert!(bases.len() <= BLOCK);
+        debug_assert!(bases.len() <= LONG_BLOCK);
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of the baseline.
         return unsafe { neon::pack(bases, scratch) };
@@ -389,7 +480,7 @@ impl Cutter {
     /// (and strands) end. Returns the number of runs.
     #[inline(always)]
     fn find(&self, length: usize, scratch: &mut Scratch) -> usize {
-        debug_assert!((self.k..=BLOCK).contains(&length));
+        debug_assert!((self.k..=LONG_BLOCK).contains(&length));
         let shape = Shape {
             minimizer: self.minimizer,
             mmers: length - self.minimizer + 1,
@@ -417,7 +508,7 @@ struct Shape {
     minimizer: usize,
     mmers: usize,
     kmers: usize,
-    /// Hashes a k-mer's minimizer is the smallest of, at most `MAX_WINDOW`.
+    /// Hashes a k-mer's minimizer is the smallest of, at most `LONGEST_WINDOW`.
     window: usize,
     /// Bytes of packed bases.
     bytes: usize,
@@ -494,11 +585,11 @@ mod neon {
     }
 
     /// # Safety
-    /// `bases` must be at most `BLOCK` long.
+    /// `bases` must be at most `LONG_BLOCK` long.
     #[inline(always)]
     pub(super) unsafe fn pack(bases: &[u8], scratch: &mut Scratch) -> bool {
         // SAFETY (for all of the below): 16 bytes are stored for every 64
-        // bases begun, at most `BLOCK / 4`, and 64 loaded for every 64 whole.
+        // bases begun, at most `LONG_BLOCK / 4`, and 64 loaded for every 64 whole.
         unsafe {
             let packed = scratch.packed.as_mut_ptr();
             let complement = scratch.complement.as_mut_ptr().add(LEAD);
@@ -550,7 +641,7 @@ mod neon {
     }
 
     /// # Safety
-    /// `shape` must describe a block of at most `BLOCK` bases.
+    /// `shape` must describe a block of at most `LONG_BLOCK` bases.
     #[inline(always)]
     pub(super) unsafe fn find(shape: &Shape, scratch: &mut Scratch) -> usize {
         // SAFETY: the kernels stay within `SLACK` of what `shape` describes.
@@ -713,11 +804,11 @@ mod avx2 {
     use core::arch::x86_64::*;
 
     /// # Safety
-    /// The processor must have AVX2; `bases` must be at most `BLOCK` long.
+    /// The processor must have AVX2; `bases` must be at most `LONG_BLOCK` long.
     #[target_feature(enable = "avx2,popcnt,bmi1")]
     pub(super) unsafe fn pack(bases: &[u8], scratch: &mut Scratch) -> bool {
         // SAFETY (for all of the below): eight bytes are stored for every 32
-        // bases begun, at most `BLOCK / 4`, and 32 loaded for every 32 whole.
+        // bases begun, at most `LONG_BLOCK / 4`, and 32 loaded for every 32 whole.
         unsafe {
             let packed = scratch.packed.as_mut_ptr();
             let complement = scratch.complement.as_mut_ptr().add(LEAD);
@@ -766,7 +857,7 @@ mod avx2 {
 
     /// # Safety
     /// The processor must have AVX2, BMI1 and POPCNT; `shape` must describe a
-    /// block of at most `BLOCK` bases.
+    /// block of at most `LONG_BLOCK` bases.
     #[target_feature(enable = "avx2,popcnt,bmi1")]
     pub(super) unsafe fn find(shape: &Shape, scratch: &mut Scratch) -> usize {
         // SAFETY: the kernels stay within `SLACK` of what `shape` describes.
@@ -1022,9 +1113,14 @@ mod tests {
         let mut records = Vec::new();
         cutter
             .cut(sequence, &mut scratch, |run| {
-                let mut record = [0xaa; RECORD_ROOM];
+                let mut record = vec![0xaa; record_room(cutter.k)];
                 // SAFETY: there is room for a record.
-                unsafe { run.write(record.as_mut_ptr()) };
+                unsafe {
+                    match cutter.k {
+                        ..=32 => run.write(record.as_mut_ptr()),
+                        k => run.write_long(record.as_mut_ptr(), k),
+                    }
+                }
                 assert_eq!(usize::from(record[0]), run.kmers - 1);
                 let bases = (0..run.kmers + cutter.k - 1)
                     .map(|at| record[1 + at / 4] >> (6 - 2 * (at % 4)) & 3)
@@ -1085,7 +1181,7 @@ mod tests {
 
     #[test]
     fn records_hold_every_kmer_once_in_its_own_bin() {
-        for k in [1, 2, 3, 8, 11, 16, 21, 22, 25, 31, 32] {
+        for k in [1, 2, 3, 8, 11, 16, 21, 22, 25, 31, 32, 33, 47, 64, 65, 100, 128, 129, 200, 255, 256] {
             for canonical in [false, true] {
                 let cutter = Cutter::new(k, canonical);
                 for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
@@ -1104,8 +1200,13 @@ mod tests {
                     };
                     let mut expected: Vec<_> = codes
                         .windows(k)
-                        .filter(|kmer| !kmer.contains(&u8::MAX))
-                        .map(|kmer| (bin_of(kmer, cutter.minimizer), canonicalize(kmer)))
+                        .zip(sequence.windows(k))
+                        .filter(|(kmer, _)| !kmer.contains(&u8::MAX))
+                        .map(|(kmer, bases)| {
+                            let bin = bin_of(kmer, cutter.minimizer);
+                            assert_eq!(super::bin_of(bases), Some(bin), "k={k}");
+                            (bin, canonicalize(kmer))
+                        })
                         .collect();
                     let mut found = Vec::new();
                     for (bin, bases) in cut(&cutter, &sequence) {
@@ -1122,10 +1223,10 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_portable_one() {
-        for k in [1, 2, 7, 15, 22, 31, 32] {
+        for k in [1, 2, 7, 15, 22, 31, 32, 33, 64, 97, 200, 256] {
             for canonical in [false, true] {
                 let cutter = Cutter::new(k, canonical);
-                for length in (k..200).chain([511, 512]) {
+                for length in (k..k + 200).chain([511, 512, 2047, 2048]) {
                     let sequence = sequence(length, 0, (7 * k + length) as u64);
                     let (mut one, mut other) = (Scratch::new(), Scratch::new());
                     assert!(cutter.pack(&sequence, &mut one));

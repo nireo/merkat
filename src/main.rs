@@ -102,8 +102,8 @@ struct ResourceArgs {
           hide_default_value = true)]
     threads: usize,
     /// Work within about this much memory, such as 4G or 500M, and keep what
-    /// does not fit in temporary files: for k <= 32 when counting or sorting a
-    /// dump, for any k when converting [default: three quarters of the
+    /// does not fit in temporary files: for k <= 256 when counting, for any k
+    /// when sorting a dump or converting [default: three quarters of the
     /// machine's memory]
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,
@@ -164,7 +164,7 @@ struct CountArgs {
     #[arg(long)]
     timings: bool,
     /// Output encoding (binary files can be exported with 'merkat dump'). KMC
-    /// databases, and KFF files of k <= 32, hold counts of up to 4294967295,
+    /// databases, and KFF files of k <= 256, hold counts of up to 4294967295,
     /// and larger ones as that
     #[arg(long = "format", value_enum, default_value = "tsv")]
     format: OutputFormat,
@@ -743,7 +743,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     // Open outputs only after all input has been read and validated.
     check_outputs(&args.inputs, &outputs)?;
     let started = Instant::now();
-    let counted = if args.k <= 32 {
+    let counted = if args.k <= DiskCounter::MAX_K {
         count_by_sorting(&args)?
     } else {
         count_in_tables(&args)?
@@ -798,7 +798,8 @@ struct Counted {
     temporary_bytes: u64,
 }
 
-/// k <= 32: input is split into bins, which are counted one at a time.
+/// k <= `DiskCounter::MAX_K`: input is split into bins, which are counted one
+/// at a time.
 fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     let started = Instant::now();
     let threads = args.resources.threads;
@@ -855,10 +856,11 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     })
 }
 
-/// k > 32: every distinct k-mer is held in hash tables.
+/// Longer k: every distinct k-mer is held in hash tables.
 fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
     if args.resources.memory.is_some() {
-        return Err(io::Error::other("--memory supports k from 1 to 32"));
+        let most = DiskCounter::MAX_K;
+        return Err(io::Error::other(format!("--memory supports k from 1 to {most}")));
     }
     let counter = ParallelCounter::new(args.k, args.strand(), args.resources.threads)
         .map_err(io::Error::other)?;

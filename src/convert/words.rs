@@ -135,7 +135,7 @@ pub(super) fn canonicalize(words: &mut [u64], k: usize, scratch: &mut [u64]) {
 /// How a key of a merkat database of k > 32 is made from the words of its
 /// k-mer, and back.
 #[derive(Clone, Copy)]
-pub(super) struct LongKeys {
+pub(crate) struct LongKeys {
     k: usize,
     keys: Keys,
     /// Bytes beside the value, and the words they are as a record.
@@ -143,7 +143,7 @@ pub(super) struct LongKeys {
 }
 
 impl LongKeys {
-    pub(super) fn new(k: usize, keys: Keys, size: usize) -> Self {
+    pub(crate) fn new(k: usize, keys: Keys, size: usize) -> Self {
         debug_assert!(k > 32 && keys != Keys::Packed);
         Self { k, keys, size }
     }
@@ -211,7 +211,7 @@ impl LongKeys {
     /// Append the words of the k-mer of which a key has that value and that
     /// beside it.
     #[inline]
-    pub(super) fn push_words(&self, value: u64, extra: &[u8], words: &mut Vec<u64>) {
+    pub(crate) fn push_words(&self, value: u64, extra: &[u8], words: &mut Vec<u64>) {
         if self.keys == Keys::Wide {
             return push_wide(self.k, value, extra, words);
         }

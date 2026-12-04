@@ -34,6 +34,12 @@
 //! record is expanded once, and its k-mers counted with the number of copies.
 //! Input without such repeats, a genome for instance, shows it in the first
 //! bin, and most later bins skip the merging.
+//!
+//! K-mers of 33 to [`MAX_K`] bases go the same way, in records of more words,
+//! and are counted as updates of several words each (see
+//! `crate::sortcount::LongUpdates`); `long` writes them out.
+
+mod long;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -49,15 +55,18 @@ use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWri
 use crate::histogram::{Histogram, Tallies};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::sink::{Output, push_mixed_rows};
-use crate::sortcount::{Merger, RECORD_SLACK, Updates};
+use crate::sortcount::{BinCounter, RECORD_SLACK, Updates};
 use crate::sorted::{self, Sorter};
-use crate::superkmer::{BINS, Cutter, MAX_RECORD, RECORD_ROOM, Scratch, record_bytes};
+use crate::superkmer::{
+    BINS, Cutter, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
+};
 use crate::table::{Buckets, PackedCounts, TableSlots, key_bits};
 use crate::{CountFilter, Error, StrandMode};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
-/// The smallest block: more than the longest record.
+/// The smallest block: more than the longest record of k <= 32, and blocks of
+/// longer k have room for one at least.
 const MIN_BLOCK: usize = 64;
 const _: () = assert!(MAX_RECORD <= MIN_BLOCK);
 /// Bytes a worker collects for a bin before taking the bin's lock.
@@ -388,6 +397,9 @@ pub(crate) struct Bins {
     memory: u64,
     /// Bytes in a full block.
     block: usize,
+    /// Bytes of the longest record, and that writing one may take.
+    longest: usize,
+    room: usize,
     /// Bytes of full blocks that may stay in memory, and how many do.
     limit: usize,
     held: AtomicUsize,
@@ -421,8 +433,8 @@ struct Locals {
 }
 
 impl Bins {
-    /// For `k` from 1 to 32, counted within about `memory` bytes, with a
-    /// temporary file in `directory` if that is too little.
+    /// For `k` from 1 to [`MAX_K`], counted within about `memory` bytes, with
+    /// a temporary file in `directory` if that is too little.
     pub(crate) fn new(
         k: usize,
         strand: StrandMode,
@@ -431,12 +443,14 @@ impl Bins {
     ) -> io::Result<Self> {
         // Half the memory may hold bins; a quarter of that, their open blocks.
         let blocks = usize::try_from(memory / 2).unwrap_or(usize::MAX);
-        let block = (blocks / BINS / 4).clamp(MIN_BLOCK, MAX_BLOCK);
+        let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(max_record(k)), MAX_BLOCK);
         Ok(Self {
             k,
             cutter: Cutter::new(k, strand == StrandMode::Canonical),
             memory,
             block,
+            longest: max_record(k),
+            room: record_room(k),
             limit: blocks.saturating_sub(BINS * block),
             held: AtomicUsize::new(0),
             spill: Spill::create(directory)?,
@@ -471,7 +485,7 @@ impl Bins {
     }
 
     pub(crate) fn buffers(&self) -> Result<BinBuffers, Error> {
-        let stride = self.local_bytes() + RECORD_ROOM;
+        let stride = self.local_bytes() + self.room;
         Ok(BinBuffers {
             scratch: Scratch::new(),
             locals: Locals {
@@ -489,7 +503,21 @@ impl Bins {
         records: impl Iterator<Item = &'r [u8]>,
         buffers: &mut BinBuffers,
     ) -> Result<(), Error> {
+        match self.k {
+            ..=32 => self.split_with::<false>(records, buffers),
+            _ => self.split_with::<true>(records, buffers),
+        }
+    }
+
+    /// [`Bins::split`], for k <= 32 or (if `LONG`) longer k.
+    #[inline(always)]
+    fn split_with<'r, const LONG: bool>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut BinBuffers,
+    ) -> Result<(), Error> {
         let (k, full) = (self.k, self.local_bytes());
+        let longest = if LONG { self.longest } else { MAX_RECORD };
         let BinBuffers { scratch, locals } = buffers;
         for record in records {
             self.cutter.cut(record, scratch, |run| {
@@ -500,11 +528,16 @@ impl Bins {
                 unsafe {
                     let local = locals.local.get_unchecked_mut(run.bin);
                     let end = run.bin * locals.stride + local.bytes as usize;
-                    run.write(locals.records.as_mut_ptr().add(end));
+                    let at = locals.records.as_mut_ptr().add(end);
+                    if LONG {
+                        run.write_long(at, k);
+                    } else {
+                        run.write(at);
+                    }
                     local.bytes += bytes as u32;
                     local.kmers += run.kmers as u32;
                     local.records += 1;
-                    if local.bytes as usize + MAX_RECORD > full {
+                    if local.bytes as usize + longest > full {
                         return self.hand(locals, run.bin);
                     }
                 }
@@ -576,7 +609,7 @@ impl Bins {
     }
 }
 
-struct BudgetState {
+struct BudgetState<U> {
     /// Bytes currently available for active and pooled updates. Grows as
     /// in-memory bin blocks are freed during pass 2.
     limit: u64,
@@ -585,25 +618,25 @@ struct BudgetState {
     /// Emptied updates awaiting reuse by the next worker. Keeping them in a
     /// shared pool prevents idle threads waiting for budget from holding onto
     /// grown allocations.
-    pool: Vec<Updates>,
+    pool: Vec<U>,
 }
 
-/// Memory for updates, and reusable [`Updates`], shared by the counting
-/// workers.
-struct Budget {
+/// Memory for updates, and reusable updates (see [`BinCounter`]), shared by
+/// the counting workers.
+struct Budget<U> {
     max_limit: u64,
-    state: Mutex<BudgetState>,
+    state: Mutex<BudgetState<U>>,
     released: Condvar,
 }
 
-/// An active worker's leased [`Updates`] and its reservation in [`Budget`].
-struct Lease<'a> {
-    budget: &'a Budget,
-    updates: Option<Updates>,
+/// An active worker's leased updates and its reservation in [`Budget`].
+struct Lease<'a, U: BinCounter> {
+    budget: &'a Budget<U>,
+    updates: Option<U>,
     reserved: u64,
 }
 
-impl Budget {
+impl<U: BinCounter> Budget<U> {
     fn new(initial_limit: u64, max_limit: u64) -> Self {
         let max_limit = max_limit.max(1);
         let initial_limit = initial_limit.clamp(1, max_limit);
@@ -619,7 +652,7 @@ impl Budget {
     }
 
     /// Wait until room for `needed` bytes is free, returning leased
-    /// [`Updates`] (reused from the pool when they fit, or new). Evicts
+    /// updates (reused from the pool when they fit, or new). Evicts
     /// pooled ones before blocking so idle memory is returned to the OS.
     /// Before blocking, `free` is called without the lock held; it may make
     /// room (returning true, and crediting what it freed) instead of waiting.
@@ -629,14 +662,14 @@ impl Budget {
         canonical: bool,
         needed: u64,
         mut free: impl FnMut() -> io::Result<bool>,
-    ) -> io::Result<Lease<'_>> {
+    ) -> io::Result<Lease<'_, U>> {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut can_free = true;
         let (reused, reserved) = loop {
-            let total_pool: u64 = state.pool.iter().map(Updates::bytes).sum();
+            let total_pool: u64 = state.pool.iter().map(U::bytes).sum();
             let candidate = state
                 .pool
                 .iter()
@@ -714,7 +747,7 @@ impl Budget {
         drop(state);
         let updates = match reused {
             Some(updates) => updates,
-            None => Updates::new(k, canonical),
+            None => U::new(k, canonical),
         };
         Ok(Lease {
             budget: self,
@@ -723,7 +756,7 @@ impl Budget {
         })
     }
 
-    fn release_raw(&self, updates: Option<Updates>, reserved: u64, freed_bin_bytes: u64) {
+    fn release_raw(&self, updates: Option<U>, reserved: u64, freed_bin_bytes: u64) {
         let mut evicted = None;
         {
             let mut state = self
@@ -737,7 +770,7 @@ impl Budget {
                 .min(self.max_limit);
             if let Some(mut updates) = updates {
                 updates.clear();
-                let total_pool: u64 = state.pool.iter().map(Updates::bytes).sum();
+                let total_pool: u64 = state.pool.iter().map(U::bytes).sum();
                 let tiny_fallback = state.pool.is_empty() && updates.bytes() <= 16 * 1024;
                 if state.reserved + total_pool + updates.bytes() <= state.limit || tiny_fallback {
                     state.pool.push(updates);
@@ -766,8 +799,8 @@ impl Budget {
     }
 }
 
-impl Lease<'_> {
-    fn updates(&mut self) -> &mut Updates {
+impl<U: BinCounter> Lease<'_, U> {
+    fn updates(&mut self) -> &mut U {
         self.updates.as_mut().expect("active lease holds updates")
     }
 
@@ -780,7 +813,7 @@ impl Lease<'_> {
     }
 }
 
-impl Drop for Lease<'_> {
+impl<U: BinCounter> Drop for Lease<'_, U> {
     fn drop(&mut self) {
         if self.reserved > 0 || self.updates.is_some() {
             let updates = self.updates.take();
@@ -790,7 +823,8 @@ impl Drop for Lease<'_> {
     }
 }
 
-/// An exact streaming counter for k <= 32 that keeps its k-mers on disk.
+/// An exact streaming counter for k up to [`MAX_K`] (256) that keeps its
+/// k-mers on disk.
 ///
 /// Input is submitted as to a [`ParallelCounter`]. Memory stays near the
 /// limit given at construction however many distinct k-mers the input holds;
@@ -803,11 +837,14 @@ pub struct DiskCounter {
 }
 
 impl DiskCounter {
+    /// The longest k-mers counted.
+    pub const MAX_K: usize = MAX_K;
+
     /// Start `threads` workers splitting input into bins, in memory and then
     /// in a temporary file under `directory`, to be counted within about
     /// `memory` bytes.
     ///
-    /// Rejects k = 0 and k > 32 with `Error::InvalidK`.
+    /// Rejects k = 0 and k > [`MAX_K`] (256) with `Error::InvalidK`.
     pub fn new(
         k: usize,
         strand: StrandMode,
@@ -815,7 +852,7 @@ impl DiskCounter {
         memory: u64,
         directory: &Path,
     ) -> io::Result<Self> {
-        if !(1..=32).contains(&k) || threads == 0 {
+        if !(1..=MAX_K).contains(&k) || threads == 0 {
             return Err(io::Error::other(if threads == 0 {
                 Error::InvalidThreads
             } else {
@@ -945,8 +982,11 @@ impl DiskCounts {
     /// Count every bin and return how many k-mers have which counts, without
     /// writing any.
     pub fn histogram(self) -> io::Result<Histogram> {
+        if self.k > 32 {
+            return long::histogram(self);
+        }
         let tallies = Tallies::default();
-        self.count(&mut io::sink(), 0, |_, updates, _| {
+        self.count::<Updates>(&mut io::sink(), 0, |_, updates, _| {
             let mut tally = tallies.take();
             updates.tally(&mut tally)?;
             tallies.put(tally);
@@ -958,12 +998,15 @@ impl DiskCounts {
     /// Count every bin and write headerless `KMER<TAB>COUNT` rows, in
     /// unspecified order. Does not flush; failures may leave partial output.
     pub fn write_tsv(self, mut writer: impl Write) -> io::Result<Summary> {
+        if self.k > 32 {
+            return long::write_tsv(self, &mut writer);
+        }
         let (k, filter) = (self.k, self.filter);
         if self.sorted {
             return self.count_sorted(&mut writer, sorted::tsv_rows(k));
         }
         let tallies = Tallies::default();
-        self.count(&mut writer, 0, |_, updates, output| {
+        self.count::<Updates>(&mut writer, 0, |_, updates, output| {
             let mixer = updates.mixer();
             let mut tally = tallies.take();
             updates.drain(filter, Some(&mut tally), |keys, counts| {
@@ -985,6 +1028,9 @@ impl DiskCounts {
                 "databases are not sorted; dump them sorted instead",
             ));
         }
+        if self.k > 32 {
+            return long::write_binary(self, &mut writer);
+        }
         let filter = self.filter;
         let header = DatabaseHeader {
             k: self.k,
@@ -994,7 +1040,7 @@ impl DiskCounts {
         };
         let mut writer = DatabaseWriter::new(&mut writer, header)?;
         let tallies = Tallies::default();
-        self.count(&mut writer, 0, |bin, updates, output| {
+        self.count::<Updates>(&mut writer, 0, |bin, updates, output| {
             let (pass, passes) = updates.pass();
             let parts = u16::try_from(pass).ok().zip(u16::try_from(passes).ok());
             let (pass, passes) =
@@ -1035,6 +1081,9 @@ impl DiskCounts {
     /// Counts above 4294967295, which KMC does not hold, are written as that.
     /// Does not flush; failures may leave partial output.
     pub fn write_kmc(self, mut prefixes: impl Write, mut suffixes: impl Write) -> io::Result<Summary> {
+        if self.k > 32 {
+            return long::write_kmc(self, &mut prefixes, &mut suffixes);
+        }
         // Every k-mer of the input may be a distinct one, and of any count.
         let (k, kmers) = (self.k, self.kmers());
         let kmc = KmcWriter::new(k, self.strand, kmers, u64::MAX, self.filter, &mut suffixes)?;
@@ -1052,6 +1101,9 @@ impl DiskCounts {
     pub fn write_kff(self, mut writer: impl Write) -> io::Result<Summary> {
         /// Records of a section, at most.
         const SECTION: usize = 1 << 16;
+        if self.k > 32 {
+            return long::write_kff(self, &mut writer);
+        }
         let (k, filter) = (self.k, self.filter);
         let sections = Sections::new(k, u64::from(u32::MAX), filter);
         let mut file = KffFile::new(&mut writer, self.strand, true, sections)?;
@@ -1063,7 +1115,7 @@ impl DiskCounts {
             records.clear();
             output.added()
         };
-        self.count(&mut file, 0, |_, updates, output| {
+        self.count::<Updates>(&mut file, 0, |_, updates, output| {
             let mixer = updates.mixer();
             let mut tally = tallies.take();
             let mut records = Vec::with_capacity(2 * SECTION);
@@ -1119,7 +1171,7 @@ impl DiskCounts {
             (sorter, self.memory / 8)
         };
         let tallies = Tallies::default();
-        self.count(writer, reserved, |_, updates, _| {
+        self.count::<Updates>(writer, reserved, |_, updates, _| {
             let mixer = updates.mixer();
             let mut tally = tallies.take();
             let mut batch = sorted::Batch::default();
@@ -1142,7 +1194,7 @@ impl DiskCounts {
     /// Blocks kept in memory spare the disk only while the updates have room:
     /// counting a large input needs every byte for updates, and a thread that
     /// would wait for memory does better to write blocks out than to idle.
-    fn spill_held(&self, progress: &Progress, budget: &Budget) -> io::Result<bool> {
+    fn spill_held<U: BinCounter>(&self, progress: &Progress, budget: &Budget<U>) -> io::Result<bool> {
         while let Ok(spilled) =
             progress
                 .spilled
@@ -1188,11 +1240,12 @@ impl DiskCounts {
     /// time would miss the cache with each. They are collected by table first,
     /// as the slots they are going to be, and then each table is built at once.
     pub(crate) fn into_packed(self) -> Result<PackedCounts, Error> {
+        debug_assert!(self.k <= 32, "only k <= 32 is counted into packed tables");
         let bits = crate::PACKED_PARTITION_BITS;
         let (mixer, layout, partitions) = PackedCounts::shape(self.k, bits);
         let slots: Vec<Mutex<TableSlots>> = (0..partitions).map(|_| Mutex::default()).collect();
         let failed = || io::Error::other(Error::WorkerFailed);
-        let counted = self.count(&mut io::sink(), 0, |_, updates, _| {
+        let counted = self.count::<Updates>(&mut io::sink(), 0, |_, updates, _| {
             updates.drain(CountFilter::default(), None, |keys, counts| {
                 // Keys ascend, so those of a table follow each other.
                 let table_of = |key: u64| (key >> layout.remainder_bits) as usize;
@@ -1252,11 +1305,11 @@ impl DiskCounts {
     /// given its number and drains its updates (of one pass, if there are
     /// several), and writing the encoded chunks, in no particular order, from
     /// this thread.
-    fn count(
+    fn count<U: BinCounter>(
         &self,
         writer: &mut dyn Write,
         extra_reserved: u64,
-        encode: impl Fn(usize, &mut Updates, &mut Output<'_>) -> io::Result<()> + Sync,
+        encode: impl Fn(usize, &mut U, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         // An eighth of the memory, between the threads, merges equal records.
         // The largest bin, counted first, sets how much of that is used.
@@ -1267,7 +1320,7 @@ impl DiskCounts {
             .max()
             .unwrap_or(0);
         let merger_bytes =
-            (self.memory / 8 / self.threads as u64).min(Merger::needed(largest).max(1));
+            (self.memory / 8 / self.threads as u64).min(U::merger_needed(largest).max(1));
         let repeats_bytes = merger_bytes * self.threads as u64;
         // Bounded output channel plus one in-flight buffer per worker.
         let output_bytes = (3 * self.threads * crate::OUTPUT_CHUNK) as u64;
@@ -1292,7 +1345,7 @@ impl DiskCounts {
             .max(self.memory / 8)
             .min(max_limit)
             .max(1);
-        let budget = Budget::new(initial_limit, max_limit);
+        let budget = Budget::<U>::new(initial_limit, max_limit);
         // The largest bins first, so that no large one is left for the end
         // while the other threads idle.
         let mut order: Vec<(u64, usize)> = self
@@ -1370,17 +1423,17 @@ impl DiskCounts {
     }
 
     /// One counting thread: take bins until none are left.
-    fn count_bins(
+    fn count_bins<U: BinCounter>(
         &self,
-        budget: &Budget,
+        budget: &Budget<U>,
         progress: &Progress,
         merger_bytes: u64,
-        encode: &(impl Fn(usize, &mut Updates, &mut Output<'_>) -> io::Result<()> + Sync),
+        encode: &(impl Fn(usize, &mut U, &mut Output<'_>) -> io::Result<()> + Sync),
         sender: &crossbeam_channel::Sender<BinChunk>,
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let canonical = self.strand == StrandMode::Canonical;
-        let mut merger = Merger::new(merger_bytes);
+        let mut merger = U::merger(merger_bytes, self.k);
         // Bins this thread still counts without merging; see below.
         let mut unmerged = 0;
         // Updates per k-mer of the last bin counted with merging, in 256ths.
@@ -1423,9 +1476,9 @@ impl DiskCounts {
             // A bin has at most one update per k-mer. One too large for the
             // whole budget is counted in passes, each taking the k-mers whose
             // mixed key falls in one residue class.
-            let passes = Updates::needed(bin_kmers).div_ceil(budget.max_limit);
+            let passes = U::needed(bin_kmers).div_ceil(budget.max_limit);
             let updates_per_pass = bin_kmers.div_ceil(passes);
-            let needed = Updates::needed(updates_per_pass);
+            let needed = U::needed(updates_per_pass);
             let mut lease = budget.acquire(self.k, canonical, needed, || {
                 self.spill_held(progress, budget)
             })?;
@@ -1445,11 +1498,11 @@ impl DiskCounts {
                 updates.reserve(expected).map_err(io::Error::other)?;
                 updates.set_pass(pass, passes);
                 if merging {
-                    merger.reserve(bin.records).map_err(io::Error::other)?;
+                    U::reserve_merger(&mut merger, bin.records).map_err(io::Error::other)?;
                 }
                 let mut read = |block: &[u8]| {
                     if merging {
-                        merger.add_block(block, updates)
+                        updates.merge_block(&mut merger, block)
                     } else {
                         updates.add_block(block)
                     }
@@ -1463,7 +1516,7 @@ impl DiskCounts {
                     read(&block[..len + RECORD_SLACK])?;
                 }
                 if merging {
-                    merger.finish(updates).map_err(io::Error::other)?;
+                    updates.finish_merging(&mut merger).map_err(io::Error::other)?;
                     share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
                 }
                 encode(index, updates, &mut output)?;
@@ -1478,7 +1531,7 @@ impl DiskCounts {
             // it until one is tried again.
             if !merging {
                 unmerged -= 1;
-            } else if !merger.was_useful() {
+            } else if !U::merging_was_useful(&merger) {
                 unmerged = UNMERGED;
             }
         }
@@ -1606,7 +1659,7 @@ mod tests {
         let records: Vec<_> = (0..40)
             .map(|seed| sequence(50 + 37 * seed, seed as u64))
             .collect();
-        for k in [1, 2, 5, 11, 21, 22, 31, 32] {
+        for k in [1, 2, 5, 11, 21, 22, 31, 32, 33, 41, 63, 64, 65, 100, 128, 129, 160, 200, 256] {
             for strand in [StrandMode::Canonical, StrandMode::Forward] {
                 let expected = serial(&records, k, strand);
                 // Everything in memory; part in the file; all of it in the
@@ -1643,7 +1696,7 @@ mod tests {
         let before = counts.temporary_bytes();
         let mut tsv = Vec::new();
         counts
-            .count(&mut tsv, 0, |_, updates, output| {
+            .count::<Updates>(&mut tsv, 0, |_, updates, output| {
                 let mixer = updates.mixer();
                 updates.drain(CountFilter::default(), None, |keys, counts| {
                     push_mixed_rows(keys, counts, k, mixer, output)
@@ -1662,7 +1715,7 @@ mod tests {
         let records: Vec<_> = (0..40)
             .map(|seed| sequence(50 + 37 * seed, 7 + seed as u64))
             .collect();
-        for k in [1, 5, 21, 31, 32] {
+        for k in [1, 5, 21, 31, 32, 33, 64, 65, 129, 256] {
             for strand in [StrandMode::Canonical, StrandMode::Forward] {
                 // A map lists its keys in order.
                 let expected: Vec<(Vec<u8>, u64)> =
@@ -1694,14 +1747,30 @@ mod tests {
     #[test]
     fn binary_output_is_a_complete_database() {
         let records: Vec<_> = (0..20).map(|seed| sequence(400, 100 + seed)).collect();
-        let expected = serial(&records, 31, StrandMode::Canonical);
-        let mut database = Vec::new();
-        let summary = on_disk(&records, 31, StrandMode::Canonical, 1 << 30)
-            .write_binary(&mut database)
-            .unwrap();
-        assert_eq!(summary, all_of(&expected));
-        let loaded = Counter::read_binary(database.as_slice()).unwrap();
-        assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+        for k in [31, 33, 64, 100, 128, 129, 200, 256] {
+            for memory in [1 << 30, 4096] {
+                let expected = serial(&records, k, StrandMode::Canonical);
+                let mut database = Vec::new();
+                let summary = on_disk(&records, k, StrandMode::Canonical, memory)
+                    .write_binary(&mut database)
+                    .unwrap();
+                assert_eq!(summary, all_of(&expected));
+                let loaded = Counter::read_binary(database.as_slice()).unwrap();
+                assert!(loaded.counts().collect::<BTreeMap<_, _>>() == expected, "k={k}");
+                // Every k-mer is found where it is looked for.
+                let file = TemporaryFile::create(&std::env::temp_dir()).unwrap();
+                (&*file).write_all(&database).unwrap();
+                let opened = crate::Database::of_file(file.try_clone().unwrap()).unwrap();
+                opened.verify().unwrap();
+                let kmers: Vec<&[u8]> = expected.keys().map(Vec::as_slice).collect();
+                let found = opened.get_many(kmers.iter().copied()).unwrap();
+                assert!(found.iter().eq(expected.values()), "k={k} memory={memory}");
+                for (kmer, &count) in expected.iter().take(50) {
+                    assert_eq!(opened.get(kmer).unwrap(), count);
+                }
+                assert_eq!(opened.get(&vec![b'A'; k]).unwrap(), expected.get(&vec![b'A'; k]).copied().unwrap_or(0));
+            }
+        }
         // Databases are not sorted.
         let counts = on_disk(&records, 31, StrandMode::Canonical, 1 << 30);
         let error = counts.sorted(true).write_binary(Vec::new()).unwrap_err();
@@ -1710,10 +1779,14 @@ mod tests {
 
     #[test]
     fn filters_leave_out_kmers_in_every_output_but_not_the_histogram() {
-        let records: Vec<_> = (0..40)
+        let mut records: Vec<_> = (0..40)
             .map(|seed| sequence(50 + 37 * seed, 3 + seed as u64))
             .collect();
-        let all = serial(&records, 21, StrandMode::Canonical);
+        // Some reads twice or three times, so that long k-mers recur too.
+        records.extend_from_within(5..15);
+        records.extend_from_within(10..13);
+        for k in [21, 45, 150] {
+        let all = serial(&records, k, StrandMode::Canonical);
         for filter in [
             CountFilter::at_least(2),
             CountFilter::at_least(3),
@@ -1730,7 +1803,7 @@ mod tests {
             for memory in [1 << 30, 4096] {
                 for sorted in [false, true] {
                     let counts = || {
-                        on_disk(&records, 21, StrandMode::Canonical, memory)
+                        on_disk(&records, k, StrandMode::Canonical, memory)
                             .sorted(sorted)
                             .filter(filter)
                     };
@@ -1753,6 +1826,7 @@ mod tests {
                     assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
                 }
             }
+        }
         }
     }
 
@@ -1794,7 +1868,7 @@ mod tests {
             records.push(read[copy % 7..].to_vec());
             records.push(complement(&read[..read.len() - copy % 5]));
         }
-        for k in [9, 31, 32] {
+        for k in [9, 31, 32, 33, 64, 96, 100] {
             let expected = serial(&records, k, StrandMode::Canonical);
             assert!(expected.values().any(|&count| count > 127));
             for memory in [1 << 30, 4096] {
@@ -1856,7 +1930,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_k() {
         let directory = std::env::temp_dir();
-        for k in [0, 33] {
+        for k in [0, MAX_K + 1] {
             assert!(DiskCounter::new(k, StrandMode::Canonical, 2, 1 << 20, &directory).is_err());
         }
     }

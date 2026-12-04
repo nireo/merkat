@@ -27,7 +27,7 @@ use crate::database::{
     Positioned, Summary, Tail, damaged, hash_whole, pack_bases,
 };
 use crate::query::{normalize_bytes, pack_kmer128, pack_kmer192, pack_kmer256, revcomp64};
-use crate::superkmer::{Cutter, Minimizers, Scratch};
+use crate::superkmer::{Cutter, Minimizers, Scratch, bin_of};
 use crate::table::{Mixer, prefetch_read};
 use crate::table_wide::{HighKey, mix_lo};
 use crate::{DNA_BASES, StrandMode};
@@ -874,8 +874,15 @@ impl<'a> LongKeys<'a> {
             None
         };
         self.extra.resize(end, 0);
-        self.sought
-            .push(value.map(|value| self.database.sought(value)));
+        let sought = value.and_then(|value| match self.database.header.binning {
+            // A k-mer with only A, C, G and T in it has a value and a bin.
+            Binning::Minimizer => Some(Sought {
+                value,
+                bin: bin_of(kmer)? as u32,
+            }),
+            Binning::Value => Some(self.database.sought(value)),
+        });
+        self.sought.push(sought);
     }
 
     /// The value of a k-mer, what is beside it having been added.

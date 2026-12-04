@@ -20,6 +20,7 @@ mod words;
 
 pub(crate) use kff::{KffFile, Sections};
 pub(crate) use kmc::KmcWriter;
+pub(crate) use words::LongKeys;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -36,7 +37,7 @@ use crate::histogram::{Tallies, Tally};
 use crate::sink::{Output, write_ordered};
 use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter, poisoned};
 use crate::{CountFilter, Database, StrandMode};
-use words::{LongKeys, words_of};
+use words::words_of;
 
 /// The kinds of files of k-mers that are converted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

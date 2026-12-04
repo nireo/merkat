@@ -328,9 +328,6 @@ fn results_agree_with_a_model_for_every_k() {
                 let bytes = check(expression, &by_values, 3);
                 assert_eq!(bytes, check(expression, &by_values, 1), "{expression}");
             }
-            if k > 32 {
-                continue;
-            }
             // By minimizers, of which some bins were counted in passes, and
             // the two kinds together.
             let by_minimizers: Vec<Vec<u8>> = samples
@@ -364,10 +361,7 @@ fn inputs_with_more_bins_and_fewer_are_merged() {
         let small = database_of(&sample(2, 6_000), k, StrandMode::Canonical, None);
         assert!(opened(&large).unwrap().header().bins > 4);
         assert_eq!(opened(&small).unwrap().header().bins, 1);
-        let third = match k {
-            ..=32 => database_of(&sample(3, 60_000), k, StrandMode::Canonical, Some(1 << 30)),
-            _ => small.clone(),
-        };
+        let third = database_of(&sample(3, 60_000), k, StrandMode::Canonical, Some(1 << 30));
         let databases = vec![large, small, third];
         for expression in ["a + b", "b * a", "a - b", "b ~ a", "(a + c) * b", "c + a"] {
             check(expression, &databases, 4);

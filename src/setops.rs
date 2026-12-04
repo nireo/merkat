@@ -1020,7 +1020,8 @@ impl<'a> SetOperation<'a> {
             let from = header.base(bin) + slice.checked_shl(slice_bits).unwrap_or(0);
             for (runs, records) in sources.iter_mut().zip(&mut scratch.inputs) {
                 records.clear();
-                take(runs, from, slice_bits, records, &mut scratch.decoded, &mut scratch.sorting)?;
+                let sorting = &mut scratch.sorting;
+                take(runs, from, slice_bits, keys, size, records, &mut scratch.decoded, sorting)?;
             }
             let made = evaluate(&self.root, &scratch.inputs, keys, size, &mut scratch.pool);
             scratch.tally.add_all(&made.counts);
@@ -1094,10 +1095,14 @@ fn recycle(records: Cow<'_, Records>, pool: &mut Vec<Records>) {
 
 /// Add the records of an input with values from `from` on, in a range of
 /// `2^bits` values, to `out`, which is empty: those of all its runs, in order.
+/// Keys are `keys`, with `size` bytes beside their values.
+#[allow(clippy::too_many_arguments)]
 fn take(
     runs: &mut [Run<'_>],
     from: u64,
     bits: u32,
+    keys: Keys,
+    size: usize,
     out: &mut Records,
     decoded: &mut Decoded,
     sorting: &mut Sorting,
@@ -1106,16 +1111,15 @@ fn take(
     for run in runs.iter_mut() {
         run.take(upto, out, decoded)?;
     }
-    // Runs of one input that interleave are of k <= 32, whose values are keys:
-    // bins by minimizer, or counted in passes.
+    // Runs of one input that interleave are of bins by minimizer, or of bins
+    // counted in passes.
     if runs.len() > 1 {
-        debug_assert!(out.extra.is_empty());
-        sorting.sort(out, from, bits)?;
+        sorting.sort(out, from, bits, keys, size)?;
     }
     Ok(())
 }
 
-/// Sorts records whose values are keys.
+/// Sorts records by their keys.
 #[derive(Default)]
 struct Sorting {
     order: Vec<u64>,
@@ -1123,13 +1127,22 @@ struct Sorting {
     buckets: Vec<u32>,
     values: Vec<u64>,
     counts: Vec<u64>,
+    extra: Vec<u8>,
 }
 
 impl Sorting {
     /// Sort `records`, of which the values are from `from` on, in a range of
-    /// `2^bits`. Values spread evenly, so the top bits of what they are above
-    /// `from` find nearly where each goes; their indices go below those.
-    fn sort(&mut self, records: &mut Records, from: u64, bits: u32) -> io::Result<()> {
+    /// `2^bits`, and keys are `keys` with `size` bytes beside their values.
+    /// Values spread evenly, so the top bits of what they are above `from`
+    /// find nearly where each goes; their indices go below those.
+    fn sort(
+        &mut self,
+        records: &mut Records,
+        from: u64,
+        bits: u32,
+        keys: Keys,
+        size: usize,
+    ) -> io::Result<()> {
         let n = records.len();
         if n < 2 {
             return Ok(());
@@ -1145,12 +1158,31 @@ impl Sorting {
         sort_updates(&self.order, &mut self.sorted, &mut self.buckets);
         self.values.clear();
         self.counts.clear();
+        self.extra.clear();
         for &order in &self.sorted {
             let index = (order & place) as usize;
             self.values.push(records.values[index]);
             self.counts.push(records.counts[index]);
+            self.extra
+                .extend_from_slice(&records.extra[index * size..][..size]);
         }
-        if !self.values.is_sorted_by(|a, b| a < b) {
+        if size > 0 && !self.values.is_sorted_by(|a, b| a < b) {
+            // Some agree in the bits that were sorted, or have the same value
+            // and differ in what is beside it.
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_unstable_by(|&a, &b| compare(keys, size, records, a, records, b));
+            let same = |pair: &[usize]| compare(keys, size, records, pair[0], records, pair[1]);
+            if order.windows(2).any(|pair| same(pair) == Ordering::Equal) {
+                return Err(invalid("duplicate key in database"));
+            }
+            (self.values, self.counts, self.extra) = Default::default();
+            for index in order {
+                self.values.push(records.values[index]);
+                self.counts.push(records.counts[index]);
+                self.extra
+                    .extend_from_slice(&records.extra[index * size..][..size]);
+            }
+        } else if !self.values.is_sorted_by(|a, b| a < b) {
             // Some agree in the bits that were sorted, or are the same key.
             let counts = self.counts.iter().copied();
             let mut pairs: Vec<(u64, u64)> = self.values.iter().copied().zip(counts).collect();
@@ -1162,6 +1194,7 @@ impl Sorting {
         }
         std::mem::swap(&mut records.values, &mut self.values);
         std::mem::swap(&mut records.counts, &mut self.counts);
+        std::mem::swap(&mut records.extra, &mut self.extra);
         Ok(())
     }
 }

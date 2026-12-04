@@ -33,11 +33,22 @@ use crate::table::{
 };
 use crate::{Error, decode_packed32};
 
-const M3: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const M3: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[inline(always)]
 pub(crate) fn mix_lo<H: HighKey>(hi: H, lo: u64) -> u64 {
-    let mut x = lo ^ hi.fold() ^ SEED;
+    mix_folded(hi.fold(), lo)
+}
+
+#[inline(always)]
+pub(crate) fn unmix_lo<H: HighKey>(hi: H, l: u64) -> u64 {
+    unmix_folded(hi.fold(), l)
+}
+
+/// [`mix_lo`] of a key whose high part folds to `fold`.
+#[inline(always)]
+pub(crate) fn mix_folded(fold: u64, lo: u64) -> u64 {
+    let mut x = lo ^ fold ^ SEED;
     x ^= x >> 32;
     x = x.wrapping_mul(C1);
     x ^= x >> 32;
@@ -45,14 +56,15 @@ pub(crate) fn mix_lo<H: HighKey>(hi: H, lo: u64) -> u64 {
     x ^ (x >> 32)
 }
 
+/// [`unmix_lo`] of a key whose high part folds to `fold`.
 #[inline(always)]
-pub(crate) fn unmix_lo<H: HighKey>(hi: H, l: u64) -> u64 {
+pub(crate) fn unmix_folded(fold: u64, l: u64) -> u64 {
     let mut x = l ^ (l >> 32);
     x = x.wrapping_mul(C2_INVERSE);
     x ^= x >> 32;
     x = x.wrapping_mul(C1_INVERSE);
     x ^= x >> 32;
-    x ^ hi.fold() ^ SEED
+    x ^ fold ^ SEED
 }
 
 /// Extract the top `bucket_bits` (`1..=16`) bits of a key whose most
@@ -115,7 +127,7 @@ pub(crate) trait HighKey: Copy + Eq + Hash + Default + Send + Sync + 'static {
 /// There are more than 32 bases for each word but the first, and at most 32
 /// more than that, and `k` bytes are writable.
 #[inline(always)]
-unsafe fn write_words<const WORDS: usize>(at: *mut u8, k: usize, words: [u64; WORDS]) {
+pub(crate) unsafe fn write_words<const WORDS: usize>(at: *mut u8, k: usize, words: [u64; WORDS]) {
     let first = k - 32 * (WORDS - 1);
     debug_assert!(WORDS > 1 && (1..=32).contains(&first));
     for (index, &word) in words.iter().enumerate() {
