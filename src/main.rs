@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
-    Convert, CountFilter, Database, DiskCounter, Dump, Format, Histogram, ParallelCounter,
+    Convert, CountFilter, Database, DiskCounter, Dump, Format, Histogram, Matrix, ParallelCounter,
     ParallelInput, SetOperation, StrandMode, kmc_paths,
 };
 use output::OutputFile;
@@ -44,6 +44,10 @@ enum Command {
     Ops(OpsArgs),
     /// Convert between merkat databases, KMC databases and KFF files
     Convert(ConvertArgs),
+    /// Make a count matrix of databases, one for each sample: a row for every
+    /// k-mer that enough of them have, with its count in each. They are read
+    /// through once and not loaded
+    Matrix(MatrixArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -280,6 +284,55 @@ struct OpsArgs {
     threads: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MatrixFormat {
+    /// Tab-separated: a header of 'kmer' and the names of the samples, then a
+    /// row for each k-mer
+    Tsv,
+    /// NumPy: one structured array, of fields 'kmer' and 'counts' (or
+    /// 'presence'), which numpy.load(path, mmap_mode="r") maps without
+    /// reading it
+    Npy,
+}
+
+#[derive(Args)]
+#[command(after_help = "Examples:
+  merkat matrix *.merkat -o matrix.tsv
+  merkat matrix *.merkat -o matrix.npy --min-count 2 --min-samples 5
+  merkat matrix a=x.merkat b=y.merkat --presence -o presence.npy
+
+Rows are in the same order for all databases of the same k, but not sorted.")]
+struct MatrixArgs {
+    /// Databases, one for each sample, in the order of the columns: FILE, of
+    /// a sample named after the file without its extension, or NAME=FILE
+    #[arg(value_name = "[NAME=]FILE", required = true)]
+    databases: Vec<String>,
+    /// Output file; '-' means stdout
+    #[arg(short, long)]
+    output: PathBuf,
+    /// tsv or npy [default: what the extension of the output says, or tsv]
+    #[arg(long, value_enum)]
+    format: Option<MatrixFormat>,
+    /// A sample has a k-mer if its count is at least this; its cell is 0
+    /// otherwise
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: u64,
+    /// Write only k-mers that at least this many samples have
+    #[arg(long, default_value_t = 1, value_parser = parse_samples)]
+    min_samples: usize,
+    /// Write only k-mers that at most this many samples have [default: all]
+    #[arg(long, value_parser = parse_samples)]
+    max_samples: Option<usize>,
+    /// Cells are 1 where a sample has the k-mer and 0 where it does not; in
+    /// npy, eight samples a byte (numpy.unpackbits)
+    #[arg(long)]
+    presence: bool,
+    /// Threads [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
+}
+
 #[derive(Args)]
 #[command(after_help = "Examples:
   merkat convert counts.kmc_pre -o counts.merkat
@@ -305,6 +358,14 @@ struct ConvertArgs {
 
 fn all_cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+fn parse_samples(value: &str) -> Result<usize, String> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "expected a number of samples, at least 1".to_owned())
 }
 
 fn parse_threads(value: &str) -> Result<usize, String> {
@@ -385,6 +446,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Histogram(args) => histogram(args),
         Command::Ops(args) => ops(args),
         Command::Convert(args) => convert(args),
+        Command::Matrix(args) => matrix(args),
     }
 }
 
@@ -649,6 +711,95 @@ fn ops(args: OpsArgs) -> io::Result<()> {
         write_histogram(&summary.histogram, None, path)?;
     }
     Ok(())
+}
+
+fn matrix(args: MatrixArgs) -> io::Result<()> {
+    let mut samples: Vec<(String, PathBuf)> = Vec::with_capacity(args.databases.len());
+    for given in &args.databases {
+        let (name, path) = match given.split_once('=') {
+            Some((name, path)) if !Path::new(given).exists() => (name.to_owned(), PathBuf::from(path)),
+            _ => {
+                let path = PathBuf::from(given);
+                let name = path.file_stem().unwrap_or(path.as_os_str());
+                (name.to_string_lossy().into_owned(), path)
+            }
+        };
+        samples.push((name, path));
+    }
+    if let Some(most) = args.max_samples
+        && most < args.min_samples
+    {
+        return Err(io::Error::other("--max-samples is less than --min-samples"));
+    }
+    let format = args.format.unwrap_or_else(|| {
+        let npy = args.output.extension().is_some_and(|extension| extension == "npy");
+        if npy { MatrixFormat::Npy } else { MatrixFormat::Tsv }
+    });
+    if format == MatrixFormat::Npy && is_stdio(&args.output) {
+        return Err(io::Error::other("npy is written to a file, not '-'"));
+    }
+    let paths: Vec<PathBuf> = samples.iter().map(|(_, path)| path.clone()).collect();
+    check_outputs(&paths, &[&args.output])?;
+    allow_open_files(samples.len());
+    let mut databases = Vec::with_capacity(samples.len());
+    for (_, path) in &samples {
+        let why = "databases are read in any order, so must be files";
+        databases.push(open_database(path, why)?);
+    }
+    let mut matrix = Matrix::new()
+        .threads(args.threads)
+        .min_count(args.min_count)
+        .min_samples(args.min_samples)
+        .max_samples(args.max_samples.unwrap_or(usize::MAX))
+        .presence(args.presence);
+    for ((name, _), database) in samples.iter().zip(&databases) {
+        matrix = matrix.sample(name, database)?;
+    }
+    match format {
+        MatrixFormat::Tsv => {
+            let mut writer = LazyOutput::new(&args.output);
+            matrix.write_tsv(&mut writer)?;
+            writer.flush()
+        }
+        MatrixFormat::Npy => {
+            // Written from start to end, then the header again, which has
+            // the number of rows.
+            let layout = matrix.layout()?;
+            let mut writer = output_writer(&args.output)?;
+            writer.write_all(&layout.npy_header(0))?;
+            let summary = matrix.write_rows(&mut writer)?;
+            writer.flush()?;
+            drop(writer);
+            let file = std::fs::OpenOptions::new().write(true).open(&args.output);
+            let mut file = file.map_err(about(&args.output))?;
+            file.write_all(&layout.npy_header(summary.rows))
+                .map_err(about(&args.output))
+        }
+    }
+}
+
+/// Let this process have a file open for each of `databases`, and some more,
+/// where the system allows that.
+fn allow_open_files(databases: usize) {
+    #[cfg(unix)]
+    {
+        let wanted = databases.saturating_add(64) as libc::rlim_t;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid rlimit to be written to.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return;
+        }
+        if limit.rlim_cur < wanted {
+            limit.rlim_cur = wanted.min(limit.rlim_max);
+            // SAFETY: as above; a refusal leaves the limit as it was.
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = databases;
 }
 
 fn convert(args: ConvertArgs) -> io::Result<()> {

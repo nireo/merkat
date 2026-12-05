@@ -737,12 +737,103 @@ impl Scratch {
 }
 
 /// The inputs of an operation, which are alike, and the header of its result.
-struct Plan<'a> {
-    inputs: Vec<&'a Database>,
-    header: DatabaseHeader,
+pub(crate) struct Plan<'a> {
+    pub(crate) inputs: Vec<&'a Database>,
+    pub(crate) header: DatabaseHeader,
 }
 
 impl<'a> Plan<'a> {
+    /// The plan for `inputs`, which `names` name in errors: they must have
+    /// the same k, and both or neither canonical k-mers.
+    pub(crate) fn new(inputs: Vec<&'a Database>, names: &[String]) -> io::Result<Self> {
+        let Some(first) = inputs.first().map(|input| input.header()) else {
+            return Err(invalid_input("no databases".to_owned()));
+        };
+        for (index, input) in inputs.iter().enumerate().skip(1) {
+            let header = input.header();
+            let (a, b) = (&names[0], &names[index]);
+            let message = if header.k != first.k {
+                format!("'{a}' has k = {}, but '{b}' k = {}", first.k, header.k)
+            } else if header.strand != first.strand {
+                let strand = |header: DatabaseHeader| match header.strand {
+                    crate::StrandMode::Canonical => "canonical k-mers",
+                    crate::StrandMode::Forward => "k-mers of one strand",
+                };
+                format!("'{a}' has {}, but '{b}' {}", strand(first), strand(header))
+            } else {
+                continue;
+            };
+            return Err(invalid_input(message));
+        }
+        let header = if inputs.iter().all(|input| input.header().binning == Binning::Minimizer) {
+            DatabaseHeader {
+                binning: Binning::Minimizer,
+                bins: BINS as u32,
+                ..first
+            }
+        } else {
+            let largest = inputs.iter().map(|input| input.len()).max().unwrap_or(0);
+            let mut bits = value_bin_bits(first.k, largest);
+            // Every bin by minimizer is read a part for every bin of the
+            // result, which should be a few blocks.
+            for input in &inputs {
+                if input.header().binning == Binning::Minimizer {
+                    let each = MINIMIZER_BLOCKS * TARGET_RECORDS * BINS as u64;
+                    bits = bits.min((input.len() / each).max(1).ilog2());
+                }
+            }
+            DatabaseHeader {
+                binning: Binning::Value,
+                bins: 1 << bits,
+                ..first
+            }
+        };
+        Ok(Plan { inputs, header })
+    }
+
+    /// Bytes of all inputs, which are more than any bin of the result has.
+    pub(crate) fn bytes(&self) -> io::Result<u64> {
+        let mut bytes = 0;
+        for input in &self.inputs {
+            bytes += input.file().metadata()?.len();
+        }
+        Ok(bytes)
+    }
+
+    /// The slices of bin `bin` of the result; `None` if no input has records
+    /// in it. Threads take turns at bins, `threads` at a time: the system is
+    /// asked to read what this thread is going to make next meanwhile.
+    pub(crate) fn slices(&self, bin: u32, threads: usize) -> Option<Slices<'a>> {
+        let header = self.header;
+        let sources = self.sources(bin);
+        let next = bin as usize + threads.min(header.bins as usize);
+        if next < header.bins as usize {
+            let mut ahead = self.sources(next as u32);
+            let spans = ahead.iter_mut().flatten().flat_map(|run| &mut run.spans);
+            spans.for_each(Span::read_ahead);
+        }
+        let spans: usize = sources.iter().flatten().map(|run| run.spans.len()).sum();
+        if spans == 0 {
+            return None;
+        }
+        // Enough ranges for some ten thousand records each, as the inputs
+        // spread evenly, and more for each of many spans.
+        let bins = u64::from(header.bins);
+        let records: u64 = self.inputs.iter().map(|input| input.len() / bins).sum();
+        let target = SLICE_RECORDS.max(SPAN_RECORDS * spans as u64);
+        let bits = header.bin_bits();
+        let slices = (records / target).max(1).next_power_of_two().ilog2().min(bits);
+        Some(Slices {
+            sources,
+            base: header.base(bin),
+            slices: 1 << slices,
+            next: 0,
+            bits: bits - slices,
+            keys: header.keys(),
+            size: header.extra(),
+        })
+    }
+
     /// The runs of every input that have the values of a bin of the result.
     fn sources(&self, bin: u32) -> Vec<Vec<Run<'a>>> {
         let lo = self.header.base(bin);
@@ -784,6 +875,41 @@ impl<'a> Plan<'a> {
             sources.push(runs);
         }
         sources
+    }
+}
+
+/// The records of the inputs in a bin of the result, a range of `2^bits`
+/// values (a slice) at a time.
+pub(crate) struct Slices<'a> {
+    sources: Vec<Vec<Run<'a>>>,
+    base: u64,
+    slices: u64,
+    next: u64,
+    pub(crate) bits: u32,
+    keys: Keys,
+    size: usize,
+}
+
+impl Slices<'_> {
+    /// Have `inputs` hold the records of every input in the next slice, and
+    /// return the least value of it; `None` after the last.
+    pub(crate) fn next(
+        &mut self,
+        inputs: &mut Vec<Records>,
+        decoded: &mut Decoded,
+        sorting: &mut Sorting,
+    ) -> io::Result<Option<u64>> {
+        if self.next == self.slices {
+            return Ok(None);
+        }
+        let from = self.base + self.next.checked_shl(self.bits).unwrap_or(0);
+        self.next += 1;
+        inputs.resize_with(self.sources.len(), Records::default);
+        for (runs, records) in self.sources.iter_mut().zip(inputs.iter_mut()) {
+            records.clear();
+            take(runs, from, self.bits, self.keys, self.size, records, decoded, sorting)?;
+        }
+        Ok(Some(from))
     }
 }
 
@@ -907,47 +1033,7 @@ impl<'a> SetOperation<'a> {
             let input = input.ok_or_else(|| invalid_input(format!("no database for '{name}'")))?;
             inputs.push(input);
         }
-        let first = inputs[0].header();
-        for (index, input) in inputs.iter().enumerate().skip(1) {
-            let header = input.header();
-            let (a, b) = (&self.names[0], &self.names[index]);
-            let message = if header.k != first.k {
-                format!("'{a}' has k = {}, but '{b}' k = {}", first.k, header.k)
-            } else if header.strand != first.strand {
-                let strand = |header: DatabaseHeader| match header.strand {
-                    crate::StrandMode::Canonical => "canonical k-mers",
-                    crate::StrandMode::Forward => "k-mers of one strand",
-                };
-                format!("'{a}' has {}, but '{b}' {}", strand(first), strand(header))
-            } else {
-                continue;
-            };
-            return Err(invalid_input(message));
-        }
-        let header = if inputs.iter().all(|input| input.header().binning == Binning::Minimizer) {
-            DatabaseHeader {
-                binning: Binning::Minimizer,
-                bins: BINS as u32,
-                ..first
-            }
-        } else {
-            let largest = inputs.iter().map(|input| input.len()).max().unwrap_or(0);
-            let mut bits = value_bin_bits(first.k, largest);
-            // Every bin by minimizer is read a part for every bin of the
-            // result, which should be a few blocks.
-            for input in &inputs {
-                if input.header().binning == Binning::Minimizer {
-                    let each = MINIMIZER_BLOCKS * TARGET_RECORDS * BINS as u64;
-                    bits = bits.min((input.len() / each).max(1).ilog2());
-                }
-            }
-            DatabaseHeader {
-                binning: Binning::Value,
-                bins: 1 << bits,
-                ..first
-            }
-        };
-        Ok(Plan { inputs, header })
+        Plan::new(inputs, &self.names)
     }
 
     /// Make every bin, and write it to `writer` if there is one.
@@ -961,10 +1047,7 @@ impl<'a> SetOperation<'a> {
             None => &mut sink,
         };
         // What the inputs have in a bin is more than the result has.
-        let mut bytes = 0;
-        for input in &plan.inputs {
-            bytes += input.file().metadata()?.len();
-        }
+        let bytes = plan.bytes()?;
         write_ordered_sized(self.threads, bins, bytes / bins as u64, writer, |bin, output| {
             let lock = || scratches.lock().unwrap_or_else(PoisonError::into_inner);
             let mut scratch = lock().pop().unwrap_or_else(Scratch::new);
@@ -988,42 +1071,18 @@ impl<'a> SetOperation<'a> {
         output: &mut Output<'_>,
     ) -> io::Result<()> {
         let header = plan.header;
-        let mut sources = plan.sources(bin);
-        // Threads take turns at bins: the system reads what this one makes
-        // next meanwhile.
-        let next = bin as usize + self.threads.min(header.bins as usize);
-        if next < header.bins as usize {
-            let mut ahead = plan.sources(next as u32);
-            let spans = ahead.iter_mut().flatten().flat_map(|run| &mut run.spans);
-            spans.for_each(Span::read_ahead);
-        }
-        let spans: usize = sources.iter().flatten().map(|run| run.spans.len()).sum();
-        if spans == 0 {
+        let Some(mut slices) = plan.slices(bin, self.threads) else {
             return Ok(());
-        }
-        // Enough ranges for some ten thousand records each, as the inputs
-        // spread evenly, and more for each of many spans.
-        let bins = u64::from(header.bins);
-        let records: u64 = plan.inputs.iter().map(|input| input.len() / bins).sum();
-        let target = SLICE_RECORDS.max(SPAN_RECORDS * spans as u64);
-        let bits = header.bin_bits();
-        let slices = (records / target).max(1).next_power_of_two().ilog2().min(bits);
-        let slice_bits = bits - slices;
+        };
         let group = Group {
-            added_bits: slice_bits,
+            added_bits: slices.bits,
             ..Group::of_bin(&header, bin)
         };
         let mut sections = written.then(|| SectionWriter::new(group, None));
         let (keys, size) = (header.keys(), header.extra());
-        scratch.inputs.resize_with(plan.inputs.len(), Records::default);
-        for slice in 0..1_u64 << slices {
-            let from = header.base(bin) + slice.checked_shl(slice_bits).unwrap_or(0);
-            for (runs, records) in sources.iter_mut().zip(&mut scratch.inputs) {
-                records.clear();
-                let sorting = &mut scratch.sorting;
-                take(runs, from, slice_bits, keys, size, records, &mut scratch.decoded, sorting)?;
-            }
-            let made = evaluate(&self.root, &scratch.inputs, keys, size, &mut scratch.pool);
+        let (inputs, decoded) = (&mut scratch.inputs, &mut scratch.decoded);
+        while slices.next(inputs, decoded, &mut scratch.sorting)?.is_some() {
+            let made = evaluate(&self.root, &inputs[..], keys, size, &mut scratch.pool);
             scratch.tally.add_all(&made.counts);
             if let Some(sections) = &mut sections {
                 let records = if self.filter.is_all() {
@@ -1121,7 +1180,7 @@ fn take(
 
 /// Sorts records by their keys.
 #[derive(Default)]
-struct Sorting {
+pub(crate) struct Sorting {
     order: Vec<u64>,
     sorted: Vec<u64>,
     buckets: Vec<u32>,

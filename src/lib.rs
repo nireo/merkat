@@ -13,6 +13,7 @@ mod gzip;
 mod histogram;
 pub mod input;
 mod lookup;
+mod matrix;
 mod memory;
 mod parallel;
 #[cfg(any(unix, windows))]
@@ -36,6 +37,7 @@ pub use histogram::Histogram;
 use histogram::Tally;
 pub use input::InputStats;
 pub use lookup::Database;
+pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};

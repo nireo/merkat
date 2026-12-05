@@ -1312,3 +1312,90 @@ fn conversions_say_what_is_wrong() {
     let failed = run(&["convert", &kff, "-o", &path("y.merkat")], b"");
     assert!(!failed.status.success(), "{}", String::from_utf8_lossy(&failed.stderr));
 }
+
+#[test]
+fn matrix_has_a_column_of_counts_for_each_database() {
+    let temp = TempDir::new();
+    let fasta = [
+        b">a\nACGTACGTTTGACCATTGACGGA\n>b\nAAAAAAAAAACGTACG\n".as_slice(),
+        b">c\nCGTACGTTTGACCATTCCCCCCAAAA\n",
+        b">d\nTTTTTTTTGGGGACGTAC\n",
+    ];
+    let mut databases = Vec::new();
+    let mut tables = Vec::new();
+    for (index, input) in fasta.iter().enumerate() {
+        let path = temp.file(&format!("s{index}.merkat"), b"");
+        let counted = run(&["count", "-k", "5", "--format", "binary", "-o", &path], input);
+        assert!(counted.status.success());
+        tables.push(table(&succeed(&["dump", &path])));
+        databases.push(path);
+    }
+    let named = format!("x={}", databases[2]);
+    let matrix = |extra: &[&str]| {
+        let mut args = vec!["matrix", &databases[0], &databases[1], &named, "-o", "-"];
+        args.extend(extra);
+        let text = String::from_utf8(succeed(&args).stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("kmer\ts0\ts1\tx"));
+        let rows: BTreeMap<String, Vec<u64>> = lines
+            .map(|line| {
+                let mut cells = line.split('\t');
+                let kmer = cells.next().unwrap().to_owned();
+                (kmer, cells.map(|cell| cell.parse().unwrap()).collect())
+            })
+            .collect();
+        assert_eq!(rows.len(), text.lines().count() - 1, "a k-mer is in one row");
+        rows
+    };
+    let mut every: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for (sample, table) in tables.iter().enumerate() {
+        for (kmer, &count) in table {
+            every.entry(kmer.clone()).or_insert_with(|| vec![0; 3])[sample] = count;
+        }
+    }
+    assert_eq!(matrix(&[]), every);
+    assert_eq!(matrix(&["-t", "1"]), every);
+    let mut shared = every.clone();
+    shared.retain(|_, cells| cells.iter().filter(|&&cell| cell > 0).count() >= 2);
+    assert!(!shared.is_empty() && shared.len() < every.len());
+    assert_eq!(matrix(&["--min-samples", "2"]), shared);
+    let mut presence = every.clone();
+    presence.values_mut().flatten().for_each(|cell| *cell = u64::from(*cell >= 2));
+    presence.retain(|_, cells| cells.contains(&1));
+    assert_eq!(matrix(&["--min-count", "2", "--presence"]), presence);
+
+    // The same in NumPy's format: a k-mer of 8 bytes and three counts of one.
+    let npy = temp.path("m.npy");
+    succeed(&["matrix", &databases[0], &databases[1], &named, "-o", &npy]);
+    let bytes = fs::read(&npy).unwrap();
+    assert_eq!(&bytes[..8], b"\x93NUMPY\x01\x00");
+    let length = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let header = std::str::from_utf8(&bytes[10..10 + length]).unwrap();
+    let descr = "{'descr': [('kmer', '<u8'), ('counts', '|u1', (3,))], 'fortran_order': False, ";
+    assert!(header.starts_with(descr), "{header}");
+    assert!(header.contains(&format!("'shape': ({},)", every.len())), "{header}");
+    let data = &bytes[10 + length..];
+    assert_eq!(data.len(), every.len() * 11);
+    for sample in 0..3 {
+        let sum: u64 = data.chunks(11).map(|row| u64::from(row[8 + sample])).sum();
+        assert_eq!(sum, tables[sample].values().sum::<u64>());
+    }
+
+    let other = temp.file("other.merkat", b"");
+    let counted = run(&["count", "-k", "6", "--format", "binary", "-o", &other], fasta[0]);
+    assert!(counted.status.success());
+    let (a, b) = (&databases[0], &databases[1]);
+    let twice = format!("s0={b}");
+    for (args, message) in [
+        (vec!["matrix", a, &twice, "-o", "-"], "two samples are named 's0'"),
+        (vec!["matrix", a, b, "-o", "-", "--min-samples", "2", "--max-samples", "1"], "less than"),
+        (vec!["matrix", a, b, "-o", "-", "--format", "npy"], "not '-'"),
+        (vec!["matrix", a, b, "-o", a], "output must not be an input file"),
+        (vec!["matrix", a, &other, "-o", "-"], "'s0' has k = 5, but 'other' k = 6"),
+        (vec!["matrix", a, &temp.path("none.merkat"), "-o", "-"], "none.merkat"),
+    ] {
+        let failed = run(&args, b"");
+        let stderr = String::from_utf8_lossy(&failed.stderr);
+        assert!(!failed.status.success() && stderr.contains(message), "{args:?}: {stderr}");
+    }
+}

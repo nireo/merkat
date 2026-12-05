@@ -113,6 +113,20 @@ unsafe fn push_long_suffix(at: *mut u8, count: u64) -> usize {
     suffix.len()
 }
 
+/// Room for a cell of a count matrix, `\tCOUNT`, and what is written past it.
+pub(crate) const MAX_CELL: usize = MAX_SUFFIX;
+
+/// Write the cell `\tCOUNT` at `at`, and return its length; bytes after it,
+/// up to [`MAX_CELL`] from `at`, may be written over.
+///
+/// # Safety
+/// [`MAX_CELL`] bytes must be writable.
+#[inline(always)]
+pub(crate) unsafe fn push_cell(at: *mut u8, count: u64) -> usize {
+    // SAFETY: guaranteed by the caller. The suffix ends with a line break.
+    unsafe { push_suffix(at, count) - 1 }
+}
+
 /// Rows encoded at a time.
 const ROWS: usize = 256;
 
