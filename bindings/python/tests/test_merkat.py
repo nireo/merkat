@@ -651,3 +651,53 @@ def test_ops_combine_databases(tmp_path: Path, k: int) -> None:
         merkat.ops("a", {"a": 7})  # type: ignore[dict-item]
     with pytest.raises(OSError):
         merkat.ops("a", {"a": tmp_path / "missing.merkat"})
+
+
+@pytest.mark.parametrize("k", [5, 31, 40, 100])
+def test_kmc_and_kff_files(tmp_path: Path, k: int) -> None:
+    records = [
+        "ACGTTGCAAGGCTTACGATCGATCGGATTACAGGTTACGATCGA" * 4,
+        "GGCTTACGATCGATCGGATTACAGGCCCATTAGACCATTAGACT" * 3,
+        "A" * 150,
+    ]
+    fasta = tmp_path / "reads.fa"
+    fasta.write_text("".join(f">r{i}\n{record}\n" for i, record in enumerate(records)))
+    expected = reference_counts(records, k, True)
+
+    def read(path: Path) -> dict[str, int]:
+        with merkat.open_database(path) as db:
+            return dict(db.items())
+
+    # Counted straight into a KMC database and a KFF file, without a memory limit.
+    assert merkat.count_files_to_disk(fasta, tmp_path / "counted", k, format="kmc") == len(expected)
+    assert (tmp_path / "counted.kmc_pre").exists() and (tmp_path / "counted.kmc_suf").exists()
+    assert merkat.count_files_to_disk(fasta, tmp_path / "counted.kff", k, format="kff") == len(expected)
+    with pytest.raises(ValueError, match="sorted"):
+        merkat.count_files_to_disk(fasta, tmp_path / "x", k, format="kmc", sorted=True)
+
+    # Every way round: KMC (by either file or the stem), KFF and merkat.
+    for source in ["counted", "counted.kmc_suf", "counted.kff"]:
+        out = tmp_path / f"{source}.merkat"
+        assert merkat.convert(tmp_path / source, out, threads=2) == len(expected)
+        assert read(out) == expected
+    assert merkat.convert(tmp_path / "counted.kff.merkat", tmp_path / "again.kff") == len(expected)
+    assert merkat.convert(tmp_path / "again.kff", tmp_path / "again", to="kmc", memory="64M") == len(expected)
+    assert merkat.convert(tmp_path / "again.kmc_pre", tmp_path / "again.merkat") == len(expected)
+    assert read(tmp_path / "again.merkat") == expected
+
+    # Limits on counts.
+    limited = {kmer: count for kmer, count in expected.items() if count >= 2}
+    out = tmp_path / "limited.merkat"
+    assert merkat.convert(tmp_path / "counted.kff", out, min_count=2, temp_dir=tmp_path) == len(limited)
+    assert read(out) == limited
+
+    with pytest.raises(ValueError, match="already"):
+        merkat.convert(tmp_path / "counted.kff", tmp_path / "same.kff")
+    with pytest.raises(ValueError, match="extension"):
+        merkat.convert(tmp_path / "counted.kff", tmp_path / "counts.txt")
+    with pytest.raises(ValueError, match="input"):
+        merkat.convert(tmp_path / "counted", tmp_path / "counted.kmc_suf", to="kff")
+    with pytest.raises(ValueError, match="format"):
+        merkat.convert(tmp_path / "counted.kff", tmp_path / "x", to="csv")  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError):
+        merkat.convert(tmp_path / "missing.kff", tmp_path / "x.merkat")

@@ -324,6 +324,53 @@ for (k in c(31, 33, 64, 129)) {
   }
 }
 
+# KMC databases and KFF files: counted into, without a memory limit, and
+# converted every way round
+read_db <- function(path) {
+  db <- merkat_open_database(path)
+  rows <- merkat_database_read(db, n = 1e6)
+  merkat_database_close(db)
+  sort_df(rows)
+}
+same_rows <- function(actual, expected, msg) {
+  assert_equal(actual$kmer, expected$kmer, msg)
+  assert_equal(as.double(actual$count), as.double(expected$count), msg)
+}
+for (k in c(5, 31, 40, 100)) {
+  counter <- merkat_counter(k)
+  merkat_add_records(counter, records)
+  expected <- sort_df(as.data.frame(counter))
+  n <- as.double(nrow(expected))
+  stem <- file.path(tmp, sprintf("counted%d", k))
+  kff <- paste0(stem, ".kff")
+  assert_equal(merkat_count_files_to_disk(records_fa, output = stem, k = k, format = "kmc"), n)
+  assert_true(file.exists(paste0(stem, ".kmc_pre")) && file.exists(paste0(stem, ".kmc_suf")))
+  assert_equal(merkat_count_files_to_disk(records_fa, output = kff, k = k, format = "kff"), n)
+  for (source in c(stem, paste0(stem, ".kmc_suf"), kff)) {
+    out <- paste0(source, ".merkat")
+    assert_equal(merkat_convert(source, out, threads = 2), n)
+    same_rows(read_db(out), expected, sprintf("k=%d from %s", k, basename(source)))
+  }
+  again <- file.path(tmp, sprintf("again%d", k))
+  assert_equal(merkat_convert(paste0(kff, ".merkat"), paste0(again, ".kff")), n)
+  assert_equal(merkat_convert(paste0(again, ".kff"), again, to = "kmc", memory = "64M"), n)
+  assert_equal(merkat_convert(paste0(again, ".kmc_pre"), paste0(again, ".merkat")), n)
+  same_rows(read_db(paste0(again, ".merkat")), expected, sprintf("k=%d round trip", k))
+  limited <- expected[expected$count >= 2, ]
+  out <- paste0(again, "_limited.merkat")
+  assert_equal(merkat_convert(kff, out, min_count = 2, temp_dir = tmp), as.double(nrow(limited)))
+  same_rows(read_db(out), sort_df(limited), sprintf("k=%d limited", k))
+  assert_error(
+    merkat_count_files_to_disk(records_fa, output = stem, k = k, format = "kmc", sorted = TRUE),
+    "sorted"
+  )
+  assert_error(merkat_convert(kff, paste0(stem, "_same.kff")), "already")
+  assert_error(merkat_convert(kff, file.path(tmp, "counts.txt")), "extension")
+  assert_error(merkat_convert(stem, paste0(stem, ".kmc_suf"), to = "kff"), "input")
+  assert_error(merkat_convert(kff, file.path(tmp, "x"), to = "csv"), "format")
+}
+assert_error(merkat_convert(file.path(tmp, "missing.kff"), file.path(tmp, "x.merkat")))
+
 # A truncated or damaged database is refused, or found by verifying
 broken_path <- file.path(tmp, "broken.merkat")
 raw_bytes <- readBin(bin_path, "raw", n = file.info(bin_path)$size)

@@ -10,6 +10,7 @@ S3method(print, merkat_database)
 
 export(merkat_add_files)
 export(merkat_add_records)
+export(merkat_convert)
 export(merkat_count_files)
 export(merkat_count_files_histogram)
 export(merkat_count_files_to_disk)

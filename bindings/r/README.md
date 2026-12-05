@@ -16,8 +16,8 @@ R CMD INSTALL bindings/r
 ```r
 library(merkat)
 
-# Count directly from FASTA/FASTQ files (plain or gzipped) in parallel
-counts <- merkat_count_files(c("R1.fastq.gz", "R2.fastq.gz"), k = 31, threads = 8)
+# Count directly from FASTA/FASTQ files (plain or gzipped), on every core
+counts <- merkat_count_files(c("R1.fastq.gz", "R2.fastq.gz"), k = 31)
 print(counts)
 length(counts)
 
@@ -37,11 +37,10 @@ distinct <- merkat_count_files_to_disk(
   c("R1.fastq.gz", "R2.fastq.gz"),
   output = "counts.merkat",
   k = 31,
-  memory = "2G",
-  threads = 8
+  memory = "2G"
 )
 
-db <- merkat_open_database("counts.merkat", threads = 8)
+db <- merkat_open_database("counts.merkat")
 merkat_database_header(db)
 db[c("ACGTACGTACGTACGTACGTACGTACGTACG", "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT")]
 coverage <- merkat_database_counts_along(db, "ACGTACGTACGTACGTACGTACGTACGTACGTT")
@@ -51,11 +50,19 @@ merkat_database_close(db)
 # Union, intersection and differences of databases (see ?merkat_ops), by name;
 # returns the spectrum of the result
 spectrum <- merkat_ops("(a + b) - c", c(a = "x.merkat", b = "y.merkat", c = "z.merkat"),
-                       output = "out.merkat", threads = 8)
+                       output = "out.merkat")
+
+# KMC databases and KFF files: counted straight into, and converted between
+# them and merkat databases, as the extension or `to` says
+merkat_count_files_to_disk("reads.fastq.gz", output = "counts", k = 31, format = "kmc")
+merkat_convert("counts.kmc_pre", "counts.kff", min_count = 2)
+merkat_convert("counts.kff", "counts.merkat")
 ```
 
 ## Notes
 
+- Every function works on all cores unless `threads` says otherwise, and
+  `memory` is three quarters of the machine's unless set.
 - All k-mer counts and totals are returned as R `numeric` (`double`), which
   represents integers exactly up to $2^{53}$ without overflowing R's 32-bit
   `integer` type.

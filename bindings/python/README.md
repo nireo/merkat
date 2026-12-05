@@ -8,8 +8,8 @@ k-mer counter written in Rust.
 ```python
 import merkat
 
-# Count directly from FASTA/FASTQ files (plain or gzipped) in parallel
-counts = merkat.count_files(["R1.fastq.gz", "R2.fastq.gz"], k=31, threads=8)
+# Count directly from FASTA/FASTQ files (plain or gzipped), on every core
+counts = merkat.count_files(["R1.fastq.gz", "R2.fastq.gz"], k=31)
 
 # Fast lookups directly in Rust memory (no Python dict needed)
 print(len(counts))
@@ -30,9 +30,8 @@ distinct = merkat.count_files_to_disk(
     "counts.merkat",
     k=31,
     memory="2G",
-    threads=8,
 )
-with merkat.open_database("counts.merkat", threads=8) as db:
+with merkat.open_database("counts.merkat") as db:
     print(db["ACGTACGTACGTACGTACGTACGTACGTACG"])
     print(db.get_many(["ACGT...", "TGCA..."]))
     coverage = db.counts_along("ACGTACGT...")
@@ -42,11 +41,19 @@ with merkat.open_database("counts.merkat", threads=8) as db:
 # Union, intersection and differences of databases (see `merkat ops --help`),
 # by name: Database objects or paths. Returns the spectrum of the result.
 spectrum = merkat.ops("(a + b) - c", {"a": "x.merkat", "b": "y.merkat", "c": "z.merkat"},
-                      "out.merkat", threads=8)
+                      "out.merkat")
+
+# KMC databases and KFF files: counted straight into, and converted between
+# them and merkat databases, as the extension or `to=` says
+merkat.count_files_to_disk("reads.fastq.gz", "counts", k=31, format="kmc")
+merkat.convert("counts.kmc_pre", "counts.kff", min_count=2)
+merkat.convert("counts.kff", "counts.merkat")
 ```
 
 ## Notes
 
+- Every function works on all cores unless `threads=` says otherwise, and
+  `memory=` is three quarters of the machine's unless set.
 - `Counter` is **not** safe for concurrent mutation and reading from multiple
   Python threads; concurrent access raises `RuntimeError` via PyO3's borrow
   checker.

@@ -208,7 +208,7 @@ cd bindings/python && maturin develop --release
 ```python
 import merkat
 
-counts = merkat.count_files(["sample_R1.fastq.gz", "sample_R2.fastq.gz"], k=31, threads=8)
+counts = merkat.count_files(["sample_R1.fastq.gz", "sample_R2.fastq.gz"], k=31)
 
 counts["ACGTACGTACGTACGTACGTACGTACGTACG"]
 spectrum = counts.histogram()
@@ -216,8 +216,8 @@ top20 = counts.top_k(20)
 keys, values = counts.to_numpy(min_count=2, packed=True)
 
 # Within a memory limit, to a database
-merkat.count_files_to_disk("reads.fastq.gz", "counts.merkat", k=31, memory="2G", threads=8)
-with merkat.open_database("counts.merkat", threads=8) as db:
+merkat.count_files_to_disk("reads.fastq.gz", "counts.merkat", k=31, memory="2G")
+with merkat.open_database("counts.merkat") as db:
     db["ACGTACGTACGTACGTACGTACGTACGTACG"]
     found = db.get_many(kmers)
     coverage = db.counts_along(read)
@@ -225,7 +225,11 @@ with merkat.open_database("counts.merkat", threads=8) as db:
         ...
 
 # The k-mers of both, written to a database; returns their spectrum
-merkat.ops("a * b", {"a": "x.merkat", "b": db}, "shared.merkat", threads=8)
+merkat.ops("a * b", {"a": "x.merkat", "b": db}, "shared.merkat")
+
+# KMC databases and KFF files, counted straight into or converted
+merkat.count_files_to_disk("reads.fastq.gz", "counts", k=31, format="kmc")
+merkat.convert("counts.kmc_pre", "counts.kff")
 ```
 
 ## R
@@ -237,7 +241,7 @@ R CMD INSTALL bindings/r
 ```r
 library(merkat)
 
-counts <- merkat_count_files(c("sample_R1.fastq.gz", "sample_R2.fastq.gz"), k = 31, threads = 8)
+counts <- merkat_count_files(c("sample_R1.fastq.gz", "sample_R2.fastq.gz"), k = 31)
 
 counts["ACGTACGTACGTACGTACGTACGTACGTACG"]
 spectrum <- merkat_histogram(counts)
@@ -245,16 +249,22 @@ top20 <- merkat_top_k(counts, 20)
 df <- as.data.frame(counts, min_count = 2)
 
 # Within a memory limit, to a database
-merkat_count_files_to_disk("reads.fastq.gz", output = "counts.merkat", k = 31, memory = "2G", threads = 8)
-db <- merkat_open_database("counts.merkat", threads = 8)
+merkat_count_files_to_disk("reads.fastq.gz", output = "counts.merkat", k = 31, memory = "2G")
+db <- merkat_open_database("counts.merkat")
 db[c("ACGTACGTACGTACGTACGTACGTACGTACG")]
 coverage <- merkat_database_counts_along(db, read)
 chunk <- merkat_database_read(db, n = 100000)
 merkat_database_close(db)
 
 # The k-mers of both, written to a database; returns their spectrum
-merkat_ops("a * b", c(a = "x.merkat", b = "y.merkat"), output = "shared.merkat", threads = 8)
+merkat_ops("a * b", c(a = "x.merkat", b = "y.merkat"), output = "shared.merkat")
+
+# KMC databases and KFF files, counted straight into or converted
+merkat_count_files_to_disk("reads.fastq.gz", output = "counts", k = 31, format = "kmc")
+merkat_convert("counts.kmc_pre", "counts.kff")
 ```
+
+Python and R use every core unless `threads` says otherwise.
 
 ## Development
 

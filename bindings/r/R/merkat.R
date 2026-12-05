@@ -40,6 +40,16 @@
   x
 }
 
+.check_memory <- function(memory) {
+  if (is.null(memory)) {
+    return(NULL)
+  }
+  if (length(memory) != 1L || is.na(memory) || !(is.character(memory) || is.numeric(memory))) {
+    stop("`memory` must be a single numeric byte count or size string such as '2G'", call. = FALSE)
+  }
+  memory
+}
+
 .check_character_vec <- function(x, name) {
   if (!is.character(x)) {
     stop(sprintf("`%s` must be a character vector", name), call. = FALSE)
@@ -118,14 +128,14 @@ merkat_count_files <- function(
   paths,
   k,
   canonical = TRUE,
-  threads = 1,
+  threads = NULL,
   readers = 2,
   capacity = 0
 ) {
   paths <- path.expand(.check_character_vec(paths, "paths"))
   k <- .check_scalar_numeric(k, "k")
   canonical <- .check_scalar_logical(canonical, "canonical")
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   readers <- .check_scalar_numeric(readers, "readers")
   capacity <- .check_scalar_numeric(capacity, "capacity")
   .unwrap(.Call(wrap__rust_merkat_count_files, paths, k, canonical, threads, readers, capacity))
@@ -137,29 +147,34 @@ merkat_count_records <- function(
   records,
   k,
   canonical = TRUE,
-  threads = 1,
+  threads = NULL,
   capacity = 0
 ) {
   records <- .check_character_vec(records, "records")
   k <- .check_scalar_numeric(k, "k")
   canonical <- .check_scalar_logical(canonical, "canonical")
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   capacity <- .check_scalar_numeric(capacity, "capacity")
   .unwrap(.Call(wrap__rust_merkat_count_records, records, k, canonical, threads, capacity))
 }
 
 #' Count k-mers from files within a memory budget on disk (k <= 256)
+#'
+#' Writes a merkat database (`"binary"`), text (`"tsv"`), a KMC database
+#' (`"kmc"`: two files, named by `output` with `.kmc_pre` and `.kmc_suf`) or a
+#' KFF file (`"kff"`). `memory` defaults to three quarters of the machine's, and
+#' `threads` to every core. Returns the number of k-mers written.
 #' @export
 merkat_count_files_to_disk <- function(
   paths,
   output,
   k,
-  memory,
+  memory = NULL,
   canonical = TRUE,
-  threads = 1,
+  threads = NULL,
   readers = 2,
   temp_dir = NULL,
-  format = c("binary", "tsv"),
+  format = c("binary", "tsv", "kmc", "kff"),
   sorted = FALSE,
   min_count = 1,
   max_count = NULL
@@ -167,11 +182,9 @@ merkat_count_files_to_disk <- function(
   paths <- path.expand(.check_character_vec(paths, "paths"))
   output <- path.expand(.check_scalar_string(output, "output"))
   k <- .check_scalar_numeric(k, "k")
-  if (length(memory) != 1L || is.na(memory) || !(is.character(memory) || is.numeric(memory))) {
-    stop("`memory` must be a single numeric byte count or size string such as '2G'", call. = FALSE)
-  }
+  memory <- .check_memory(memory)
   canonical <- .check_scalar_logical(canonical, "canonical")
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   readers <- .check_scalar_numeric(readers, "readers")
   if (!is.null(temp_dir)) {
     temp_dir <- path.expand(.check_scalar_string(temp_dir, "temp_dir"))
@@ -204,19 +217,17 @@ merkat_count_files_to_disk <- function(
 merkat_count_files_histogram <- function(
   paths,
   k,
-  memory,
+  memory = NULL,
   canonical = TRUE,
-  threads = 1,
+  threads = NULL,
   readers = 2,
   temp_dir = NULL
 ) {
   paths <- path.expand(.check_character_vec(paths, "paths"))
   k <- .check_scalar_numeric(k, "k")
-  if (length(memory) != 1L || is.na(memory) || !(is.character(memory) || is.numeric(memory))) {
-    stop("`memory` must be a single numeric byte count or size string such as '2G'", call. = FALSE)
-  }
+  memory <- .check_memory(memory)
   canonical <- .check_scalar_logical(canonical, "canonical")
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   readers <- .check_scalar_numeric(readers, "readers")
   if (!is.null(temp_dir)) {
     temp_dir <- path.expand(.check_scalar_string(temp_dir, "temp_dir"))
@@ -321,9 +332,9 @@ merkat_read_binary <- function(path) {
 #'
 #' The database is not loaded, so it may be larger than memory.
 #' @export
-merkat_open_database <- function(path, threads = 1) {
+merkat_open_database <- function(path, threads = NULL) {
   path <- path.expand(.check_scalar_string(path, "path"))
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   .unwrap(.Call(wrap__rust_merkat_open_database, path, threads))
 }
 
@@ -374,7 +385,7 @@ merkat_database_read <- function(db, n = 100000) {
 #' k-mers whose counts are within limits. Returns its count spectrum as a
 #' data.frame, of all its k-mers.
 #' @export
-merkat_ops <- function(expression, databases, output = NULL, threads = 1,
+merkat_ops <- function(expression, databases, output = NULL, threads = NULL,
                        min_count = 1, max_count = NULL) {
   expression <- .check_scalar_string(expression, "expression")
   databases <- unlist(databases)
@@ -385,7 +396,7 @@ merkat_ops <- function(expression, databases, output = NULL, threads = 1,
   if (!is.null(output)) {
     output <- path.expand(.check_scalar_string(output, "output"))
   }
-  threads <- .check_scalar_numeric(threads, "threads")
+  threads <- .check_optional_numeric(threads, "threads")
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
   .as_df(.unwrap(.Call(
@@ -451,4 +462,33 @@ print.merkat_database <- function(x, ...) {
     cat("<merkat_database: closed>\n")
   }
   invisible(x)
+}
+
+#' Convert a merkat database, KMC database or KFF file to another of them
+#'
+#' `to` is `"merkat"`, `"kmc"` or `"kff"`, or else the extension of `output`
+#' says (`.merkat`, `.kmc_pre` or `.kmc_suf`, `.kff`). A KMC database is named
+#' by either of its files or by what their names start with. Sorting stays
+#' within `memory` (three quarters of the machine's unless set), and what does
+#' not fit waits in a temporary file in `temp_dir`. Returns the number of
+#' k-mers written.
+#' @export
+merkat_convert <- function(input, output, to = NULL, threads = NULL, memory = NULL,
+                           temp_dir = NULL, min_count = 1, max_count = NULL) {
+  input <- path.expand(.check_scalar_string(input, "input"))
+  output <- path.expand(.check_scalar_string(output, "output"))
+  if (!is.null(to)) {
+    to <- .check_scalar_string(to, "to")
+  }
+  threads <- .check_optional_numeric(threads, "threads")
+  memory <- .check_memory(memory)
+  if (!is.null(temp_dir)) {
+    temp_dir <- path.expand(.check_scalar_string(temp_dir, "temp_dir"))
+  }
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  max_count <- .check_optional_numeric(max_count, "max_count")
+  .unwrap(.Call(
+    wrap__rust_merkat_convert, input, output, to, threads, memory, temp_dir,
+    min_count, max_count
+  ))
 }

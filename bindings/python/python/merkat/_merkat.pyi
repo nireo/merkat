@@ -24,7 +24,7 @@ class InputStats:
     def __hash__(self) -> int: ...
 
 class Database:
-    def __init__(self, path: PathLike, *, threads: int = 1) -> None: ...
+    def __init__(self, path: PathLike, *, threads: int | None = None) -> None: ...
     @property
     def k(self) -> int: ...
     @property
@@ -173,7 +173,7 @@ def count_files(
     k: int,
     *,
     canonical: bool = True,
-    threads: int = 1,
+    threads: int | None = None,
     readers: int = 2,
     capacity: int = 0,
 ) -> Counter: ...
@@ -183,12 +183,12 @@ def count_files_to_disk(
     output: PathLike,
     k: int,
     *,
-    memory: int | str,
+    memory: int | str | None = None,
     canonical: bool = True,
-    threads: int = 1,
+    threads: int | None = None,
     readers: int = 2,
     temp_dir: PathLike | None = None,
-    format: Literal["binary", "tsv"] = "binary",
+    format: Literal["binary", "tsv", "kmc", "kff"] = "binary",
     sorted: bool = False,
     min_count: int = 1,
     max_count: int | None = None,
@@ -198,9 +198,9 @@ def count_files_histogram(
     paths: PathLike | Iterable[PathLike],
     k: int,
     *,
-    memory: int | str,
+    memory: int | str | None = None,
     canonical: bool = True,
-    threads: int = 1,
+    threads: int | None = None,
     readers: int = 2,
     temp_dir: PathLike | None = None,
 ) -> list[tuple[int, int]]: ...
@@ -210,18 +210,30 @@ def count_records(
     k: int,
     *,
     canonical: bool = True,
-    threads: int = 1,
+    threads: int | None = None,
     capacity: int = 0,
 ) -> Counter: ...
 
+def convert(
+    input: PathLike,
+    output: PathLike,
+    *,
+    to: Literal["binary", "merkat", "kmc", "kff"] | None = None,
+    threads: int | None = None,
+    memory: int | str | None = None,
+    temp_dir: PathLike | None = None,
+    min_count: int = 1,
+    max_count: int | None = None,
+) -> int: ...
+
 def read_binary(path: PathLike) -> Counter: ...
-def open_database(path: PathLike, *, threads: int = 1) -> Database: ...
+def open_database(path: PathLike, *, threads: int | None = None) -> Database: ...
 def ops(
     expression: str,
     databases: Mapping[str, Database | PathLike],
     output: PathLike | None = None,
     *,
-    threads: int = 1,
+    threads: int | None = None,
     min_count: int = 1,
     max_count: int | None = None,
 ) -> list[tuple[int, int]]: ...

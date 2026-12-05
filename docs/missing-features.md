@@ -15,7 +15,7 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 5 | Limited memory for k > 32 | P1 | k ≤ 256 | **done** (k ≤ 256) |
 | 6 | KMC and KFF files | P1 | yes | **done** |
 | 7 | Packages and binaries | P1 | yes | build from source |
-| 8 | Python and R up to date | P1 | Python, compiled by hand | behind the command line |
+| 8 | Python and R up to date | P1 | Python, compiled by hand | KMC, KFF and defaults done; k > 32 in memory slow |
 | 9 | Read filtering | P2 | yes | no |
 | 10 | BAM input | P2 | yes | no |
 | 11 | Command-line gaps | P2 | yes | **mostly done** |
@@ -173,6 +173,14 @@ Breaking it again is fine: older versions are no longer read either.
   between all three, in both; in-memory counting of k > 32 from the bins that
   `count` sorts, and compact tables up to 256 bases.
 - **Better:** as fast as the command line, from either language.
+- **Done:** every function takes all cores unless told otherwise, and `memory`
+  three quarters of the machine's, as `count` does; `count_files_to_disk`
+  (`merkat_count_files_to_disk`) writes KMC databases and KFF files too, and
+  `convert` (`merkat_convert`) converts between all three, with limits on
+  counts. They take the time of the command line and write the same bytes:
+  31-mers of 10 million C. elegans reads into KMC in 1.7 s and KFF in 1.2 s,
+  their database to KFF in 0.6 s.
+- **Left:** in-memory counting of k > 32.
 
 ## P2: expected
 
@@ -203,7 +211,7 @@ Breaking it again is fine: older versions are no longer read either.
 - [ ] dumping k-mers with a given prefix, and an `info` command
 - [ ] `merkat profile` (feature 12)
 - [ ] a warning, not silence, for input without any k-mer
-- [ ] all cores by default in Python and R (feature 8)
+- [x] all cores by default in Python and R (feature 8)
 
 ## P3: beyond KMC
 

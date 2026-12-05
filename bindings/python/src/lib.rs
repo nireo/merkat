@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::input::{self, Progress};
 use merkat::{
-    CountFilter, Counter, Database, DiskCounter, Dump, InputStats, ParallelCounter, SetOperation,
-    StrandMode,
+    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, InputStats,
+    ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
 };
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
@@ -329,6 +329,24 @@ fn parse_memory_size(value: &Bound<'_, PyAny>) -> PyResult<u64> {
     ))
 }
 
+/// `threads`, or every core if it is `None`, as `merkat count` takes.
+fn threads_or_all(threads: Option<usize>) -> PyResult<usize> {
+    match threads {
+        Some(0) => Err(map_error(merkat::Error::InvalidThreads)),
+        Some(threads) => Ok(threads),
+        None => Ok(std::thread::available_parallelism().map_or(1, usize::from)),
+    }
+}
+
+/// The bytes of `memory`, or three quarters of the machine's if it is `None`,
+/// as `merkat count` takes.
+fn memory_or_default(memory: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+    match memory {
+        Some(memory) => parse_memory_size(memory),
+        None => Ok((merkat::total_memory() / 4 * 3).max(MIN_DISK_MEMORY)),
+    }
+}
+
 fn py_bool(value: bool) -> &'static str {
     if value { "True" } else { "False" }
 }
@@ -515,11 +533,9 @@ impl PyDatabase {
 #[pymethods]
 impl PyDatabase {
     #[new]
-    #[pyo3(signature = (path, *, threads = 1))]
-    fn new(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<Self> {
-        if threads == 0 {
-            return Err(map_error(merkat::Error::InvalidThreads));
-        }
+    #[pyo3(signature = (path, *, threads = None))]
+    fn new(py: Python<'_>, path: PathBuf, threads: Option<usize>) -> PyResult<Self> {
+        let threads = threads_or_all(threads)?;
         let database = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
         Ok(Self {
             inner: Mutex::new(Some(Arc::new(database.with_threads(threads)))),
@@ -1295,19 +1311,17 @@ impl PyCounter {
 
 /// Count k-mers directly from one or more FASTA/FASTQ files (plain or gzipped).
 #[pyfunction]
-#[pyo3(signature = (paths, k, *, canonical = true, threads = 1, readers = 2, capacity = 0))]
+#[pyo3(signature = (paths, k, *, canonical = true, threads = None, readers = 2, capacity = 0))]
 fn count_files(
     py: Python<'_>,
     paths: &Bound<'_, PyAny>,
     k: usize,
     canonical: bool,
-    threads: usize,
+    threads: Option<usize>,
     readers: usize,
     capacity: usize,
 ) -> PyResult<PyCounter> {
-    if threads == 0 {
-        return Err(map_error(merkat::Error::InvalidThreads));
-    }
+    let threads = threads_or_all(threads)?;
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
     }
@@ -1338,19 +1352,81 @@ fn count_files(
     Ok(PyCounter { inner: inner? })
 }
 
+/// What an output is written as: a merkat database, text, a KMC database or a
+/// KFF file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Binary,
+    Tsv,
+    Kmc,
+    Kff,
+}
+
+impl OutputFormat {
+    fn parse(format: &str) -> PyResult<Self> {
+        match format {
+            "binary" | "merkat" => Ok(Self::Binary),
+            "tsv" => Ok(Self::Tsv),
+            "kmc" => Ok(Self::Kmc),
+            "kff" => Ok(Self::Kff),
+            _ => Err(PyValueError::new_err(
+                "format must be 'binary', 'tsv', 'kmc' or 'kff'",
+            )),
+        }
+    }
+
+    /// The files that an output at `path` is: two for a KMC database, named
+    /// by `path` with `.kmc_pre` and `.kmc_suf` (less either extension).
+    fn files(self, path: &Path) -> Vec<PathBuf> {
+        match self {
+            Self::Kmc => {
+                let (prefixes, suffixes) = kmc_paths(path);
+                vec![prefixes, suffixes]
+            }
+            _ => vec![path.to_owned()],
+        }
+    }
+}
+
+/// Write the file at `path`, or both of a KMC database, as `write` does.
+fn write_files(
+    format: OutputFormat,
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write, Option<&mut dyn Write>) -> std::io::Result<Summary>,
+) -> std::io::Result<Summary> {
+    let create = |path: &Path| -> std::io::Result<BufWriter<File>> {
+        Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(path)?))
+    };
+    let files = format.files(path);
+    let mut first = create(&files[0])?;
+    let summary = match files.get(1) {
+        Some(second) => {
+            let mut second = create(second)?;
+            let summary = write(&mut first, Some(&mut second))?;
+            second.flush()?;
+            summary
+        }
+        None => write(&mut first, None)?,
+    };
+    first.flush()?;
+    Ok(summary)
+}
+
 /// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
-/// write the result straight to `output`, returning the distinct k-mer count.
+/// write them straight to `output` as `format` says: a merkat database
+/// (`"binary"`), text (`"tsv"`), a KMC database (`"kmc"`, two files named by
+/// `output`) or a KFF file (`"kff"`). Returns the number of k-mers written.
 #[pyfunction]
-#[pyo3(signature = (paths, output, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None, format = "binary", sorted = false, min_count = 1, max_count = None))]
+#[pyo3(signature = (paths, output, k, *, memory = None, canonical = true, threads = None, readers = 2, temp_dir = None, format = "binary", sorted = false, min_count = 1, max_count = None))]
 #[allow(clippy::too_many_arguments)]
 fn count_files_to_disk(
     py: Python<'_>,
     paths: &Bound<'_, PyAny>,
     output: PathBuf,
     k: usize,
-    memory: &Bound<'_, PyAny>,
+    memory: Option<&Bound<'_, PyAny>>,
     canonical: bool,
-    threads: usize,
+    threads: Option<usize>,
     readers: usize,
     temp_dir: Option<PathBuf>,
     format: &str,
@@ -1358,9 +1434,7 @@ fn count_files_to_disk(
     min_count: u64,
     max_count: Option<u64>,
 ) -> PyResult<u64> {
-    if threads == 0 {
-        return Err(map_error(merkat::Error::InvalidThreads));
-    }
+    let threads = threads_or_all(threads)?;
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
     }
@@ -1370,23 +1444,20 @@ fn count_files_to_disk(
             DiskCounter::MAX_K
         )));
     }
-    let binary = match format {
-        "binary" => true,
-        "tsv" => false,
-        _ => {
-            return Err(PyValueError::new_err(
-                "format must be 'binary' or 'tsv'",
-            ));
-        }
-    };
-    if binary && sorted {
-        return Err(PyValueError::new_err(
-            "databases are not sorted; use Database.write_tsv(..., sorted=True)",
-        ));
+    let format = OutputFormat::parse(format)?;
+    if sorted && format != OutputFormat::Tsv {
+        return Err(PyValueError::new_err(match format {
+            OutputFormat::Kmc => "KMC databases are sorted: leave out sorted",
+            OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out sorted",
+            _ => "databases are not sorted; use Database.write_tsv(..., sorted=True)",
+        }));
     }
-    let memory_bytes = parse_memory_size(memory)?;
+    let ordered = memory.is_none();
+    let memory_bytes = memory_or_default(memory)?;
     let paths = extract_paths(paths)?;
-    check_output_path(&paths, &output)?;
+    for file in format.files(&output) {
+        check_output_path(&paths, &file)?;
+    }
     let strand = strand_mode(canonical);
     let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
     let interrupted = Mutex::new(None);
@@ -1399,37 +1470,113 @@ fn count_files_to_disk(
             .finish()?
             .with_threads(threads + readers.min(paths.len()))
             .sorted(sorted)
-            .filter(make_filter(min_count, max_count));
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&output)?);
-        let summary = if binary {
-            bins.write_binary(&mut writer)?
-        } else {
-            bins.write_tsv(&mut writer)?
-        };
-        writer.flush()?;
+            .filter(make_filter(min_count, max_count))
+            // Without a limit there is room to keep the output in order.
+            .ordered(ordered);
+        let summary = write_files(format, &output, |writer, suffixes| match format {
+            OutputFormat::Binary => bins.write_binary(writer),
+            OutputFormat::Tsv => bins.write_tsv(writer),
+            OutputFormat::Kmc => bins.write_kmc(writer, suffixes.expect("two files")),
+            OutputFormat::Kff => bins.write_kff(writer),
+        })?;
         Ok(summary.entries)
     });
     finish_with_signal(result, interrupted)
 }
 
+/// Convert a merkat database, KMC database or KFF file at `input` to another of
+/// them at `output`: of the format `to` names (`"binary"` or `"merkat"`,
+/// `"kmc"` or `"kff"`), or else that of the extension of `output` (`.merkat`,
+/// `.kmc_pre` or `.kmc_suf`, `.kff`). A KMC database is named by either of its
+/// files or by what their names start with. Sorting stays within `memory`,
+/// and what does not fit waits in a temporary file in `temp_dir`. Returns the
+/// number of k-mers written.
+#[pyfunction]
+#[pyo3(signature = (input, output, *, to = None, threads = None, memory = None, temp_dir = None, min_count = 1, max_count = None))]
+#[allow(clippy::too_many_arguments)]
+fn convert(
+    py: Python<'_>,
+    input: PathBuf,
+    output: PathBuf,
+    to: Option<&str>,
+    threads: Option<usize>,
+    memory: Option<&Bound<'_, PyAny>>,
+    temp_dir: Option<PathBuf>,
+    min_count: u64,
+    max_count: Option<u64>,
+) -> PyResult<u64> {
+    let threads = threads_or_all(threads)?;
+    let format = match to {
+        Some(to) => OutputFormat::parse(to)?,
+        None => match Format::of_name(&output) {
+            Some(Format::Merkat) => OutputFormat::Binary,
+            Some(Format::Kmc) => OutputFormat::Kmc,
+            Some(Format::Kff) => OutputFormat::Kff,
+            None => {
+                return Err(PyValueError::new_err(
+                    "say what to convert to with to=, or by the output's extension",
+                ));
+            }
+        },
+    };
+    if format == OutputFormat::Tsv {
+        return Err(PyValueError::new_err(
+            "convert writes 'merkat', 'kmc' or 'kff'; open_database(...).write_tsv() writes text",
+        ));
+    }
+    let memory = memory_or_default(memory)?;
+    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
+    let convert = py.detach(|| Convert::open(&input)).map_err(map_io_error)?;
+    let same = matches!(
+        (convert.format(), format),
+        (Format::Merkat, OutputFormat::Binary)
+            | (Format::Kmc, OutputFormat::Kmc)
+            | (Format::Kff, OutputFormat::Kff)
+    );
+    if same {
+        return Err(PyValueError::new_err("the input is of that format already"));
+    }
+    if format == OutputFormat::Kmc {
+        Format::Kmc.check_k(convert.k()).map_err(map_io_error)?;
+    }
+    let inputs = match convert.format() {
+        Format::Kmc => OutputFormat::Kmc.files(&input),
+        _ => vec![input.clone()],
+    };
+    for file in format.files(&output) {
+        check_output_path(&inputs, &file)?;
+    }
+    let convert = convert
+        .threads(threads)
+        .memory(memory)
+        .directory(directory)
+        .filter(make_filter(min_count, max_count));
+    let result = py.detach(|| {
+        write_files(format, &output, |writer, suffixes| match format {
+            OutputFormat::Kmc => convert.write_kmc(writer, suffixes.expect("two files")),
+            OutputFormat::Kff => convert.write_kff(writer),
+            _ => convert.write_merkat(writer),
+        })
+    });
+    Ok(result.map_err(map_io_error)?.entries)
+}
+
 /// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
 /// return only their count spectrum, as sorted `(count, frequency)` pairs.
 #[pyfunction]
-#[pyo3(signature = (paths, k, *, memory, canonical = true, threads = 1, readers = 2, temp_dir = None))]
+#[pyo3(signature = (paths, k, *, memory = None, canonical = true, threads = None, readers = 2, temp_dir = None))]
 #[allow(clippy::too_many_arguments)]
 fn count_files_histogram(
     py: Python<'_>,
     paths: &Bound<'_, PyAny>,
     k: usize,
-    memory: &Bound<'_, PyAny>,
+    memory: Option<&Bound<'_, PyAny>>,
     canonical: bool,
-    threads: usize,
+    threads: Option<usize>,
     readers: usize,
     temp_dir: Option<PathBuf>,
 ) -> PyResult<Vec<(u64, u64)>> {
-    if threads == 0 {
-        return Err(map_error(merkat::Error::InvalidThreads));
-    }
+    let threads = threads_or_all(threads)?;
     if readers == 0 {
         return Err(PyValueError::new_err("readers must be greater than zero"));
     }
@@ -1439,7 +1586,7 @@ fn count_files_histogram(
             DiskCounter::MAX_K
         )));
     }
-    let memory_bytes = parse_memory_size(memory)?;
+    let memory_bytes = memory_or_default(memory)?;
     let paths = extract_paths(paths)?;
     let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
     let interrupted = Mutex::new(None);
@@ -1458,18 +1605,16 @@ fn count_files_histogram(
 
 /// Count k-mers across an iterable of DNA records (`str`, `bytes`, or 1-D byte buffers).
 #[pyfunction]
-#[pyo3(signature = (records, k, *, canonical = true, threads = 1, capacity = 0))]
+#[pyo3(signature = (records, k, *, canonical = true, threads = None, capacity = 0))]
 fn count_records(
     py: Python<'_>,
     records: &Bound<'_, PyAny>,
     k: usize,
     canonical: bool,
-    threads: usize,
+    threads: Option<usize>,
     capacity: usize,
 ) -> PyResult<PyCounter> {
-    if threads == 0 {
-        return Err(map_error(merkat::Error::InvalidThreads));
-    }
+    let threads = threads_or_all(threads)?;
     reject_single_sequence(records, "count_records()")?;
     let strand = strand_mode(canonical);
     if threads == 1 {
@@ -1533,8 +1678,8 @@ fn read_binary(py: Python<'_>, path: PathBuf) -> PyResult<PyCounter> {
 
 /// Open a `.merkat` binary database to look k-mers up in, without loading it.
 #[pyfunction]
-#[pyo3(signature = (path, *, threads = 1))]
-fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDatabase> {
+#[pyo3(signature = (path, *, threads = None))]
+fn open_database(py: Python<'_>, path: PathBuf, threads: Option<usize>) -> PyResult<PyDatabase> {
     PyDatabase::new(py, path, threads)
 }
 
@@ -1545,19 +1690,17 @@ fn open_database(py: Python<'_>, path: PathBuf, threads: usize) -> PyResult<PyDa
 /// frequency)` pairs, of all its k-mers, including those that `min_count` and
 /// `max_count` leave out of `output`.
 #[pyfunction]
-#[pyo3(signature = (expression, databases, output = None, *, threads = 1, min_count = 1, max_count = None))]
+#[pyo3(signature = (expression, databases, output = None, *, threads = None, min_count = 1, max_count = None))]
 fn ops(
     py: Python<'_>,
     expression: &str,
     databases: &Bound<'_, PyDict>,
     output: Option<PathBuf>,
-    threads: usize,
+    threads: Option<usize>,
     min_count: u64,
     max_count: Option<u64>,
 ) -> PyResult<Vec<(u64, u64)>> {
-    if threads == 0 {
-        return Err(map_error(merkat::Error::InvalidThreads));
-    }
+    let threads = threads_or_all(threads)?;
     let mut operation = SetOperation::parse(expression)
         .map_err(map_io_error)?
         .threads(threads)
@@ -1615,6 +1758,7 @@ fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(count_files_to_disk, m)?)?;
     m.add_function(wrap_pyfunction!(count_files_histogram, m)?)?;
     m.add_function(wrap_pyfunction!(count_records, m)?)?;
+    m.add_function(wrap_pyfunction!(convert, m)?)?;
     m.add_function(wrap_pyfunction!(read_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_database, m)?)?;
     m.add_function(wrap_pyfunction!(ops, m)?)?;

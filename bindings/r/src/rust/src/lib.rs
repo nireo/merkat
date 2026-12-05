@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use extendr_api::prelude::*;
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::{
-    CountFilter, Counter, Database, DiskCounter, Dump, Histogram, ParallelCounter, SetOperation,
-    StrandMode,
+    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, Histogram,
+    ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -124,6 +124,81 @@ fn parse_memory_size(memory: Robj) -> Result<u64> {
     Err(r_err(
         "memory must be a numeric byte count or size string such as '4G' or '500M'",
     ))
+}
+
+/// `threads`, or every core if it is `NULL`, as `merkat count` takes.
+fn parse_threads(threads: Nullable<f64>) -> Result<usize> {
+    match threads {
+        Nullable::NotNull(threads) => parse_usize_arg(threads, "threads", 1),
+        Nullable::Null => Ok(std::thread::available_parallelism().map_or(1, usize::from)),
+    }
+}
+
+/// The bytes of `memory`, or three quarters of the machine's if it is
+/// `NULL`, as `merkat count` takes.
+fn parse_memory_or_default(memory: Robj) -> Result<u64> {
+    if memory.is_null() {
+        return Ok((merkat::total_memory() / 4 * 3).max(MIN_DISK_MEMORY));
+    }
+    parse_memory_size(memory)
+}
+
+/// What an output is written as: a merkat database, text, a KMC database or a
+/// KFF file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Binary,
+    Tsv,
+    Kmc,
+    Kff,
+}
+
+impl OutputFormat {
+    fn parse(format: &str) -> Result<Self> {
+        match format {
+            "binary" | "merkat" => Ok(Self::Binary),
+            "tsv" => Ok(Self::Tsv),
+            "kmc" => Ok(Self::Kmc),
+            "kff" => Ok(Self::Kff),
+            _ => Err(r_err("format must be 'binary', 'tsv', 'kmc' or 'kff'")),
+        }
+    }
+
+    /// The files that an output at `path` is: two for a KMC database, named
+    /// by `path` with `.kmc_pre` and `.kmc_suf` (less either extension).
+    fn files(self, path: &Path) -> Vec<PathBuf> {
+        match self {
+            Self::Kmc => {
+                let (prefixes, suffixes) = kmc_paths(path);
+                vec![prefixes, suffixes]
+            }
+            _ => vec![path.to_owned()],
+        }
+    }
+}
+
+/// Write the file at `path`, or both of a KMC database, as `write` does.
+fn write_files(
+    format: OutputFormat,
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write, Option<&mut dyn Write>) -> std::io::Result<Summary>,
+) -> std::io::Result<Summary> {
+    let create = |path: &Path| -> std::io::Result<BufWriter<File>> {
+        Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(path)?))
+    };
+    let files = format.files(path);
+    let mut first = create(&files[0])?;
+    let summary = match files.get(1) {
+        Some(second) => {
+            let mut second = create(second)?;
+            let summary = write(&mut first, Some(&mut second))?;
+            second.flush()?;
+            summary
+        }
+        None => write(&mut first, None)?,
+    };
+    first.flush()?;
+    Ok(summary)
 }
 
 fn check_output_path(inputs: &[PathBuf], output: &Path) -> Result<()> {
@@ -258,12 +333,12 @@ fn rust_merkat_count_files(
     paths: Strings,
     k: f64,
     canonical: bool,
-    threads: f64,
+    threads: Nullable<f64>,
     readers: f64,
     capacity: f64,
 ) -> Result<Robj> {
     let k = parse_usize_arg(k, "k", 1)?;
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
     let capacity = parse_usize_arg(capacity, "capacity", 0)?;
     let paths = parse_paths(paths)?;
@@ -285,11 +360,11 @@ fn rust_merkat_count_records(
     records: Strings,
     k: f64,
     canonical: bool,
-    threads: f64,
+    threads: Nullable<f64>,
     capacity: f64,
 ) -> Result<Robj> {
     let k = parse_usize_arg(k, "k", 1)?;
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let capacity = parse_usize_arg(capacity, "capacity", 0)?;
     let strand = strand_mode(canonical);
     let counter = if threads == 1 {
@@ -321,7 +396,7 @@ fn rust_merkat_count_files_to_disk(
     k: f64,
     memory: Robj,
     canonical: bool,
-    threads: f64,
+    threads: Nullable<f64>,
     readers: f64,
     temp_dir: Nullable<String>,
     format: &str,
@@ -337,22 +412,23 @@ fn rust_merkat_count_files_to_disk(
             DiskCounter::MAX_K
         )));
     }
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
-    let binary = match format {
-        "binary" => true,
-        "tsv" => false,
-        _ => return Err(r_err("format must be 'binary' or 'tsv'")),
-    };
-    if binary && sorted {
-        return Err(r_err(
-            "databases are not sorted; use merkat_database_write_tsv(..., sorted = TRUE)",
-        ));
+    let format = OutputFormat::parse(format)?;
+    if sorted && format != OutputFormat::Tsv {
+        return Err(r_err(match format {
+            OutputFormat::Kmc => "KMC databases are sorted: leave out sorted",
+            OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out sorted",
+            _ => "databases are not sorted; use merkat_database_write_tsv(..., sorted = TRUE)",
+        }));
     }
-    let memory_bytes = parse_memory_size(memory)?;
+    let ordered = memory.is_null();
+    let memory_bytes = parse_memory_or_default(memory)?;
     let paths = parse_paths(paths)?;
     let output = parse_path(output, "output")?;
-    check_output_path(&paths, &output)?;
+    for file in format.files(&output) {
+        check_output_path(&paths, &file)?;
+    }
     let directory = match temp_dir {
         Nullable::Null => std::env::temp_dir(),
         Nullable::NotNull(dir) => parse_path(&dir, "temp_dir")?,
@@ -366,15 +442,16 @@ fn rust_merkat_count_files_to_disk(
         .map_err(r_err)?
         .with_threads(threads + readers.min(paths.len()))
         .sorted(sorted)
-        .filter(filter);
-    let mut writer =
-        BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&output).map_err(r_err)?);
-    let summary = if binary {
-        bins.write_binary(&mut writer).map_err(r_err)?
-    } else {
-        bins.write_tsv(&mut writer).map_err(r_err)?
-    };
-    writer.flush().map_err(r_err)?;
+        .filter(filter)
+        // Without a limit there is room to keep the output in order.
+        .ordered(ordered);
+    let summary = write_files(format, &output, |writer, suffixes| match format {
+        OutputFormat::Binary => bins.write_binary(writer),
+        OutputFormat::Tsv => bins.write_tsv(writer),
+        OutputFormat::Kmc => bins.write_kmc(writer, suffixes.expect("two files")),
+        OutputFormat::Kff => bins.write_kff(writer),
+    })
+    .map_err(r_err)?;
     Ok(summary.entries as f64)
 }
 
@@ -385,7 +462,7 @@ fn rust_merkat_count_files_histogram(
     k: f64,
     memory: Robj,
     canonical: bool,
-    threads: f64,
+    threads: Nullable<f64>,
     readers: f64,
     temp_dir: Nullable<String>,
 ) -> Result<List> {
@@ -396,9 +473,9 @@ fn rust_merkat_count_files_histogram(
             DiskCounter::MAX_K
         )));
     }
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let readers = parse_usize_arg(readers, "readers", 1)?;
-    let memory_bytes = parse_memory_size(memory)?;
+    let memory_bytes = parse_memory_or_default(memory)?;
     let paths = parse_paths(paths)?;
     let directory = match temp_dir {
         Nullable::Null => std::env::temp_dir(),
@@ -551,9 +628,9 @@ fn rust_merkat_read_binary(path: &str) -> Result<Robj> {
 }
 
 #[extendr]
-fn rust_merkat_open_database(path: &str, threads: f64) -> Result<Robj> {
+fn rust_merkat_open_database(path: &str, threads: Nullable<f64>) -> Result<Robj> {
     let path = parse_path(path, "path")?;
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let database = Database::open(&path).map_err(r_err)?.with_threads(threads);
     Ok(wrap_database(OpenDatabase {
         database,
@@ -684,11 +761,11 @@ fn rust_merkat_ops(
     names: Strings,
     paths: Strings,
     output: Nullable<&str>,
-    threads: f64,
+    threads: Nullable<f64>,
     min_count: f64,
     max_count: Nullable<f64>,
 ) -> Result<List> {
-    let threads = parse_usize_arg(threads, "threads", 1)?;
+    let threads = parse_threads(threads)?;
     let filter = parse_filter(min_count, max_count)?;
     let paths = parse_paths(paths)?;
     let mut operation = SetOperation::parse(expression)
@@ -718,6 +795,81 @@ fn rust_merkat_ops(
         Nullable::Null => operation.summary().map_err(r_err)?,
     };
     Ok(spectrum(&summary.histogram))
+}
+
+/// Convert a merkat database, KMC database or KFF file to another of them,
+/// and return the number of k-mers written.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+fn rust_merkat_convert(
+    input: &str,
+    output: &str,
+    to: Nullable<String>,
+    threads: Nullable<f64>,
+    memory: Robj,
+    temp_dir: Nullable<String>,
+    min_count: f64,
+    max_count: Nullable<f64>,
+) -> Result<f64> {
+    let filter = parse_filter(min_count, max_count)?;
+    let threads = parse_threads(threads)?;
+    let input = parse_path(input, "input")?;
+    let output = parse_path(output, "output")?;
+    let format = match to {
+        Nullable::NotNull(to) => OutputFormat::parse(&to)?,
+        Nullable::Null => match Format::of_name(&output) {
+            Some(Format::Merkat) => OutputFormat::Binary,
+            Some(Format::Kmc) => OutputFormat::Kmc,
+            Some(Format::Kff) => OutputFormat::Kff,
+            None => {
+                return Err(r_err(
+                    "say what to convert to with `to`, or by the output's extension",
+                ));
+            }
+        },
+    };
+    if format == OutputFormat::Tsv {
+        return Err(r_err(
+            "merkat_convert writes 'merkat', 'kmc' or 'kff'; merkat_database_write_tsv writes text",
+        ));
+    }
+    let memory = parse_memory_or_default(memory)?;
+    let directory = match temp_dir {
+        Nullable::Null => std::env::temp_dir(),
+        Nullable::NotNull(dir) => parse_path(&dir, "temp_dir")?,
+    };
+    let convert = Convert::open(&input).map_err(r_err)?;
+    let same = matches!(
+        (convert.format(), format),
+        (Format::Merkat, OutputFormat::Binary)
+            | (Format::Kmc, OutputFormat::Kmc)
+            | (Format::Kff, OutputFormat::Kff)
+    );
+    if same {
+        return Err(r_err("the input is of that format already"));
+    }
+    if format == OutputFormat::Kmc {
+        Format::Kmc.check_k(convert.k()).map_err(r_err)?;
+    }
+    let inputs = match convert.format() {
+        Format::Kmc => OutputFormat::Kmc.files(&input),
+        _ => vec![input.clone()],
+    };
+    for file in format.files(&output) {
+        check_output_path(&inputs, &file)?;
+    }
+    let convert = convert
+        .threads(threads)
+        .memory(memory)
+        .directory(directory)
+        .filter(filter);
+    let summary = write_files(format, &output, |writer, suffixes| match format {
+        OutputFormat::Kmc => convert.write_kmc(writer, suffixes.expect("two files")),
+        OutputFormat::Kff => convert.write_kff(writer),
+        _ => convert.write_merkat(writer),
+    })
+    .map_err(r_err)?;
+    Ok(summary.entries as f64)
 }
 
 extendr_module! {
@@ -752,4 +904,5 @@ extendr_module! {
     fn rust_merkat_database_is_open;
     fn rust_merkat_database_close;
     fn rust_merkat_ops;
+    fn rust_merkat_convert;
 }
