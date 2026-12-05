@@ -52,6 +52,14 @@ merkat_database_close(db)
 spectrum <- merkat_ops("(a + b) - c", c(a = "x.merkat", b = "y.merkat", c = "z.merkat"),
                        output = "out.merkat")
 
+# A count matrix of databases, one for each sample, in one pass over them: an
+# integer matrix with the k-mers as row names and the samples as column names
+# (named, or after their files), or a TSV or .npy file
+m <- merkat_matrix(c("a.merkat", "b.merkat", x = "c.merkat"), min_samples = 2)
+present <- merkat_matrix(c("a.merkat", "b.merkat"), presence = TRUE)
+counts <- merkat_matrix(Sys.glob("*.merkat"), kmers = FALSE)  # without row names, faster
+merkat_matrix(Sys.glob("*.merkat"), output = "matrix.tsv", min_count = 2)
+
 # KMC databases and KFF files: counted straight into, and converted between
 # them and merkat databases, as the extension or `to` says
 merkat_count_files_to_disk("reads.fastq.gz", output = "counts", k = 31, format = "kmc")

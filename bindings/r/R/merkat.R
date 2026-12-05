@@ -405,6 +405,59 @@ merkat_ops <- function(expression, databases, output = NULL, threads = NULL,
   )))
 }
 
+#' Make a count matrix of databases, one for each sample
+#'
+#' A row for every k-mer that from `min_samples` to `max_samples` of the
+#' samples have, with its count in each, made in one pass over the databases,
+#' none of which is loaded. `databases` are their files, as `c(a = "x.merkat",
+#' "y.merkat")`: a sample without a name is named after its file, without the
+#' extension. They must have the same k, and both or neither canonical k-mers.
+#'
+#' A sample has a k-mer if its count is at least `min_count`; its cell is 0
+#' otherwise. With `presence`, cells say only whether it has it. Rows are in an
+#' order that is the same for all databases of the same k, but not sorted.
+#'
+#' With `output`, the matrix is written there, as TSV or as a NumPy `.npy`
+#' file, as `format` or the extension says, and `c(rows = , kmers = )` is
+#' returned: the rows written, and the k-mers of all the samples. Without it,
+#' the matrix is returned, with the k-mers as row names (unless `kmers` is
+#' `FALSE`, which saves the time R takes to make them, about a second for a
+#' million) and the samples as column names: of integers, or of doubles if a
+#' count is too large for them, or logical with `presence`.
+#' @export
+merkat_matrix <- function(databases, output = NULL, min_count = 1, min_samples = 1,
+                          max_samples = NULL, presence = FALSE, kmers = TRUE,
+                          threads = NULL, format = NULL) {
+  databases <- unlist(databases)
+  if (!is.character(databases) || length(databases) == 0L || anyNA(databases)) {
+    stop("`databases` must be the paths of the databases", call. = FALSE)
+  }
+  names <- names(databases)
+  if (is.null(names)) {
+    names <- rep("", length(databases))
+  }
+  unnamed <- is.na(names) | names == ""
+  names[unnamed] <- tools::file_path_sans_ext(basename(databases[unnamed]))
+  paths <- path.expand(unname(databases))
+  if (!is.null(output)) {
+    output <- path.expand(.check_scalar_string(output, "output"))
+  }
+  if (!is.null(format)) {
+    format <- .check_scalar_string(format, "format")
+  }
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  min_samples <- .check_scalar_numeric(min_samples, "min_samples")
+  max_samples <- .check_optional_numeric(max_samples, "max_samples")
+  presence <- .check_scalar_logical(presence, "presence")
+  kmers <- .check_scalar_logical(kmers, "kmers")
+  threads <- .check_optional_numeric(threads, "threads")
+  made <- .unwrap(.Call(
+    wrap__rust_merkat_matrix, names, paths, output, format, min_count, min_samples,
+    max_samples, presence, kmers, threads
+  ))
+  if (is.null(output)) made else invisible(made)
+}
+
 #' Have merkat_database_read start from the first entry again
 #' @export
 merkat_database_rewind <- function(db) {

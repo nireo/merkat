@@ -4,10 +4,11 @@ use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use extendr_api::prelude::*;
+use extendr_api::robj::{AsTypedSlice, ToVectorValue};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::{
-    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, Histogram,
-    ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
+    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, Histogram, Matrix,
+    MatrixLayout, ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -797,6 +798,147 @@ fn rust_merkat_ops(
     Ok(spectrum(&summary.histogram))
 }
 
+/// Make a count matrix of the databases at `paths`, one for each sample,
+/// named `names`. Write it to `output` if there is one, as `format` or its
+/// extension says, and return how many rows it has and how many k-mers all
+/// samples have; else return it, a row for each k-mer, named by it if
+/// `kmers`, and a column for each sample: of integers, or of doubles if a
+/// count is too large for them, or of logicals with `presence`.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+fn rust_merkat_matrix(
+    names: Strings,
+    paths: Strings,
+    output: Nullable<&str>,
+    format: Nullable<String>,
+    min_count: f64,
+    min_samples: f64,
+    max_samples: Nullable<f64>,
+    presence: bool,
+    kmers: bool,
+    threads: Nullable<f64>,
+) -> Result<Robj> {
+    let threads = parse_threads(threads)?;
+    let paths = parse_paths(paths)?;
+    let min_count = parse_u64_arg(min_count, "min_count", 1)?;
+    let min_samples = parse_usize_arg(min_samples, "min_samples", 1)?;
+    let max_samples = match max_samples {
+        Nullable::NotNull(most) => parse_usize_arg(most, "max_samples", 1)?,
+        Nullable::Null => usize::MAX,
+    };
+    if max_samples < min_samples {
+        return Err(r_err("max_samples is less than min_samples"));
+    }
+    let databases = paths
+        .iter()
+        .map(|path| Database::open(path).map_err(|error| r_err(format!("{}: {error}", path.display()))))
+        .collect::<Result<Vec<_>>>()?;
+    let mut matrix = Matrix::new()
+        .threads(threads)
+        .min_count(min_count)
+        .min_samples(min_samples)
+        .max_samples(max_samples)
+        .presence(presence)
+        // In fewer bytes, where the k-mers are not wanted.
+        .packed(!kmers);
+    for (name, database) in names.iter().zip(&databases) {
+        if name.is_na() {
+            return Err(r_err("sample names must not be NA"));
+        }
+        matrix = matrix.sample(name.as_ref(), database).map_err(r_err)?;
+    }
+    let Nullable::NotNull(output) = output else {
+        if let Nullable::NotNull(_) = format {
+            return Err(r_err("format is that of an output"));
+        }
+        let layout = matrix.layout().map_err(r_err)?;
+        let mut rows = Vec::new();
+        matrix.write_rows(&mut rows).map_err(r_err)?;
+        return Ok(matrix_of(&rows, layout, kmers, names));
+    };
+    let output = parse_path(output, "output")?;
+    check_output_path(&paths, &output)?;
+    let npy = match format {
+        Nullable::NotNull(format) if format == "npy" => true,
+        Nullable::NotNull(format) if format == "tsv" => false,
+        Nullable::NotNull(_) => return Err(r_err("format is 'tsv' or 'npy'")),
+        Nullable::Null => output.extension().is_some_and(|extension| extension == "npy"),
+    };
+    let file = File::create(&output).map_err(r_err)?;
+    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+    let summary = match npy {
+        true => matrix.write_npy(&mut writer),
+        false => matrix.write_tsv(&mut writer),
+    };
+    let summary = summary.map_err(r_err)?;
+    writer.flush().map_err(r_err)?;
+    let mut made = Doubles::from_values([summary.rows as f64, summary.kmers as f64]);
+    made.set_names(["rows", "kmers"]).map_err(r_err)?;
+    Ok(made.into())
+}
+
+/// An R matrix of `rows`, stored as `layout` says: a row for each, named by
+/// its k-mer if `kmers`, and a column for each sample, named by `names`.
+fn matrix_of(rows: &[u8], layout: MatrixLayout, kmers: bool, names: Strings) -> Robj {
+    let kmer_bytes = layout.kmer_bytes;
+    let n = rows.len() / layout.row_bytes();
+    let row_names = match kmers {
+        true => {
+            let mut kmers = Strings::new(n);
+            for (index, row) in rows.chunks_exact(layout.row_bytes()).enumerate() {
+                let kmer = std::str::from_utf8(&row[..kmer_bytes]).expect("k-mers are ASCII");
+                kmers.set_elt(index, Rstr::from(kmer));
+            }
+            Robj::from(kmers)
+        }
+        false => Robj::from(()),
+    };
+    let dimnames = List::from_values([row_names, Robj::from(names)]);
+    let bytes = layout.count_bytes;
+    let count = |cells: &[u8], sample: usize| {
+        let mut word = [0; 8];
+        word[..bytes].copy_from_slice(&cells[sample * bytes..][..bytes]);
+        u64::from_le_bytes(word)
+    };
+    if bytes == 0 {
+        return columns(rows, layout, dimnames, |bits, sample| {
+            Rbool::from(bits[sample / 8] >> (7 - sample % 8) & 1 == 1)
+        });
+    }
+    let large = bytes > 2
+        && (rows.chunks_exact(layout.row_bytes()))
+            .any(|row| (0..layout.samples).any(|sample| count(&row[kmer_bytes..], sample) > i32::MAX as u64));
+    match large {
+        false => columns(rows, layout, dimnames, |cells, sample| count(cells, sample) as i32),
+        true => columns(rows, layout, dimnames, |cells, sample| count(cells, sample) as f64),
+    }
+}
+
+/// An R matrix of what `cell` makes of the cells of each sample in `rows`,
+/// column by column, as R stores them, with `dimnames`.
+fn columns<T>(
+    rows: &[u8],
+    layout: MatrixLayout,
+    dimnames: List,
+    cell: impl Fn(&[u8], usize) -> T,
+) -> Robj
+where
+    T: ToVectorValue,
+    Robj: for<'a> AsTypedSlice<'a, T>,
+    RMatrix<T>: Into<Robj>,
+{
+    let n = rows.len() / layout.row_bytes();
+    let mut matrix = RMatrix::<T>::new(n, layout.samples);
+    let data = matrix.data_mut();
+    for (index, row) in rows.chunks_exact(layout.row_bytes()).enumerate() {
+        for sample in 0..layout.samples {
+            data[sample * n + index] = cell(&row[layout.kmer_bytes..], sample);
+        }
+    }
+    matrix.set_dimnames(dimnames);
+    matrix.into()
+}
+
 /// Convert a merkat database, KMC database or KFF file to another of them,
 /// and return the number of k-mers written.
 #[extendr]
@@ -905,4 +1047,5 @@ extendr_module! {
     fn rust_merkat_database_close;
     fn rust_merkat_ops;
     fn rust_merkat_convert;
+    fn rust_merkat_matrix;
 }

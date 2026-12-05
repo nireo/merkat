@@ -481,6 +481,51 @@ assert_error(merkat_ops("a", c(ops_a)), "must name every file")
 assert_error(merkat_ops("a", c(a = ops_a), output = ops_a), "must not be an input")
 assert_error(merkat_ops("a", c(a = file.path(tmp, "missing.merkat"))))
 
+# Count matrices of databases.
+ops_c <- file.path(tmp, "ops_c.merkat")
+merkat_write_binary(merkat_count_records(c("TTTTGGGGCCCCAAAA", "ACGTTGCAAGG"), k = 5), ops_c)
+c_rows <- read_all(ops_c)
+every <- sort(unique(c(a_rows$kmer, b_rows$kmer, c_rows$kmer)))
+want <- sapply(list(a_rows, b_rows, c_rows), function(rows) {
+  counts <- rows$count[match(every, rows$kmer)]
+  as.integer(ifelse(is.na(counts), 0, counts))
+})
+dimnames(want) <- list(every, c("x", "ops_b", "ops_c"))
+samples <- c(x = ops_a, ops_b, ops_c)
+in_order <- function(m) m[order(rownames(m)), , drop = FALSE]
+m <- merkat_matrix(samples, threads = 2)
+assert_true(is.integer(m))
+assert_equal(in_order(m), want)
+assert_equal(rownames(merkat_matrix(samples, threads = 1)), rownames(m))
+unnamed <- merkat_matrix(samples, kmers = FALSE)
+assert_true(is.null(rownames(unnamed)))
+assert_equal(unname(unnamed), unname(m))
+assert_equal(colnames(unnamed), colnames(want))
+shared <- want[rowSums(want > 0) >= 2, , drop = FALSE]
+assert_true(nrow(shared) > 0 && nrow(shared) < nrow(want))
+assert_equal(in_order(merkat_matrix(samples, min_samples = 2)), shared)
+twice <- want >= 2
+twice <- twice[rowSums(twice) > 0, , drop = FALSE]
+present <- merkat_matrix(samples, min_count = 2, presence = TRUE)
+assert_true(is.logical(present))
+assert_equal(in_order(present), twice)
+tsv_out <- file.path(tmp, "matrix.tsv")
+made <- merkat_matrix(samples, output = tsv_out, min_samples = 2)
+assert_equal(made, c(rows = as.double(nrow(shared)), kmers = as.double(length(every))))
+read_back <- as.matrix(read.delim(tsv_out, row.names = 1))
+assert_equal(read_back[rownames(shared), , drop = FALSE], shared)
+npy_out <- file.path(tmp, "matrix.npy")
+made <- merkat_matrix(samples, output = npy_out)
+assert_equal(made[["rows"]], as.double(length(every)))
+assert_equal(readBin(npy_out, "raw", 6), c(as.raw(0x93), charToRaw("NUMPY")))
+assert_error(merkat_matrix(c(ops_a, ops_a)), "two samples are named 'ops_a'")
+assert_error(merkat_matrix(samples, min_samples = 2, max_samples = 1), "less than")
+assert_error(merkat_matrix(samples, output = ops_a), "must not be an input")
+assert_error(merkat_matrix(samples, format = "npy"), "format")
+assert_error(merkat_matrix(samples, output = tsv_out, format = "csv"), "format")
+assert_error(merkat_matrix(c(ops_a, file.path(tmp, "missing.merkat"))), "missing.merkat")
+assert_error(merkat_matrix(character()), "paths")
+
 # 5. Argument validation & error handling
 assert_error(merkat_counter(0))
 assert_error(merkat_counter(-1))
