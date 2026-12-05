@@ -327,6 +327,11 @@ struct MatrixArgs {
     /// npy, eight samples a byte (numpy.unpackbits)
     #[arg(long)]
     presence: bool,
+    /// In npy, k-mers of up to 32 bases are 64-bit numbers of two bits a base
+    /// (A = 0, C = 1, G = 2, T = 3), the first the most significant, rather
+    /// than their bases
+    #[arg(long)]
+    packed: bool,
     /// Threads [default: all cores]
     #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
           hide_default_value = true)]
@@ -751,7 +756,8 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
         .min_count(args.min_count)
         .min_samples(args.min_samples)
         .max_samples(args.max_samples.unwrap_or(usize::MAX))
-        .presence(args.presence);
+        .presence(args.presence)
+        .packed(args.packed);
     for ((name, _), database) in samples.iter().zip(&databases) {
         matrix = matrix.sample(name, database)?;
     }

@@ -99,9 +99,9 @@ fn read_rows(bytes: &[u8], layout: MatrixLayout) -> Rows {
     let mut rows = Rows::new();
     for row in bytes.chunks_exact(layout.row_bytes()) {
         let (kmer, cells) = row.split_at(layout.kmer_bytes);
-        let kmer = match layout.k {
-            ..=32 => crate::decode_packed(u64::from_le_bytes(kmer.try_into().unwrap()), layout.k),
-            _ => kmer.to_vec(),
+        let kmer = match layout.packed {
+            true => crate::decode_packed(u64::from_le_bytes(kmer.try_into().unwrap()), layout.k),
+            false => kmer.to_vec(),
         };
         let cells: Vec<u64> = match layout.count_bytes {
             0 => (0..layout.samples)
@@ -155,19 +155,20 @@ fn matrices_agree_with_a_model() {
             for (name, database) in names.iter().zip(&databases) {
                 matrix = matrix.sample(name, database).unwrap();
             }
-            for (min_count, min_samples, max_samples, presence) in [
-                (1, 1, usize::MAX, false),
-                (2, 1, usize::MAX, false),
-                (1, 2, 3, false),
-                (1, 4, 4, true),
-                (3, 1, 1, true),
+            for (min_count, min_samples, max_samples, presence, packed) in [
+                (1, 1, usize::MAX, false, false),
+                (2, 1, usize::MAX, false, true),
+                (1, 2, 3, false, false),
+                (1, 4, 4, true, true),
+                (3, 1, 1, true, false),
             ] {
                 let matrix = matrix
                     .clone()
                     .min_count(min_count)
                     .min_samples(min_samples)
                     .max_samples(max_samples)
-                    .presence(presence);
+                    .presence(presence)
+                    .packed(packed);
                 let (want, kmers) = expected(&models, &matrix);
                 let case = format!(
                     "k={k} {strand:?} {all_by_minimizer} {min_count} {min_samples} {max_samples} {presence}"
@@ -185,6 +186,8 @@ fn matrices_agree_with_a_model() {
                 let layout = matrix.layout().unwrap();
                 assert_eq!(layout.samples, 4);
                 assert_eq!(layout.count_bytes == 0, presence);
+                assert_eq!(layout.packed, packed && k <= 32);
+                assert_eq!(layout.kmer_bytes, if layout.packed { 8 } else { k });
                 let mut rows = Vec::new();
                 assert_eq!(matrix.write_rows(&mut rows).unwrap(), summary);
                 assert!(read_rows(&rows, layout) == want, "{case}");

@@ -1364,21 +1364,36 @@ fn matrix_has_a_column_of_counts_for_each_database() {
     presence.retain(|_, cells| cells.contains(&1));
     assert_eq!(matrix(&["--min-count", "2", "--presence"]), presence);
 
-    // The same in NumPy's format: a k-mer of 8 bytes and three counts of one.
+    // The same in NumPy's format: the bases of a k-mer, or its key, and three
+    // counts of a byte each.
     let npy = temp.path("m.npy");
-    succeed(&["matrix", &databases[0], &databases[1], &named, "-o", &npy]);
-    let bytes = fs::read(&npy).unwrap();
-    assert_eq!(&bytes[..8], b"\x93NUMPY\x01\x00");
-    let length = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    let header = std::str::from_utf8(&bytes[10..10 + length]).unwrap();
-    let descr = "{'descr': [('kmer', '<u8'), ('counts', '|u1', (3,))], 'fortran_order': False, ";
-    assert!(header.starts_with(descr), "{header}");
-    assert!(header.contains(&format!("'shape': ({},)", every.len())), "{header}");
-    let data = &bytes[10 + length..];
-    assert_eq!(data.len(), every.len() * 11);
-    for sample in 0..3 {
-        let sum: u64 = data.chunks(11).map(|row| u64::from(row[8 + sample])).sum();
-        assert_eq!(sum, tables[sample].values().sum::<u64>());
+    for (extra, kmer, width) in [(None, "'|S5'", 5), (Some("--packed"), "'<u8'", 8)] {
+        let mut args = vec!["matrix", &databases[0], &databases[1], &named, "-o", &npy];
+        args.extend(extra);
+        succeed(&args);
+        let bytes = fs::read(&npy).unwrap();
+        assert_eq!(&bytes[..8], b"\x93NUMPY\x01\x00");
+        let length = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+        let header = std::str::from_utf8(&bytes[10..10 + length]).unwrap();
+        let descr = format!("{{'descr': [('kmer', {kmer}), ('counts', '|u1', (3,))], 'fortran_order': False, ");
+        assert!(header.starts_with(&descr), "{header}");
+        assert!(header.contains(&format!("'shape': ({},)", every.len())), "{header}");
+        let rows: Vec<&[u8]> = bytes[10 + length..].chunks(width + 3).collect();
+        assert_eq!(rows.len(), every.len());
+        assert!(rows.iter().all(|row| row.len() == width + 3));
+        if extra.is_none() {
+            let read: BTreeMap<String, Vec<u64>> = (rows.iter())
+                .map(|row| {
+                    let kmer = String::from_utf8(row[..5].to_vec()).unwrap();
+                    (kmer, row[5..].iter().map(|&cell| u64::from(cell)).collect())
+                })
+                .collect();
+            assert_eq!(read, every);
+        }
+        for sample in 0..3 {
+            let sum: u64 = rows.iter().map(|row| u64::from(row[width + sample])).sum();
+            assert_eq!(sum, tables[sample].values().sum::<u64>());
+        }
     }
 
     let other = temp.file("other.merkat", b"");

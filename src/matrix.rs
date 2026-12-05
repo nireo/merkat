@@ -54,6 +54,7 @@ pub struct Matrix<'a> {
     min_samples: usize,
     max_samples: usize,
     presence: bool,
+    packed: bool,
 }
 
 impl std::fmt::Debug for Matrix<'_> {
@@ -65,6 +66,7 @@ impl std::fmt::Debug for Matrix<'_> {
             .field("min_samples", &self.min_samples)
             .field("max_samples", &self.max_samples)
             .field("presence", &self.presence)
+            .field("packed", &self.packed)
             .finish_non_exhaustive()
     }
 }
@@ -86,9 +88,12 @@ pub struct MatrixLayout {
     pub k: usize,
     /// Samples, which are columns.
     pub samples: usize,
-    /// Bytes of the k-mer: for k <= 32, 8, of its key, the base-4 number of
-    /// its bases (A = 0, C = 1, G = 2, T = 3), the first most significant,
-    /// little-endian; for longer k, k, of its bases in ASCII.
+    /// Whether k-mers are their keys, of 8 bytes, little-endian: the base-4
+    /// numbers of their bases (A = 0, C = 1, G = 2, T = 3), the first most
+    /// significant, as [`Database::get_packed`] takes them. Only k-mers of up
+    /// to 32 bases may be; others are their bases in ASCII.
+    pub packed: bool,
+    /// Bytes of the k-mer: 8 if it is packed, else k.
     pub kmer_bytes: usize,
     /// Bytes of a count, little-endian: 1, 2, 4 or 8, as few as hold the
     /// largest count of any sample. Zero if cells say only whether a sample
@@ -114,9 +119,9 @@ impl MatrixLayout {
     /// The NumPy description of a row: a structured dtype with fields `kmer`
     /// and `counts`, or `presence` for bits.
     pub fn numpy_descr(&self) -> String {
-        let kmer = match self.k {
-            ..=32 => "'<u8'".to_owned(),
-            k => format!("'|S{k}'"),
+        let kmer = match self.packed {
+            true => "'<u8'".to_owned(),
+            false => format!("'|S{}'", self.k),
         };
         let cells = match self.count_bytes {
             0 => format!("('presence', '|u1', ({},))", self.cells_bytes()),
@@ -152,6 +157,7 @@ impl<'a> Matrix<'a> {
             min_samples: 1,
             max_samples: usize::MAX,
             presence: false,
+            packed: false,
         }
     }
 
@@ -208,6 +214,14 @@ impl<'a> Matrix<'a> {
     /// Cells say only whether a sample has a k-mer: 1 or 0 [default: false].
     pub fn presence(mut self, presence: bool) -> Self {
         self.presence = presence;
+        self
+    }
+
+    /// In binary, k-mers of up to 32 bases are their keys, of 8 bytes,
+    /// rather than their bases (see [`MatrixLayout::packed`]) [default:
+    /// false].
+    pub fn packed(mut self, packed: bool) -> Self {
+        self.packed = packed;
         self
     }
 
@@ -278,10 +292,12 @@ impl<'a> Matrix<'a> {
             0x1_0000..=0xffff_ffff => 4,
             _ => 8,
         };
+        let packed = self.packed && k <= 32;
         MatrixLayout {
             k,
             samples: self.inputs.len(),
-            kmer_bytes: if k <= 32 { 8 } else { k },
+            packed,
+            kmer_bytes: if packed { 8 } else { k },
             count_bytes,
         }
     }
@@ -791,17 +807,26 @@ fn insertion_sort(entries: &mut [Entry], less: impl Fn(&Entry, &Entry) -> bool) 
     }
 }
 
+/// How the k-mer of a row is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Its bases, after which up to 32 more bytes may be written over.
+    Text,
+    /// Its bases, and nothing more.
+    Bases,
+    /// Its key, of 8 bytes, little-endian, for k <= 32.
+    Packed,
+}
+
 /// Writes the k-mers of rows.
 trait Key: Sync {
     /// Write the k-mer of the record with this value and these bytes beside
-    /// it at `at`: its `k` bases, after which up to 32 more bytes may be
-    /// written over, or with `binary` exactly the bytes of
-    /// [`MatrixLayout::kmer_bytes`]. Returns how many bytes it has.
+    /// it at `at`, in `form`. Returns how many bytes it has.
     ///
     /// # Safety
-    /// `k + 32` bytes must be writable at `at`, or with `binary` those of the
-    /// k-mer.
-    unsafe fn write(&self, value: u64, extra: &[u8], at: *mut u8, binary: bool) -> usize;
+    /// `k + 32` bytes must be writable at `at` for text, and for the others
+    /// those of the k-mer.
+    unsafe fn write(&self, value: u64, extra: &[u8], at: *mut u8, form: Form) -> usize;
 }
 
 /// k <= 32: the key is the value unmixed.
@@ -812,16 +837,23 @@ struct Packed {
 
 impl Key for Packed {
     #[inline(always)]
-    unsafe fn write(&self, value: u64, _: &[u8], at: *mut u8, binary: bool) -> usize {
+    unsafe fn write(&self, value: u64, _: &[u8], at: *mut u8, form: Form) -> usize {
         let key = self.mixer.unmix(value);
         // SAFETY: guaranteed by the caller, as `k <= 32`.
         unsafe {
-            if binary {
-                at.cast::<[u8; 8]>().write_unaligned(key.to_le_bytes());
-                return 8;
+            match form {
+                Form::Packed => {
+                    at.cast::<[u8; 8]>().write_unaligned(key.to_le_bytes());
+                    return 8;
+                }
+                Form::Text => at
+                    .cast::<[u8; 32]>()
+                    .write_unaligned(decode_packed32(key, self.k)),
+                Form::Bases => {
+                    let bases = decode_packed32(key, self.k);
+                    std::ptr::copy_nonoverlapping(bases.as_ptr(), at, self.k);
+                }
             }
-            at.cast::<[u8; 32]>()
-                .write_unaligned(decode_packed32(key, self.k));
         }
         self.k
     }
@@ -845,7 +877,8 @@ impl<H: HighKey> Wide<H> {
 
 impl<H: HighKey> Key for Wide<H> {
     #[inline(always)]
-    unsafe fn write(&self, value: u64, extra: &[u8], at: *mut u8, _: bool) -> usize {
+    unsafe fn write(&self, value: u64, extra: &[u8], at: *mut u8, form: Form) -> usize {
+        debug_assert!(form != Form::Packed);
         let hi = H::from_extra(extra);
         // SAFETY: `H` holds keys of `k` bases (see `new`), and the caller
         // guarantees the room.
@@ -861,7 +894,8 @@ struct Whole {
 
 impl Key for Whole {
     #[inline(always)]
-    unsafe fn write(&self, _: u64, extra: &[u8], at: *mut u8, _: bool) -> usize {
+    unsafe fn write(&self, _: u64, extra: &[u8], at: *mut u8, form: Form) -> usize {
+        debug_assert!(form != Form::Packed);
         // SAFETY: the caller guarantees the room, and the bytes are written
         // before they are read.
         let bases = unsafe { std::slice::from_raw_parts_mut(at, self.k) };
@@ -904,7 +938,7 @@ impl<K: Key> Encoder<'_, K> {
         // length is written.
         unsafe {
             let first = buffer.as_mut_ptr().add(start);
-            let mut at = first.add(self.key.write(value, extra, first, false));
+            let mut at = first.add(self.key.write(value, extra, first, Form::Text));
             for &cell in cells {
                 let cell = if self.presence { u64::from(cell != 0) } else { cell };
                 at = at.add(push_cell(at, cell));
@@ -926,8 +960,9 @@ impl<K: Key> Encoder<'_, K> {
     ) -> io::Result<()> {
         let start = buffer.len();
         buffer.resize(start + layout.row_bytes(), 0);
+        let form = if layout.packed { Form::Packed } else { Form::Bases };
         // SAFETY: the room was just made, and in binary no more is written.
-        unsafe { self.key.write(value, extra, buffer.as_mut_ptr().add(start), true) };
+        unsafe { self.key.write(value, extra, buffer.as_mut_ptr().add(start), form) };
         let bytes = &mut buffer[start + layout.kmer_bytes..];
         match layout.count_bytes {
             0 => {
