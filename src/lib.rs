@@ -115,6 +115,14 @@ pub(crate) enum WideCounts {
     W192(PackedCountsWide<[u64; 2]>),
     /// k = 97..=128: 32 bytes/slot.
     W256(PackedCountsWide<[u64; 3]>),
+    /// k = 129..=160: 40 bytes/slot.
+    W320(PackedCountsWide<[u64; 4]>),
+    /// k = 161..=192: 48 bytes/slot.
+    W384(PackedCountsWide<[u64; 5]>),
+    /// k = 193..=224: 56 bytes/slot.
+    W448(PackedCountsWide<[u64; 6]>),
+    /// k = 225..=256: 64 bytes/slot.
+    W512(PackedCountsWide<[u64; 7]>),
 }
 
 macro_rules! dispatch_wide {
@@ -125,10 +133,17 @@ macro_rules! dispatch_wide {
             $crate::WideCounts::W128($var) => $body,
             $crate::WideCounts::W192($var) => $body,
             $crate::WideCounts::W256($var) => $body,
+            $crate::WideCounts::W320($var) => $body,
+            $crate::WideCounts::W384($var) => $body,
+            $crate::WideCounts::W448($var) => $body,
+            $crate::WideCounts::W512($var) => $body,
         }
     };
 }
 pub(crate) use dispatch_wide;
+
+/// The longest k-mers counted in wide tables; longer ones are byte strings.
+pub(crate) const MAX_WIDE_K: usize = 256;
 
 impl WideCounts {
     fn with_capacity(
@@ -163,7 +178,27 @@ impl WideCounts {
                 capacity,
                 load,
             )?),
-            _ => unreachable!("wide tables handle 33 <= k <= 128"),
+            129..=160 => Self::W320(PackedCountsWide::with_capacity(
+                partition_bits,
+                capacity,
+                load,
+            )?),
+            161..=192 => Self::W384(PackedCountsWide::with_capacity(
+                partition_bits,
+                capacity,
+                load,
+            )?),
+            193..=224 => Self::W448(PackedCountsWide::with_capacity(
+                partition_bits,
+                capacity,
+                load,
+            )?),
+            225..=MAX_WIDE_K => Self::W512(PackedCountsWide::with_capacity(
+                partition_bits,
+                capacity,
+                load,
+            )?),
+            _ => unreachable!("wide tables handle 33 <= k <= {MAX_WIDE_K}"),
         })
     }
 
@@ -187,7 +222,7 @@ impl WideCounts {
         strand: StrandMode,
     ) -> Result<(), Error> {
         macro_rules! add_wide {
-            ($counts:expr, $visit:ident, $cast:expr) => {{
+            ($counts:expr, $visit:expr, $cast:expr) => {{
                 let mut adder = $counts.adder();
                 for record in records {
                     if record.len() >= k {
@@ -203,6 +238,10 @@ impl WideCounts {
             Self::W128(c) => add_wide!(c, visit_packed128, |hi| hi),
             Self::W192(c) => add_wide!(c, visit_packed192, |hi| hi),
             Self::W256(c) => add_wide!(c, visit_packed256, |hi| hi),
+            Self::W320(c) => add_wide!(c, visit_words::<5, _>, |hi| hi),
+            Self::W384(c) => add_wide!(c, visit_words::<6, _>, |hi| hi),
+            Self::W448(c) => add_wide!(c, visit_words::<7, _>, |hi| hi),
+            Self::W512(c) => add_wide!(c, visit_words::<8, _>, |hi| hi),
         }
     }
 
@@ -222,6 +261,10 @@ impl WideCounts {
             (Self::W128(t), Self::W128(s)) => merge_inner(t, s),
             (Self::W192(t), Self::W192(s)) => merge_inner(t, s),
             (Self::W256(t), Self::W256(s)) => merge_inner(t, s),
+            (Self::W320(t), Self::W320(s)) => merge_inner(t, s),
+            (Self::W384(t), Self::W384(s)) => merge_inner(t, s),
+            (Self::W448(t), Self::W448(s)) => merge_inner(t, s),
+            (Self::W512(t), Self::W512(s)) => merge_inner(t, s),
             _ => unreachable!("matching k selects matching wide representation"),
         }
     }
@@ -276,7 +319,7 @@ impl WideCounts {
     }
 }
 
-/// Byte-string count storage for k > 128, optionally partitioned across multiple
+/// Byte-string count storage for k > 256, optionally partitioned across multiple
 /// maps (always a power-of-two count) when produced by `ParallelCounter`.
 pub(crate) struct ByteCounts {
     pub(crate) maps: Vec<HashMap<Vec<u8>, u64, foldhash::fast::RandomState>>,
@@ -372,19 +415,19 @@ impl ByteCounts {
 pub(crate) enum Counts {
     /// k <= 32: compact, self-partitioned 64-bit tables.
     Packed(PackedCounts),
-    /// 33 <= k <= 128: compact, self-partitioned wide tables.
+    /// 33 <= k <= 256: compact, self-partitioned wide tables.
     Wide(WideCounts),
-    /// k > 128: byte-string hash maps, single or partitioned.
+    /// k > 256: byte-string hash maps, single or partitioned.
     Bytes(ByteCounts),
 }
 
 /// An exact, in-memory DNA k-mer counter.
 ///
 /// Output keys are uppercase ASCII DNA sequences; counts accumulate across records.
-/// Rolling 2-bit keys use compact partitioned tables for k <= 128 (8 bytes per
-/// slot for k <= 32, and 10, 12, 16, 24, or 32 bytes per slot for k up to 40,
-/// 48, 64, 96, and 128). Larger k uses byte-string storage, with no maximum
-/// other than practical memory limits. Neither table family is intended to
+/// Rolling 2-bit keys use compact partitioned tables for k <= 256 (8 bytes per
+/// slot for k <= 32; 10, 12, 16, 24 or 32 bytes for k up to 40, 48, 64, 96 and
+/// 128; then 8 bytes more for each further 32 bases). Larger k uses byte-string
+/// storage, with no maximum other than practical memory limits. Neither table family is intended to
 /// resist adaptive collision attacks.
 pub struct Counter {
     counts: Counts,
@@ -408,7 +451,7 @@ enum OutputTable<'a> {
     Packed(&'a PackedCounts, usize),
     /// Consecutive partitions of compact wide tables: the first, and how many.
     Wide(&'a WideCounts, usize, usize),
-    /// One byte-string map for k > 128.
+    /// One byte-string map for k > 256.
     Bytes(&'a HashMap<Vec<u8>, u64, foldhash::fast::RandomState>),
 }
 
@@ -434,7 +477,7 @@ impl Counter {
                 PACKED_PARTITION_BITS,
                 capacity,
             )?)
-        } else if k <= 128 {
+        } else if k <= MAX_WIDE_K {
             Counts::Wide(WideCounts::with_capacity(
                 k,
                 PACKED_PARTITION_BITS,
@@ -505,7 +548,7 @@ impl Counter {
     }
 
     /// Consume another counter with the same k and strand mode, adding its counts.
-    /// Keys remain packed; no DNA decoding or per-key allocation is needed for k <= 128.
+    /// Keys remain packed; no DNA decoding or per-key allocation is needed for k <= 256.
     /// On overflow, earlier entries may have been merged; the overflowing count is unchanged.
     pub fn merge(&mut self, other: Self) -> Result<(), Error> {
         if self.k != other.k || self.strand != other.strand {
@@ -979,6 +1022,69 @@ fn visit_packed256_record<const CANONICAL: bool>(
     Ok(())
 }
 
+/// Call `emit` with the k-mers of a record of `32 (T - 1) + 1` to `32 T`
+/// bases, for 129 to 256, as the high part of their words and the lowest.
+fn visit_words<const T: usize, H: HighKey>(
+    sequence: &[u8],
+    k: usize,
+    strand: StrandMode,
+    mut emit: impl FnMut(H, u64) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut words = |words: &[u64; T]| {
+        let (high, lo) = H::of_words(words);
+        emit(high, lo)
+    };
+    match strand {
+        StrandMode::Forward => visit_words_record::<T, false>(sequence, k, &mut words),
+        StrandMode::Canonical => visit_words_record::<T, true>(sequence, k, &mut words),
+    }
+}
+
+/// [`visit_words`] of `T` words, the lowest first.
+fn visit_words_record<const T: usize, const CANONICAL: bool>(
+    sequence: &[u8],
+    k: usize,
+    mut emit: impl FnMut(&[u64; T]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    // The highest word holds 2..=64 bits.
+    let top_bits = 2 * k - 64 * (T - 1);
+    let top_mask = u64::MAX >> (64 - top_bits);
+    let top_shift = top_bits - 2;
+    let (mut forward, mut reverse) = ([0_u64; T], [0_u64; T]);
+    let mut valid_run = 0;
+
+    for &byte in sequence {
+        let base = DNA_BASES[byte as usize];
+        if base == u8::MAX {
+            (forward, reverse) = ([0; T], [0; T]);
+            valid_run = 0;
+            continue;
+        }
+        let base = u64::from(base);
+        for word in (1..T).rev() {
+            forward[word] = (forward[word] << 2) | (forward[word - 1] >> 62);
+        }
+        forward[T - 1] &= top_mask;
+        forward[0] = (forward[0] << 2) | base;
+        if CANONICAL {
+            for word in 0..T - 1 {
+                reverse[word] = (reverse[word] >> 2) | (reverse[word + 1] << 62);
+            }
+            reverse[T - 1] = (reverse[T - 1] >> 2) | ((base ^ 3) << top_shift);
+        }
+        valid_run = (valid_run + 1).min(k);
+        if valid_run < k {
+            continue;
+        }
+        if CANONICAL && reverse.iter().rev().lt(forward.iter().rev()) {
+            emit(&reverse)?;
+        } else {
+            emit(&forward)?;
+        }
+    }
+    Ok(())
+}
+
 fn decode_packed(key: u64, k: usize) -> Vec<u8> {
     decode_packed32(key, k)[..k].to_vec()
 }
@@ -1145,7 +1251,7 @@ mod tests {
 
     #[test]
     fn every_invalid_byte_breaks_runs_for_all_backends() {
-        for k in [3, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129] {
+        for k in [3, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129, 160, 161, 192, 193, 224, 225, 256, 257] {
             let mut record = Vec::new();
             for byte in 0..=u8::MAX {
                 if b"ACGTacgt".contains(&byte) {
@@ -1199,7 +1305,7 @@ mod tests {
             Counter::with_capacity(0, StrandMode::Canonical, usize::MAX),
             Err(Error::InvalidK)
         ));
-        for k in [31, 33, 41, 49, 65, 97, 129] {
+        for k in [31, 33, 41, 49, 65, 97, 129, 161, 193, 225, 257] {
             assert!(matches!(
                 Counter::with_capacity(k, StrandMode::Canonical, usize::MAX),
                 Err(Error::ReserveFailed)
@@ -1243,7 +1349,7 @@ mod tests {
 
     #[test]
     fn tsv_formats_decimal_boundaries_and_maximum_counts() {
-        for k in [1, 32, 33, 64, 97, 129] {
+        for k in [1, 32, 33, 64, 97, 129, 192, 256, 257] {
             let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
             counter.add_record(&vec![b'A'; k]).unwrap();
             let mut values = vec![u64::MAX];
@@ -1374,7 +1480,7 @@ mod tests {
 
     #[test]
     fn overflow_keeps_earlier_windows_and_stops_before_later_ones() {
-        for k in [1, 3, 32, 33, 64, 65, 97, 128, 129] {
+        for k in [1, 3, 32, 33, 64, 65, 97, 128, 129, 160, 193, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut counter = Counter::new(k, strand).unwrap();
                 counter.add_record(&vec![b'A'; k]).unwrap();

@@ -3,6 +3,7 @@
 //! sort keys of several words, and each output takes them from those.
 
 use std::io::{self, Write};
+use std::sync::Mutex;
 
 use super::DiskCounts;
 use crate::convert::{KffFile, KmcWriter, Sections};
@@ -12,6 +13,9 @@ use crate::sink::{Output, push_word_rows, push_words_row};
 use crate::sortcount::{LongUpdates, Shape};
 use crate::sorted::{self, LongBatch, LongSorter};
 use crate::superkmer::{BINS, MAX_K};
+use crate::table::Load;
+use crate::table_wide::{HighKey, LayoutWide, PackedCountsWide, WideSlots, mix_lo};
+use crate::{CountFilter, Error, PACKED_PARTITION_BITS, WideCounts};
 
 /// Call `$call::<N, W, R>(...)` for k-mers of `$k` bases: `N` words of a
 /// k-mer, `W` of its update and `R` of a record (see [`LongUpdates`]).
@@ -288,4 +292,111 @@ fn count_sorted<const N: usize, const W: usize, const R: usize>(
         encode(records, output)
     })?;
     Ok(Summary::of(histogram, counts.filter))
+}
+
+/// Count every bin into wide tables in memory, from which counts can be
+/// looked up, as [`DiskCounts::into_packed`] does for shorter k-mers.
+pub(crate) fn into_wide(counts: DiskCounts) -> Result<WideCounts, Error> {
+    Ok(match counts.k {
+        33..=40 => WideCounts::W80(wide::<2, 2, 4, u16>(counts)?),
+        41..=48 => WideCounts::W96(wide::<2, 2, 4, u32>(counts)?),
+        49..=64 => WideCounts::W128(wide::<2, 2, 4, u64>(counts)?),
+        65..=96 => WideCounts::W192(wide::<3, 3, 5, [u64; 2]>(counts)?),
+        97..=128 => WideCounts::W256(wide::<4, 4, 6, [u64; 3]>(counts)?),
+        129..=160 => WideCounts::W320(wide::<5, 6, 7, [u64; 4]>(counts)?),
+        161..=192 => WideCounts::W384(wide::<6, 7, 8, [u64; 5]>(counts)?),
+        193..=224 => WideCounts::W448(wide::<7, 8, 9, [u64; 6]>(counts)?),
+        225..=MAX_K => WideCounts::W512(wide::<8, 9, 10, [u64; 7]>(counts)?),
+        k => unreachable!("wide tables hold k from 33 to {MAX_K}, not {k}"),
+    })
+}
+
+/// Keys that a thread holds for each table before it adds them to its slots.
+const STAGED: usize = 64;
+
+/// Keys of one table that a thread holds: their `l_rem`, high parts and
+/// counts.
+type Staged<H> = Vec<(u64, H, u64)>;
+
+/// The wide tables of what `counts` counts, of high parts `H`.
+///
+/// A bin holds a few k-mers of every table. Each thread keeps those of a
+/// table until it has [`STAGED`] of them, and then adds them to the table's
+/// slots; every table is then built at once, at its final size, while it
+/// sits in cache.
+fn wide<const N: usize, const W: usize, const R: usize, H: HighKey>(
+    counts: DiskCounts,
+) -> Result<PackedCountsWide<H>, Error> {
+    let layout = LayoutWide::new(PACKED_PARTITION_BITS);
+    let partitions = 1_usize << PACKED_PARTITION_BITS;
+    let threads = counts.threads.min(partitions);
+    let slots: Vec<Mutex<WideSlots<H>>> = (0..partitions).map(|_| Mutex::default()).collect();
+    let failed = || io::Error::other(Error::WorkerFailed);
+    let add = |table: usize, staged: &mut Staged<H>| -> io::Result<()> {
+        let mut slots = slots[table].lock().map_err(|_| failed())?;
+        slots.extend(layout, staged).map_err(io::Error::other)?;
+        staged.clear();
+        Ok(())
+    };
+    let stages: Mutex<Vec<Vec<Staged<H>>>> = Mutex::default();
+    let counted = counts.count::<LongUpdates<N, W, R>>(&mut io::sink(), 0, |_, updates, _| {
+        let shape = updates.shape();
+        let taken = stages.lock().map_err(|_| failed())?.pop();
+        let mut stage = taken.unwrap_or_else(|| vec![Vec::new(); partitions]);
+        let drained = updates.drain(CountFilter::default(), None, |keys, counts| {
+            for (key, &count) in keys.iter().zip(counts) {
+                // Words of the k-mer, the lowest first.
+                let mut words = [0; 8];
+                for (word, &kmer) in words.iter_mut().zip(shape.kmer(key).iter().rev()) {
+                    *word = kmer;
+                }
+                let (hi, lo) = H::of_words(&words);
+                let l = mix_lo(hi, lo);
+                let table = (l >> layout.l_rem_bits) as usize;
+                let staged = &mut stage[table];
+                staged.push((l & layout.l_rem_mask(), hi, count));
+                if staged.len() == STAGED {
+                    add(table, staged)?;
+                }
+            }
+            Ok(())
+        });
+        stages.lock().map_err(|_| failed())?.push(stage);
+        drained
+    });
+    counted.map_err(|error| {
+        let inner = error.get_ref().and_then(|error| error.downcast_ref());
+        inner.copied().unwrap_or(Error::TemporaryFile)
+    })?;
+    let stages = stages.into_inner().map_err(|_| Error::WorkerFailed)?;
+    // Every thread builds each `threads`-th table, with the keys of it that
+    // the threads still hold.
+    let mut built = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|first| {
+                let (slots, stages) = (&slots, &stages);
+                scope.spawn(move || {
+                    (first..partitions)
+                        .step_by(threads)
+                        .map(|table| {
+                            let held = slots[table].lock().map_err(|_| Error::WorkerFailed);
+                            let mut slots = std::mem::take(&mut *held?);
+                            for stage in stages {
+                                slots.extend(layout, &stage[table])?;
+                            }
+                            slots.build(layout, Load::Dense, table, partitions)
+                        })
+                        .collect::<Result<Vec<_>, Error>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|worker| Ok(worker.join().map_err(|_| Error::WorkerFailed)??.into_iter()))
+            .collect::<Result<Vec<_>, Error>>()
+    })?;
+    let tables = (0..partitions)
+        .map(|table| built[table % threads].next().ok_or(Error::WorkerFailed))
+        .collect::<Result<_, _>>()?;
+    Ok(PackedCountsWide::from_tables(layout, tables))
 }

@@ -331,6 +331,74 @@ impl<T> std::ops::DerefMut for Buckets<T> {
     }
 }
 
+/// Items in blocks, so that adding items never moves any.
+///
+/// Blocks double from 4 KiB to 256 KiB. From 16 KiB up they are [`Buckets`]
+/// that are mapped directly, so each block that [`Blocks::into_items`] has
+/// read goes back to the system at once: tables built from the items then
+/// take the place of the blocks, instead of adding to them, as freed blocks
+/// of the general allocator would. The small first blocks cost no system
+/// calls when there are few items.
+///
+/// All-zero `T` must be valid.
+pub(crate) struct Blocks<T> {
+    blocks: Vec<Buckets<T>>,
+    /// Items in the blocks before the last.
+    before: usize,
+    /// Items in the last block.
+    last: usize,
+}
+
+impl<T> Default for Blocks<T> {
+    fn default() -> Self {
+        Self {
+            blocks: Vec::new(),
+            before: 0,
+            last: 0,
+        }
+    }
+}
+
+impl<T: Copy> Blocks<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.before + self.last
+    }
+
+    /// Add `items` after those already added.
+    pub(crate) fn extend(&mut self, mut items: impl ExactSizeIterator<Item = T>) -> Result<(), Error> {
+        while items.len() > 0 {
+            if self.blocks.last().is_none_or(|block| self.last == block.len()) {
+                let bytes = (4 << 10 << self.blocks.len().min(6)).max(std::mem::size_of::<T>());
+                self.blocks.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+                self.blocks.push(Buckets::zeroed(bytes / std::mem::size_of::<T>())?);
+                self.before += self.last;
+                self.last = 0;
+            }
+            let block = self.blocks.last_mut().expect("one was just added");
+            let taken = (block.len() - self.last).min(items.len());
+            let free = &mut block[self.last..self.last + taken];
+            for (slot, item) in free.iter_mut().zip(items.by_ref()) {
+                *slot = item;
+            }
+            self.last += taken;
+        }
+        Ok(())
+    }
+
+    /// The items in the order they were added, letting go of each block as
+    /// soon as it has been read.
+    pub(crate) fn into_items(self) -> impl Iterator<Item = T> {
+        let (blocks, last) = (self.blocks.len(), self.last);
+        self.blocks
+            .into_iter()
+            .enumerate()
+            .flat_map(move |(index, block)| {
+                let len = if index + 1 == blocks { last } else { block.len() };
+                (0..len).map(move |at| block[at])
+            })
+    }
+}
+
 const SLOTS: usize = 8;
 /// How full a table may get before it grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -562,44 +630,21 @@ pub(crate) struct CompactTable {
 /// The slots of a table to be built, in no order.
 #[derive(Default)]
 pub(crate) struct TableSlots {
-    /// Blocks of the same size, so that adding slots never moves any.
-    blocks: Vec<Vec<u64>>,
-    len: usize,
+    slots: Blocks<u64>,
     /// Counts that do not fit in a slot, by remainder.
     overflow: Vec<(u64, u64)>,
 }
 
 impl TableSlots {
-    const BLOCK: usize = 8 * 1024;
-
     /// Add keys that have not been added yet, whose remainders are the low
     /// bits of `keys`, with their counts.
-    pub(crate) fn extend(
-        &mut self,
-        layout: Layout,
-        mut keys: &[u64],
-        mut counts: &[u64],
-    ) -> Result<(), Error> {
+    pub(crate) fn extend(&mut self, layout: Layout, keys: &[u64], counts: &[u64]) -> Result<(), Error> {
         let (marker, mask) = (layout.count_marker(), layout.remainder_mask());
-        self.len += keys.len();
-        while !keys.is_empty() {
-            if self.blocks.last().is_none_or(|block| block.len() == Self::BLOCK) {
-                let mut block = Vec::new();
-                block
-                    .try_reserve_exact(Self::BLOCK)
-                    .map_err(|_| Error::ReserveFailed)?;
-                self.blocks.push(block);
-            }
-            let block = self.blocks.last_mut().expect("one was just added");
-            let taken = keys.len().min(Self::BLOCK - block.len());
-            let (some_keys, some_counts) = (&keys[..taken], &counts[..taken]);
-            let pairs = || some_keys.iter().map(|&key| key & mask).zip(some_counts);
-            let slot = |(remainder, &count)| (remainder << layout.count_bits) | marker.min(count);
-            block.extend(pairs().map(slot));
-            let large = pairs().filter(|&(_, &count)| count >= marker);
-            self.overflow.extend(large.map(|(remainder, &count)| (remainder, count)));
-            (keys, counts) = (&keys[taken..], &counts[taken..]);
-        }
+        let pairs = || keys.iter().map(|&key| key & mask).zip(counts);
+        let slot = |(remainder, &count)| (remainder << layout.count_bits) | marker.min(count);
+        self.slots.extend(pairs().map(slot))?;
+        let large = pairs().filter(|&(_, &count)| count >= marker);
+        self.overflow.extend(large.map(|(remainder, &count)| (remainder, count)));
         Ok(())
     }
 
@@ -610,11 +655,12 @@ impl TableSlots {
         index: usize,
         partitions: usize,
     ) -> Result<CompactTable, Error> {
+        let len = self.slots.len();
         let mut table = CompactTable::staggered(layout, index, partitions);
-        table.try_reserve(self.len)?;
+        table.try_reserve(len)?;
         let filled = CompactTable::filled(table.buckets.len())?;
-        table.place(self.blocks.into_iter().flatten(), filled);
-        table.len = self.len;
+        table.place(self.slots.into_items(), filled);
+        table.len = len;
         table.overflow.extend(self.overflow);
         Ok(table)
     }
@@ -1501,6 +1547,23 @@ mod tests {
             let actual: HashMap<_, _> = counts.entries().collect();
             assert_eq!(actual, expected, "k={k}");
         }
+    }
+
+    #[test]
+    fn blocks_give_back_items_in_order_across_block_sizes() {
+        // Twelve bytes: no block size is a multiple of it.
+        let item = |at: u32| [at, at.wrapping_mul(7), !at];
+        for chunks in [&[1_usize][..], &[0, 341, 1, 342, 5000], &[7; 400], &[70_000, 3]] {
+            let mut blocks = Blocks::default();
+            let mut next = 0;
+            for &chunk in chunks {
+                blocks.extend((next..next + chunk as u32).map(item)).unwrap();
+                next += chunk as u32;
+                assert_eq!(blocks.len(), next as usize);
+            }
+            assert!(blocks.into_items().eq((0..next).map(item)), "{chunks:?}");
+        }
+        assert_eq!(Blocks::<u64>::default().into_items().count(), 0);
     }
 
     #[test]

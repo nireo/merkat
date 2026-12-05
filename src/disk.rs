@@ -1295,6 +1295,12 @@ impl DiskCounts {
         Ok(PackedCounts::from_tables(mixer, layout, tables))
     }
 
+    /// Count every bin into wide tables in memory (33 <= k <= 256), as
+    /// [`Self::into_packed`] does for shorter k-mers.
+    pub(crate) fn into_wide(self) -> Result<crate::WideCounts, Error> {
+        long::into_wide(self)
+    }
+
     /// Bytes currently held in RAM by one bin's in-memory blocks.
     fn bin_bytes(bin: &Bin) -> u64 {
         let held: usize = bin.held.iter().map(Block::capacity).sum();

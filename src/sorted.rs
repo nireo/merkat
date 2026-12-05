@@ -632,7 +632,7 @@ impl Drop for Admitted<'_> {
 
 /// Group `items` by `buckets` into `grouped`, leaving bucket `b` at
 /// `grouped[starts[b]..starts[b + 1]]`.
-fn scatter_by_bucket<T: Copy + Default>(
+fn scatter_by_bucket<T: Copy>(
     buckets: &[u32],
     items: &[T],
     num_buckets: usize,
@@ -649,7 +649,10 @@ fn scatter_by_bucket<T: Copy + Default>(
         start += std::mem::replace(next, start);
     }
     grouped.clear();
-    grouped.resize(items.len(), T::default());
+    // Every place is written below; the first item only fills them until then.
+    if let Some(&first) = items.first() {
+        grouped.resize(items.len(), first);
+    }
     for (&bucket, &item) in buckets.iter().zip(items) {
         // Entry `bucket + 1` holds the bucket's start until its items are
         // placed, and its end (the next bucket's start) after.
@@ -1010,7 +1013,7 @@ mod tests {
                 value => b"ACGTacgt"[(value % 8) as usize],
             })
             .collect();
-        for k in [1, 5, 31, 32, 33, 64, 65, 97, 128, 129] {
+        for k in [1, 5, 31, 32, 33, 64, 65, 97, 128, 129, 161, 200, 225, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 // Sorting consumes a counter: one of each kind per output.
                 let counter = |parallel: bool| {

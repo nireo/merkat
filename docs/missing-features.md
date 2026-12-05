@@ -15,7 +15,7 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 5 | Limited memory for k > 32 | P1 | k ≤ 256 | **done** (k ≤ 256) |
 | 6 | KMC and KFF files | P1 | yes | **done** |
 | 7 | Packages and binaries | P1 | yes | build from source |
-| 8 | Python and R up to date | P1 | Python, compiled by hand | KMC, KFF and defaults done; k > 32 in memory slow |
+| 8 | Python and R up to date | P1 | Python, compiled by hand | **done** |
 | 9 | Read filtering | P2 | yes | no |
 | 10 | BAM input | P2 | yes | no |
 | 11 | Command-line gaps | P2 | yes | **mostly done** |
@@ -179,8 +179,17 @@ Breaking it again is fine: older versions are no longer read either.
   `convert` (`merkat_convert`) converts between all three, with limits on
   counts. They take the time of the command line and write the same bytes:
   31-mers of 10 million C. elegans reads into KMC in 1.7 s and KFF in 1.2 s,
-  their database to KFF in 0.6 s.
-- **Left:** in-memory counting of k > 32.
+  their database to KFF in 0.6 s. Counting in memory goes through the bins of
+  `count` for k up to 256, into compact tables of 10 to 64 bytes a k-mer, each
+  built at once at its final size; the k-mers waiting for their table are kept
+  in mapped blocks, which go back to the system as the tables are built. On
+  all 10 cores, `count_files` of the 1.6 million 300-base reads takes 1.1 s
+  and 4.0 GB for 129-mers (was 120 s and 11.9 GB) and 1.1 s and 5.0 GB for
+  200-mers (was 95 s and 15.4 GB); of the 10 million C. elegans reads, 1.3 s
+  and 2.1 GB for 41-mers (was 2.0 s and 3.4 GB), and 0.8 s and 1.5 GB for
+  31-mers (was 0.9 s and 2.6 GB).
+- **Left:** the bins cost a few milliseconds however small the input: 6 ms for
+  1,000 reads, where the tables took 1 ms for k > 32 (k <= 32 always took 7).
 
 ## P2: expected
 
@@ -265,8 +274,7 @@ README).
 2. Lookups (4) and set operations (3): done.
 3. KFF and KMC files (6): done.
 4. Limited memory for k > 32 (5): done.
-5. Python and R up to date (8): every core by default, KMC and KFF, and
-   in-memory counting of k > 32 as fast as `count`.
+5. Python and R up to date (8): done.
 6. Packages (7), so that nothing needs compiling.
 7. The count matrix (13): what KMC lacks, and little more than `ops`.
 8. Read filtering (9), `merkat profile` (12) and the other command-line gaps

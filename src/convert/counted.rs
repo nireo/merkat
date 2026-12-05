@@ -9,7 +9,7 @@ use super::words::{self, words_of};
 use super::{About, Chunk, Convert, Format, Source};
 use crate::sorted::poisoned;
 use crate::table::{CompactTable, Mixer};
-use crate::table_wide::{CompactTableWide, HighKey, LayoutWide};
+use crate::table_wide::{CompactTableWide, HighKey, LayoutWide, unmix_lo};
 use crate::{Counter, Counts, dispatch_wide};
 
 /// Tables, each taken when it is read.
@@ -36,7 +36,7 @@ enum Tables {
     Bytes(Slots<HashMap<Vec<u8>, u64, foldhash::fast::RandomState>>),
 }
 
-/// Tables of keys of 33 to 128 bases, of any width.
+/// Tables of keys of 33 to 256 bases, of any width.
 trait WideTables: Send + Sync {
     fn len(&self) -> usize;
 
@@ -55,10 +55,11 @@ impl<H: HighKey> WideTables for Wide<H> {
     }
 
     fn read(&self, k: usize, index: usize, chunk: &mut Chunk) -> io::Result<()> {
+        debug_assert!(H::holds(k));
         let table = take(&self.tables, index)?;
         let base = (index as u64) << self.layout.l_rem_bits;
         for (remainder, hi, count) in table.iter() {
-            words::push_wide(k, base | remainder, &hi.to_extra(), &mut chunk.keys);
+            hi.push_words(unmix_lo(hi, base | remainder), &mut chunk.keys);
             chunk.counts.push(count);
         }
         Ok(())

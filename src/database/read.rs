@@ -425,6 +425,26 @@ impl Counter {
         while let Some((key, count)) = reader.next_entry()? {
             let inserted = match &mut counter.counts {
                 Counts::Packed(counts) => counts.insert_new(reader.packed_key(), count),
+                Counts::Wide(counts) if header.keys() == Keys::Whole => {
+                    fn insert_whole<H: HighKey>(
+                        counts: &mut PackedCountsWide<H>,
+                        key: &[u8],
+                        count: u64,
+                    ) -> Result<bool, crate::Error> {
+                        // The bytes of the key are those of its words, the
+                        // lowest first.
+                        let mut words = [0; 8];
+                        for (word, bytes) in words.iter_mut().zip(key.chunks(8)) {
+                            let mut le = [0; 8];
+                            le[..bytes.len()].copy_from_slice(bytes);
+                            *word = u64::from_le_bytes(le);
+                        }
+                        let (hi, lo) = H::of_words(&words);
+                        counts.insert_new(hi, lo, count)
+                    }
+                    let key = reader.extra();
+                    dispatch_wide!(counts, c => insert_whole(c, key, count))
+                }
                 Counts::Wide(counts) => {
                     fn insert_wide<H: HighKey>(
                         counts: &mut PackedCountsWide<H>,

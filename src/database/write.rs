@@ -608,6 +608,14 @@ impl Counter {
                     write_packed(counts, bin, filter, sections, tally, output)
                 },
             ),
+            Counts::Wide(counts) if header.keys() == Keys::Whole => {
+                let mut tally = tallies.take();
+                let keys = dispatch_wide!(counts, c => hashed_wide_keys(c, self.k, filter, &mut tally));
+                tallies.put(tally);
+                self.write_bins(header, 1, &mut writer, &tallies, |bin, sections, _, output| {
+                    write_whole(&keys, bin, &header, sections, output)
+                })
+            }
             Counts::Wide(counts) => dispatch_wide!(counts, c => {
                 let partitions = c.tables().len();
                 self.write_bins(header, partitions, &mut writer, &tallies, |bin, sections, tally, output| {
@@ -772,6 +780,30 @@ fn hashed_keys(
         if filter.matches(count) {
             let mut packed = Vec::with_capacity(key.len().div_ceil(4));
             pack_bases(key, &mut packed);
+            keys.push((hash_whole(&packed), packed, count));
+        }
+    }
+    keys.sort_unstable();
+    keys
+}
+
+/// [`hashed_keys`] of keys of 129 to 256 bases in wide tables: their bytes are
+/// those of their words, the lowest first, as many as the bases take.
+fn hashed_wide_keys<H: HighKey>(
+    counts: &PackedCountsWide<H>,
+    k: usize,
+    filter: CountFilter,
+    tally: &mut Tally,
+) -> Vec<(u64, Vec<u8>, u64)> {
+    let mut keys = Vec::new();
+    let mut words = Vec::with_capacity(8);
+    for ((hi, lo), count) in counts.entries() {
+        tally.add(count, 1);
+        if filter.matches(count) {
+            words.clear();
+            hi.push_words(lo, &mut words);
+            let mut packed: Vec<u8> = words.iter().rev().flat_map(|word| word.to_le_bytes()).collect();
+            packed.truncate(k.div_ceil(4));
             keys.push((hash_whole(&packed), packed, count));
         }
     }

@@ -600,7 +600,7 @@ fn values_that_are_not_spread_evenly_are_refused_or_written_right() {
 
 #[test]
 fn preserves_full_width_keys_and_maximum_counts() {
-    for k in [1, 31, 32, 33, 40, 48, 63, 64, 65, 96, 97, 128, 129] {
+    for k in [1, 31, 32, 33, 40, 48, 63, 64, 65, 96, 97, 128, 129, 160, 192, 224, 256, 257] {
         let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
         counter.add_record(&vec![b'T'; k]).unwrap();
         counter.counts.set_counts(u64::MAX);

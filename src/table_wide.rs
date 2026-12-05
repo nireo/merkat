@@ -1,4 +1,4 @@
-//! Compact exact count tables for wide packed k-mers (33 <= k <= 128).
+//! Compact exact count tables for wide packed k-mers (33 <= k <= 256).
 //!
 //! A wide key is split into its low 64 bits (`lo: u64`) and its remaining
 //! `2k - 64` high bits (`hi: H`), sized tightly to `k`:
@@ -8,6 +8,8 @@
 //! - `k = 49..=64`: `H = u64` (16 bytes/slot, 128-byte buckets)
 //! - `k = 65..=96`: `H = [u64; 2]` (24 bytes/slot, 192-byte buckets)
 //! - `k = 97..=128`: `H = [u64; 3]` (32 bytes/slot, 256-byte buckets)
+//! - `k = 129..=256`: `H = [u64; 4]` to `[u64; 7]`, a word for every 32
+//!   bases (40 to 64 bytes/slot)
 //!
 //! `hi` is kept verbatim while `lo` passes through a bijective 64-bit mixer
 //! keyed by a fast fold of `hi`:
@@ -28,8 +30,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 use crate::table::{
-    Buckets, C1, C1_INVERSE, C2, C2_INVERSE, Load, MASK_BITS, Overflow, SEED, bucket_masks_8,
-    prefetch,
+    Blocks, Buckets, C1, C1_INVERSE, C2, C2_INVERSE, Load, MASK_BITS, Overflow, SEED,
+    bucket_masks_8, prefetch,
 };
 use crate::{Error, decode_packed32};
 
@@ -92,11 +94,19 @@ fn extra_of(words: [u64; 3]) -> [u8; MAX_EXTRA] {
     bytes
 }
 
-/// High-bit storage for a wide k-mer (`33 <= k <= 128`).
-pub(crate) trait HighKey: Copy + Eq + Hash + Default + Send + Sync + 'static {
+/// High-bit storage for a wide k-mer (`33 <= k <= 256`).
+pub(crate) trait HighKey: Copy + Eq + Hash + Send + Sync + 'static {
+    /// All bits zero.
+    #[cfg(test)]
+    const ZERO: Self;
     /// Fold all bits into 64 bits for mixing with `lo`.
     fn fold(self) -> u64;
-    /// Its bytes, the least significant first, and zeros.
+    /// The high part and `lo` of a key of these words, the lowest first.
+    fn of_words(words: &[u64]) -> (Self, u64);
+    /// Push the words of `(self, lo)`, the highest first.
+    fn push_words(self, lo: u64, words: &mut Vec<u64>);
+    /// Its bytes, the least significant first, and zeros. Keys of more than
+    /// 128 bases have more than these, and databases hold them whole.
     fn to_extra(self) -> [u8; MAX_EXTRA];
     /// What [`Self::to_extra`] made the bytes of, of which the first are given,
     /// and the others zero.
@@ -128,8 +138,18 @@ pub(crate) trait HighKey: Copy + Eq + Hash + Default + Send + Sync + 'static {
 /// more than that, and `k` bytes are writable.
 #[inline(always)]
 pub(crate) unsafe fn write_words<const WORDS: usize>(at: *mut u8, k: usize, words: [u64; WORDS]) {
-    let first = k - 32 * (WORDS - 1);
-    debug_assert!(WORDS > 1 && (1..=32).contains(&first));
+    // SAFETY: guaranteed by the caller.
+    unsafe { write_word_slice(at, k, &words) }
+}
+
+/// [`write_words`] of a slice of words, the highest first.
+///
+/// # Safety
+/// As for [`write_words`].
+#[inline(always)]
+pub(crate) unsafe fn write_word_slice(at: *mut u8, k: usize, words: &[u64]) {
+    let first = k - 32 * (words.len() - 1);
+    debug_assert!(words.len() > 1 && (1..=32).contains(&first));
     for (index, &word) in words.iter().enumerate() {
         let (start, bases) = match index {
             0 => (0, first),
@@ -149,9 +169,22 @@ pub(crate) unsafe fn write_words<const WORDS: usize>(at: *mut u8, k: usize, word
 macro_rules! impl_scalar_high_key {
     ($ty:ty, $buf_len:expr) => {
         impl HighKey for $ty {
+            #[cfg(test)]
+            const ZERO: Self = 0;
+
             #[inline(always)]
             fn fold(self) -> u64 {
                 u64::from(self).wrapping_mul(C1)
+            }
+
+            #[inline(always)]
+            fn of_words(words: &[u64]) -> (Self, u64) {
+                (words[1] as Self, words[0])
+            }
+
+            #[inline(always)]
+            fn push_words(self, lo: u64, words: &mut Vec<u64>) {
+                words.extend_from_slice(&[u64::from(self), lo]);
             }
 
             #[inline(always)]
@@ -195,83 +228,87 @@ impl_scalar_high_key!(u16, 10);
 impl_scalar_high_key!(u32, 12);
 impl_scalar_high_key!(u64, 16);
 
-impl HighKey for [u64; 2] {
+/// What the words of the high part of a key are multiplied by before they are
+/// folded together, one odd number for each.
+const FOLDS: [u64; 7] = [
+    C1,
+    C2,
+    M3,
+    0xd6e8_feb8_6659_fd93,
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+];
+
+/// The high part of a key of `32 N + 1` to `32 N + 32` bases, the lowest word
+/// first: `self[N - 1]` holds the highest `2k - 64 N` bits.
+impl<const N: usize> HighKey for [u64; N] {
+    #[cfg(test)]
+    const ZERO: Self = [0; N];
+
     #[inline(always)]
     fn fold(self) -> u64 {
-        self[0].wrapping_mul(C1) ^ self[1].wrapping_mul(C2)
+        const { assert!(N >= 2 && N <= FOLDS.len()) };
+        self.iter()
+            .zip(FOLDS)
+            .fold(0, |folded, (&word, fold)| folded ^ word.wrapping_mul(fold))
+    }
+
+    #[inline(always)]
+    fn of_words(words: &[u64]) -> (Self, u64) {
+        (std::array::from_fn(|index| words[index + 1]), words[0])
+    }
+
+    #[inline(always)]
+    fn push_words(self, lo: u64, words: &mut Vec<u64>) {
+        words.extend(self.iter().rev());
+        words.push(lo);
     }
 
     #[inline(always)]
     fn to_extra(self) -> [u8; MAX_EXTRA] {
-        extra_of([self[0], self[1], 0])
+        assert!(N <= 3, "keys of more than 128 bases have no extra bytes");
+        let mut words = [0; 3];
+        words[..N.min(3)].copy_from_slice(&self[..N.min(3)]);
+        extra_of(words)
     }
 
     #[inline(always)]
     fn from_extra(extra: &[u8]) -> Self {
-        let mut bytes = [0; 16];
+        assert!(N <= 3, "keys of more than 128 bases have no extra bytes");
+        let mut bytes = [0; MAX_EXTRA];
         bytes[..extra.len()].copy_from_slice(extra);
         std::array::from_fn(|word| u64::from_le_bytes(bytes.as_chunks::<8>().0[word]))
     }
 
     #[inline(always)]
     fn holds(k: usize) -> bool {
-        (65..=96).contains(&k)
+        (32 * N + 1..=32 * N + 32).contains(&k)
     }
 
     #[inline(always)]
     unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8) {
+        let mut words = [0; 8];
+        for (word, &high) in words.iter_mut().zip(self.iter().rev()) {
+            *word = high;
+        }
+        words[N] = lo;
         // SAFETY: guaranteed by the caller.
-        unsafe { write_words(at, k, [self[1], self[0], lo]) }
+        unsafe { write_word_slice(at, k, &words[..=N]) }
     }
 
     #[inline(always)]
     fn top_bits(self, _lo: u64, k: usize, bucket_bits: u32) -> usize {
-        extract_top_bits(self[1], self[0], (2 * k - 128) as u32, bucket_bits)
+        let rem = (2 * k - 64 * N) as u32;
+        extract_top_bits(self[N - 1], self[N - 2], rem, bucket_bits)
     }
 
     #[inline(always)]
     fn cmp_key(self, lo: u64, other_hi: Self, other_lo: u64) -> Ordering {
-        (self[1], self[0], lo).cmp(&(other_hi[1], other_hi[0], other_lo))
-    }
-}
-
-impl HighKey for [u64; 3] {
-    #[inline(always)]
-    fn fold(self) -> u64 {
-        self[0].wrapping_mul(C1) ^ self[1].wrapping_mul(C2) ^ self[2].wrapping_mul(M3)
-    }
-
-    #[inline(always)]
-    fn to_extra(self) -> [u8; MAX_EXTRA] {
-        extra_of(self)
-    }
-
-    #[inline(always)]
-    fn from_extra(extra: &[u8]) -> Self {
-        let mut bytes = [0; 24];
-        bytes[..extra.len()].copy_from_slice(extra);
-        std::array::from_fn(|word| u64::from_le_bytes(bytes.as_chunks::<8>().0[word]))
-    }
-
-    #[inline(always)]
-    fn holds(k: usize) -> bool {
-        (97..=128).contains(&k)
-    }
-
-    #[inline(always)]
-    unsafe fn write_dna(self, lo: u64, k: usize, at: *mut u8) {
-        // SAFETY: guaranteed by the caller.
-        unsafe { write_words(at, k, [self[2], self[1], self[0], lo]) }
-    }
-
-    #[inline(always)]
-    fn top_bits(self, _lo: u64, k: usize, bucket_bits: u32) -> usize {
-        extract_top_bits(self[2], self[1], (2 * k - 192) as u32, bucket_bits)
-    }
-
-    #[inline(always)]
-    fn cmp_key(self, lo: u64, other_hi: Self, other_lo: u64) -> Ordering {
-        (self[2], self[1], self[0], lo).cmp(&(other_hi[2], other_hi[1], other_hi[0], other_lo))
+        self.iter()
+            .rev()
+            .cmp(other_hi.iter().rev())
+            .then(lo.cmp(&other_lo))
     }
 }
 
@@ -326,49 +363,15 @@ const _: () = assert!(std::mem::size_of::<BucketWide<u32>>() == 96);
 const _: () = assert!(std::mem::size_of::<BucketWide<u64>>() == 128);
 const _: () = assert!(std::mem::size_of::<BucketWide<[u64; 2]>>() == 192);
 const _: () = assert!(std::mem::size_of::<BucketWide<[u64; 3]>>() == 256);
+const _: () = assert!(std::mem::size_of::<BucketWide<[u64; 7]>>() == 512);
 
 #[cfg(test)]
 impl<H: HighKey> BucketWide<H> {
     fn empty() -> Self {
         Self {
             l: [0; SLOTS],
-            h: [H::default(); SLOTS],
+            h: [H::ZERO; SLOTS],
         }
-    }
-}
-
-/// Packed queued update entry: zero alignment padding (`8 + size_of::<H>()`
-/// bytes) so workers push into one `Vec` per group instead of two.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub(crate) struct QueuedEntry<H: HighKey> {
-    l: u64,
-    h: H,
-}
-
-impl<H: HighKey> Default for QueuedEntry<H> {
-    fn default() -> Self {
-        Self {
-            l: 0,
-            h: H::default(),
-        }
-    }
-}
-
-impl<H: HighKey> QueuedEntry<H> {
-    #[inline(always)]
-    pub(crate) fn new(l: u64, h: H) -> Self {
-        Self { l, h }
-    }
-
-    #[inline(always)]
-    pub(crate) fn l(self) -> u64 {
-        self.l
-    }
-
-    #[inline(always)]
-    pub(crate) fn h(self) -> H {
-        self.h
     }
 }
 
@@ -424,25 +427,9 @@ impl<H: HighKey> CompactTableWide<H> {
         self.grow_at
     }
 
-    pub(crate) fn buckets(&self) -> usize {
-        self.buckets.len()
-    }
-
     #[inline(always)]
     fn home(&self, l_key: u64) -> usize {
         ((u128::from(l_key) * self.buckets.len() as u128) >> 64) as usize
-    }
-
-    pub(crate) fn warm(&self, updates: usize) {
-        const WARM_BYTES: usize = 32 * 1024;
-        let warm_buckets = WARM_BYTES / std::mem::size_of::<BucketWide<H>>();
-        if self.buckets.len() >= warm_buckets && updates >= self.buckets.len() / 4 {
-            let touched = self
-                .buckets
-                .iter()
-                .fold(0_u64, |sum, bucket| sum.wrapping_add(bucket.l[0]));
-            std::hint::black_box(touched);
-        }
     }
 
     #[inline(always)]
@@ -623,82 +610,6 @@ impl<H: HighKey> CompactTableWide<H> {
         self.add_large(l_rem, h, index, found, delta, overflow)
     }
 
-    /// Burst-update a cache-resident table with packed `QueuedEntry<H>` entries.
-    #[inline(always)]
-    pub(crate) fn add_entries(
-        &mut self,
-        entries: &[QueuedEntry<H>],
-        delta_shift: u32,
-    ) -> Result<(), Error> {
-        let layout = self.layout;
-        let pbits = layout.partition_bits;
-        let marker = layout.count_marker();
-        let l_key_mask = layout.l_key_mask();
-        let mut index = 0;
-        'run: while index < entries.len() {
-            if self.len >= self.grow_at {
-                self.grow()?;
-            }
-            let room = self.grow_at - self.len;
-            let mut added = 0;
-            let (buckets, count) = (self.buckets.as_mut_ptr(), self.buckets.len());
-            let home = |l_key: u64| ((u128::from(l_key) * count as u128) >> 64) as usize;
-            while index < entries.len() && added < room {
-                if let Some(&ahead) = entries.get(index + AHEAD) {
-                    prefetch_bucket(buckets.wrapping_add(home(ahead.l() << pbits)));
-                }
-                let entry = entries[index];
-                index += 1;
-                let l_entry = entry.l();
-                let h = entry.h();
-                let l_key = l_entry << pbits;
-                let delta = l_entry >> delta_shift;
-                let mut bucket = home(l_key);
-                loop {
-                    // SAFETY: `bucket < count`, and the load factor guarantees an empty slot.
-                    let slots = unsafe { &mut *buckets.add(bucket) };
-                    let (matches, empty) = bucket_masks_8(&slots.l, l_key, l_key_mask);
-                    let matches = matches & !empty;
-                    let found = matches != 0;
-                    let ends = if found { matches } else { empty };
-                    if ends != 0 {
-                        let at = (ends.trailing_zeros() / MASK_BITS) as usize;
-                        // SAFETY: mask encodes 8 slots only.
-                        let h_slot = unsafe { slots.h.get_unchecked_mut(at) };
-                        if !found || *h_slot == h {
-                            let l_slot = unsafe { slots.l.get_unchecked_mut(at) };
-                            if delta < marker - (*l_slot & marker) {
-                                *h_slot = h;
-                                *l_slot = (*l_slot | l_key) + delta;
-                                added += usize::from(!found);
-                                break;
-                            }
-                            self.len += added;
-                            self.add_large(
-                                l_key >> pbits,
-                                h,
-                                bucket * SLOTS + at,
-                                found,
-                                delta,
-                                Overflow::Reject,
-                            )?;
-                            continue 'run;
-                        }
-                        self.len += added;
-                        self.add(l_key >> pbits, h, delta, Overflow::Reject)?;
-                        continue 'run;
-                    }
-                    bucket += 1;
-                    if bucket == count {
-                        bucket = 0;
-                    }
-                }
-            }
-            self.len += added;
-        }
-        Ok(())
-    }
-
     #[cold]
     #[inline(never)]
     fn add_large(
@@ -866,6 +777,71 @@ impl<H: HighKey> Iterator for EntriesWide<'_, H> {
     }
 }
 
+/// A key of a table yet to be built, as its slot is going to hold it: its
+/// `l_rem` above its count, or a marker if the count is held apart.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct Slot<H: HighKey> {
+    l: u64,
+    h: H,
+}
+
+/// The keys of a table that is yet to be built, which have not been added to
+/// it, with their counts.
+pub(crate) struct WideSlots<H: HighKey> {
+    slots: Blocks<Slot<H>>,
+    /// Counts that do not fit in a slot, with their keys.
+    overflow: Vec<(u64, H, u64)>,
+}
+
+impl<H: HighKey> Default for WideSlots<H> {
+    fn default() -> Self {
+        Self {
+            slots: Blocks::default(),
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl<H: HighKey> WideSlots<H> {
+    /// Add keys, as the `l_rem` of their table and their high part, with
+    /// their counts.
+    pub(crate) fn extend(&mut self, layout: LayoutWide, entries: &[(u64, H, u64)]) -> Result<(), Error> {
+        let (marker, count_bits) = (layout.count_marker(), layout.count_bits());
+        self.slots.extend(entries.iter().map(|&(l_rem, h, count)| Slot {
+            l: (l_rem << count_bits) | marker.min(count),
+            h,
+        }))?;
+        let large = entries.iter().filter(|&&(_, _, count)| count >= marker);
+        self.overflow.extend(large);
+        Ok(())
+    }
+
+    /// The table for partition `index` of `partitions` that holds them, of
+    /// exactly their number, letting go of the slots as they are added.
+    pub(crate) fn build(
+        self,
+        layout: LayoutWide,
+        load: Load,
+        index: usize,
+        partitions: usize,
+    ) -> Result<CompactTableWide<H>, Error> {
+        let (marker, count_bits) = (layout.count_marker(), layout.count_bits());
+        let mut table = CompactTableWide::staggered(layout, load, index, partitions);
+        table.try_reserve(self.slots.len())?;
+        for slot in self.slots.into_items() {
+            let (l, h) = (slot.l, slot.h);
+            if l & marker != marker {
+                table.add(l >> count_bits, h, l & marker, Overflow::Reject)?;
+            }
+        }
+        for (l_rem, h, count) in self.overflow {
+            table.add(l_rem, h, count, Overflow::Reject)?;
+        }
+        Ok(table)
+    }
+}
+
 /// Single-vector entry for `OrderedAdderWide`: one bounds check and push per k-mer.
 #[derive(Clone, Copy)]
 struct PendingEntry<H: HighKey> {
@@ -874,7 +850,7 @@ struct PendingEntry<H: HighKey> {
     d: u32,
 }
 
-/// A complete partitioned counter for wide packed keys (`33 <= k <= 128`).
+/// A complete partitioned counter for wide packed keys (`33 <= k <= 256`).
 pub(crate) struct PackedCountsWide<H: HighKey> {
     layout: LayoutWide,
     tables: Vec<CompactTableWide<H>>,

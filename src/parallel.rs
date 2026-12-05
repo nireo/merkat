@@ -1,26 +1,18 @@
 //! Counting on several threads. Batches of sequence go to workers, which split
-//! them into bins for k <= 32 (see `crate::disk`), and for longer k buffer
-//! updates to exclusively owned key partitions: partition locks are acquired
-//! once per batch, never once per k-mer, and updates to large tables are queued
-//! and applied one cache-sized table at a time.
+//! them into bins for k <= 256 (see `crate::disk`), counted into tables when
+//! the input has ended, and for longer k buffer updates to exclusively owned
+//! byte-string maps: partition locks are acquired once per batch, never once
+//! per k-mer.
 
 use crossbeam_channel as channel;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::disk::{BinBuffers, Bins};
-use crate::table::{Load, Overflow};
-use crate::table_wide::{
-    BucketWide, CompactTableWide, HighKey, LayoutWide, PackedCountsWide, QueuedEntry, mix_lo,
-};
-use crate::{
-    ByteCounts, Counter, Counts, Error, StrandMode, WideCounts, add_delta, visit_bytes,
-    visit_packed128, visit_packed192, visit_packed256,
-};
+use crate::{ByteCounts, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
 
 const BATCH_BASES: usize = 1024 * 1024;
 const INITIAL_BATCH_BASES: usize = 64 * 1024;
@@ -54,472 +46,6 @@ impl Batch {
 // Keep unrelated partition locks off the same cache line.
 #[repr(align(128))]
 struct Shard<T>(Mutex<T>);
-
-/// Partition bits for parallel counting of wide keys: this many top bits of a
-/// mixed key select its table. With thousands of tables, each one stays small
-/// enough to sit in a core's cache while a burst of updates is applied to it.
-/// Partition bits also leave count bits in each slot (see `crate::table`).
-const PARTITION_BITS: u32 = 13;
-/// Of the partition bits, how many select a group. A group is the unit of
-/// buffering and locking: workers scatter updates into one local buffer per
-/// group, and one worker at a time applies a group's queued updates.
-const GROUP_BITS: u32 = 6;
-/// A group's queue is applied once it holds one update per table bucket
-/// (cache line): every table of the group is then read into cache once per
-/// visit and receives enough updates to pay for that. Queued updates then
-/// take an eighth of the tables' memory. These bounds apply to that threshold,
-/// in updates and bytes: the lower one keeps small tables from being visited
-/// for a handful of updates, the upper one caps a group's queue.
-// Two updates per bucket took 8% less time on uncompressed reads for 12% more
-// memory, but no less on gzip input, where decompression sets the pace.
-// Tests shrink the thresholds so that small inputs reach every path.
-const MIN_PENDING: usize = if cfg!(test) { 64 } else { 4 * 1024 };
-const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
-/// A group whose tables total at most this many bytes is updated directly
-/// from each worker's buffer: all groups together then fit in cache, and
-/// queueing and splitting their updates would only add work.
-const DIRECT_BYTES: usize = 512 * 1024;
-/// Prefetch this far ahead within a run of updates.
-const AHEAD: usize = 16;
-/// A worker that finds a group busy leaves its updates queued, unless the
-/// queue has grown to this many thresholds (and at least `MIN_BACKLOG`
-/// updates, 2 MiB); then it waits for the group.
-const BACKLOG: usize = 4;
-const MIN_BACKLOG: usize = if cfg!(test) { 256 } else { 256 * 1024 };
-
-/// One group of compact tables and the updates queued for them.
-// Keep unrelated groups' locks off the same cache line.
-#[repr(align(128))]
-struct Group<H: HighKey> {
-    /// Queued updates in arrival order. Held only to append a buffer or to
-    /// take the whole queue.
-    pending: Mutex<Vec<QueuedEntry<H>>>,
-    /// The group's tables, in sub-partition order. Whoever holds this lock
-    /// applies queued updates.
-    tables: Mutex<Vec<CompactTableWide<H>>>,
-    /// Queue length at which applying is worthwhile; follows the table sizes.
-    threshold: AtomicUsize,
-}
-
-/// Worker-local buffers of updates.
-struct GroupUpdates<E> {
-    /// Updates not yet queued, one buffer per group.
-    local: Vec<Vec<E>>,
-    /// A group's queue while this worker applies it.
-    input: Vec<E>,
-    /// The same updates grouped by table.
-    split: Vec<E>,
-    /// Where each table's updates end (then, while scattering, the cursors).
-    ends: Vec<usize>,
-    /// Small groups found busy during a pass, to revisit at its end.
-    busy: Vec<usize>,
-}
-
-impl<E> Default for GroupUpdates<E> {
-    fn default() -> Self {
-        Self {
-            local: Vec::new(),
-            input: Vec::new(),
-            split: Vec::new(),
-            ends: Vec::new(),
-            busy: Vec::new(),
-        }
-    }
-}
-
-impl<E> GroupUpdates<E> {
-    fn for_groups(groups: usize) -> Self {
-        Self {
-            local: (0..groups).map(|_| Vec::new()).collect(),
-            ..Self::default()
-        }
-    }
-}
-
-/// Shared compact tables for wide packed keys (`33 <= k <= 128`); see `crate::table_wide`.
-struct PackedWideShared<H: HighKey> {
-    layout: LayoutWide,
-    /// Bits of `mixed_l` below its group index (`64 - GROUP_BITS = 58`).
-    entry_bits: u32,
-    groups: Vec<Group<H>>,
-}
-
-struct PackedWideUpdates<H: HighKey> {
-    group: GroupUpdates<QueuedEntry<H>>,
-    previous_l: u64,
-    previous_h: H,
-}
-
-/// The queue length at which a group with these tables is applied, or zero
-/// while the group is small enough to be updated directly.
-fn pending_threshold<H: HighKey>(tables: &[CompactTableWide<H>]) -> usize {
-    let direct = if cfg!(test) {
-        2
-    } else {
-        DIRECT_BYTES / std::mem::size_of::<BucketWide<H>>()
-    };
-    let buckets: usize = tables.iter().map(CompactTableWide::buckets).sum();
-    if buckets <= direct {
-        0
-    } else {
-        buckets.clamp(MIN_PENDING, MAX_PENDING_BYTES / std::mem::size_of::<QueuedEntry<H>>())
-    }
-}
-
-impl<H: HighKey> PackedWideShared<H> {
-    fn new(capacity: usize) -> Result<Self, Error> {
-        let counts = PackedCountsWide::<H>::with_capacity(PARTITION_BITS, capacity, Load::Dense)?;
-        let layout = counts.layout();
-        let partition_bits = layout.partition_bits;
-        let group_bits = GROUP_BITS.min(partition_bits);
-        let per_group = 1_usize << (partition_bits - group_bits);
-        let mut tables = counts.into_tables().into_iter();
-        let groups = (0..1_usize << group_bits)
-            .map(|_| {
-                let tables: Vec<_> = tables.by_ref().take(per_group).collect();
-                Group {
-                    pending: Mutex::new(Vec::new()),
-                    threshold: AtomicUsize::new(pending_threshold(&tables)),
-                    tables: Mutex::new(tables),
-                }
-            })
-            .collect();
-        Ok(Self {
-            layout,
-            entry_bits: 64 - group_bits,
-            groups,
-        })
-    }
-
-    fn updates(&self) -> PackedWideUpdates<H> {
-        PackedWideUpdates {
-            group: GroupUpdates::for_groups(self.groups.len()),
-            previous_l: 0,
-            previous_h: H::default(),
-        }
-    }
-
-    #[inline(always)]
-    fn push(&self, updates: &mut PackedWideUpdates<H>, hi: H, lo: u64) {
-        let l = mix_lo(hi, lo);
-        let entry_mask = u64::MAX >> (64 - self.entry_bits);
-        let entry_l = l & entry_mask;
-        let run = 1_u64 << self.entry_bits;
-        let repeated = l == updates.previous_l && hi == updates.previous_h;
-        updates.previous_l = l;
-        updates.previous_h = hi;
-        let buffer = &mut updates.group.local[(l >> self.entry_bits) as usize];
-        if repeated
-            && let Some(last) = buffer.last_mut()
-            && last.l() & entry_mask == entry_l
-            && last.h() == hi
-            && last.l() >> self.entry_bits < !entry_mask >> self.entry_bits
-        {
-            *last = QueuedEntry::new(last.l() + run, hi);
-            return;
-        }
-        buffer.push(QueuedEntry::new(run | entry_l, hi));
-    }
-
-    fn into_counts(self, threads: usize) -> Result<PackedCountsWide<H>, Error> {
-        let layout = self.layout;
-        Ok(PackedCountsWide::from_tables(
-            layout,
-            self.finish_tables(threads)?,
-        ))
-    }
-}
-
-impl<H: HighKey> PackedWideShared<H> {
-    /// Hand this worker's buffered updates to their groups.
-    ///
-    /// Different workers start at different groups. A small group that
-    /// another worker is updating is skipped and revisited after the others,
-    /// and a large one simply keeps the queued updates for that worker's next
-    /// visit, so no worker waits on a table unless a queue has grown far past
-    /// its threshold.
-    fn submit(&self, updates: &mut GroupUpdates<QueuedEntry<H>>, offset: usize) -> Result<(), Error> {
-        let len = self.groups.len();
-        let mask = len - 1;
-        updates.busy.clear();
-        for step in 0..len {
-            let index = (step + offset) & mask;
-            if !updates.local[index].is_empty() && !self.submit_group(index, updates, false)? {
-                updates.busy.push(index);
-            }
-        }
-        for position in 0..updates.busy.len() {
-            let index = updates.busy[position];
-            self.submit_group(index, updates, true)?;
-        }
-        Ok(())
-    }
-
-    /// Hand this worker's updates for group `index` to it: applied at once to
-    /// a small group, queued (and applied once enough have collected) for a
-    /// large one. A small group that is busy is left alone, returning `false`,
-    /// unless `queue_if_busy`.
-    fn submit_group(
-        &self,
-        index: usize,
-        updates: &mut GroupUpdates<QueuedEntry<H>>,
-        queue_if_busy: bool,
-    ) -> Result<bool, Error> {
-        let group = &self.groups[index];
-        let threshold = group.threshold.load(Ordering::Relaxed);
-        if threshold == 0 {
-            match group.tables.try_lock() {
-                Ok(mut tables) => {
-                    // First anything queued while the group was busy, then
-                    // this worker's updates straight from its buffer.
-                    self.apply_group(group, &mut tables, updates)?;
-                    self.add_direct(&mut tables, &updates.local[index])?;
-                    updates.local[index].clear();
-                    group
-                        .threshold
-                        .store(pending_threshold(&tables), Ordering::Relaxed);
-                    return Ok(true);
-                }
-                Err(std::sync::TryLockError::WouldBlock) if !queue_if_busy => return Ok(false),
-                Err(std::sync::TryLockError::WouldBlock) => {}
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::WorkerFailed),
-            }
-        }
-        // A small group that stays busy queues like a large one.
-        let threshold = threshold.max(MIN_PENDING);
-        let queued = {
-            let mut pending = group.pending.lock().map_err(|_| Error::WorkerFailed)?;
-            let needed = pending.len() + updates.local[index].len();
-            if needed > pending.capacity() {
-                // Size the queue for its threshold rather than doubling it.
-                let target = needed.max(threshold + threshold / 4);
-                let additional = target - pending.len();
-                pending.reserve_exact(additional);
-            }
-            pending.extend_from_slice(&updates.local[index]);
-            pending.len()
-        };
-        updates.local[index].clear();
-        if queued < threshold {
-            return Ok(true);
-        }
-        let mut tables = match group.tables.try_lock() {
-            Ok(tables) => tables,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                if queued < threshold.saturating_mul(BACKLOG).max(MIN_BACKLOG) {
-                    return Ok(true);
-                }
-                group.tables.lock().map_err(|_| Error::WorkerFailed)?
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::WorkerFailed),
-        };
-        self.apply_group(group, &mut tables, updates)?;
-        Ok(true)
-    }
-
-    /// Apply every update queued for `group` to its tables.
-    fn apply_group(
-        &self,
-        group: &Group<H>,
-        tables: &mut [CompactTableWide<H>],
-        updates: &mut GroupUpdates<QueuedEntry<H>>,
-    ) -> Result<(), Error> {
-        let GroupUpdates {
-            input, split, ends, ..
-        } = updates;
-        input.clear();
-        // Trade buffers: the queue keeps this worker's capacity for reuse.
-        std::mem::swap(
-            &mut *group.pending.lock().map_err(|_| Error::WorkerFailed)?,
-            input,
-        );
-        if input.is_empty() {
-            return Ok(());
-        }
-        self.add_split(tables, input, split, ends)?;
-        group
-            .threshold
-            .store(pending_threshold(tables), Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Apply whatever is still queued, on `threads` threads, and return all
-    /// tables in partition order.
-    fn finish_tables(self, threads: usize) -> Result<Vec<CompactTableWide<H>>, Error> {
-        let next = AtomicUsize::new(0);
-        thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.clamp(1, self.groups.len()))
-                .map(|_| {
-                    scope.spawn(|| -> Result<(), Error> {
-                        let mut updates = GroupUpdates::default();
-                        while let Some(group) =
-                            self.groups.get(next.fetch_add(1, Ordering::Relaxed))
-                        {
-                            let mut tables =
-                                group.tables.lock().map_err(|_| Error::WorkerFailed)?;
-                            self.apply_group(group, &mut tables, &mut updates)?;
-                        }
-                        Ok(())
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .try_for_each(|worker| worker.join().map_err(|_| Error::WorkerFailed)?)
-        })?;
-        let mut tables = Vec::new();
-        for group in self.groups {
-            tables.extend(group.tables.into_inner().map_err(|_| Error::WorkerFailed)?);
-        }
-        Ok(tables)
-    }
-
-    fn add_direct(
-        &self,
-        tables: &mut [CompactTableWide<H>],
-        entries: &[QueuedEntry<H>],
-    ) -> Result<(), Error> {
-        let layout = self.layout;
-        let (mask, run_shift) = (layout.l_rem_mask(), self.entry_bits);
-        let last = tables.len() - 1;
-        let table_of = |l_entry: u64| (l_entry >> layout.l_rem_bits) as usize & last;
-        for index in 0..entries.len() {
-            if let Some(ahead) = entries.get(index + AHEAD) {
-                let ahead_l = ahead.l();
-                tables[table_of(ahead_l)].prefetch(ahead_l & mask);
-            }
-            let entry = entries[index];
-            let l_entry = entry.l();
-            tables[table_of(l_entry)].add(
-                l_entry & mask,
-                entry.h(),
-                l_entry >> run_shift,
-                Overflow::Reject,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Apply `input` to `tables` (a power-of-two number of them), one table at
-    /// a time.
-    ///
-    /// The entries are first split by table, a sequential pass, so that each
-    /// table gets all of its updates in one burst while it is cached.
-    fn add_split(
-        &self,
-        tables: &mut [CompactTableWide<H>],
-        input: &[QueuedEntry<H>],
-        split: &mut Vec<QueuedEntry<H>>,
-        ends: &mut Vec<usize>,
-    ) -> Result<(), Error> {
-        let (shift, mask, run_shift) = (self.layout.l_rem_bits, tables.len() - 1, self.entry_bits);
-        let table_of = |entry: QueuedEntry<H>| (entry.l() >> shift) as usize & mask;
-        // A counting sort by table: count, turn counts into start offsets,
-        // then scatter (advancing each start to its end).
-        ends.clear();
-        ends.resize(tables.len(), 0);
-        for &entry in input {
-            ends[table_of(entry)] += 1;
-        }
-        let mut start = 0;
-        for end in ends.iter_mut() {
-            start += std::mem::replace(end, start);
-        }
-        split.clear();
-        split.resize(input.len(), QueuedEntry::default());
-        for &entry in input {
-            let cursor = &mut ends[table_of(entry)];
-            split[*cursor] = entry;
-            *cursor += 1;
-        }
-        let mut start = 0;
-        for (table, &end) in tables.iter_mut().zip(ends.iter()) {
-            let entries = &split[start..end];
-            table.warm(entries.len());
-            table.add_entries(entries, run_shift)?;
-            start = end;
-        }
-        Ok(())
-    }
-}
-
-enum WideShared {
-    W80(PackedWideShared<u16>),
-    W96(PackedWideShared<u32>),
-    W128(PackedWideShared<u64>),
-    W192(PackedWideShared<[u64; 2]>),
-    W256(PackedWideShared<[u64; 3]>),
-}
-
-enum WideUpdates {
-    W80(PackedWideUpdates<u16>),
-    W96(PackedWideUpdates<u32>),
-    W128(PackedWideUpdates<u64>),
-    W192(PackedWideUpdates<[u64; 2]>),
-    W256(PackedWideUpdates<[u64; 3]>),
-}
-
-impl WideShared {
-    fn new(k: usize, capacity: usize) -> Result<Self, Error> {
-        Ok(match k {
-            33..=40 => Self::W80(PackedWideShared::new(capacity)?),
-            41..=48 => Self::W96(PackedWideShared::new(capacity)?),
-            49..=64 => Self::W128(PackedWideShared::new(capacity)?),
-            65..=96 => Self::W192(PackedWideShared::new(capacity)?),
-            97..=128 => Self::W256(PackedWideShared::new(capacity)?),
-            _ => unreachable!("wide shared tables handle 33 <= k <= 128"),
-        })
-    }
-
-    fn updates(&self) -> WideUpdates {
-        match self {
-            Self::W80(s) => WideUpdates::W80(s.updates()),
-            Self::W96(s) => WideUpdates::W96(s.updates()),
-            Self::W128(s) => WideUpdates::W128(s.updates()),
-            Self::W192(s) => WideUpdates::W192(s.updates()),
-            Self::W256(s) => WideUpdates::W256(s.updates()),
-        }
-    }
-
-    fn count(
-        &self,
-        batch: &Batch,
-        buffers: &mut WideUpdates,
-        k: usize,
-        strand: StrandMode,
-        offset: usize,
-    ) -> Result<(), Error> {
-        macro_rules! count_wide {
-            ($table:expr, $buffers:expr, $visit:ident, $cast:expr) => {{
-                for record in batch.records() {
-                    $visit(record, k, strand, |hi, lo| {
-                        $table.push($buffers, $cast(hi), lo);
-                        Ok(())
-                    })?;
-                }
-                $table.submit(&mut $buffers.group, offset)
-            }};
-        }
-        match (self, buffers) {
-            (Self::W80(t), WideUpdates::W80(b)) => count_wide!(t, b, visit_packed128, |hi| hi as u16),
-            (Self::W96(t), WideUpdates::W96(b)) => count_wide!(t, b, visit_packed128, |hi| hi as u32),
-            (Self::W128(t), WideUpdates::W128(b)) => count_wide!(t, b, visit_packed128, |hi| hi),
-            (Self::W192(t), WideUpdates::W192(b)) => count_wide!(t, b, visit_packed192, |hi| hi),
-            (Self::W256(t), WideUpdates::W256(b)) => count_wide!(t, b, visit_packed256, |hi| hi),
-            _ => unreachable!("wide worker buffers match shared wide tables"),
-        }
-    }
-
-    fn into_counts(self, threads: usize) -> Result<WideCounts, Error> {
-        Ok(match self {
-            Self::W80(t) => WideCounts::W80(t.into_counts(threads)?),
-            Self::W96(t) => WideCounts::W96(t.into_counts(threads)?),
-            Self::W128(t) => WideCounts::W128(t.into_counts(threads)?),
-            Self::W192(t) => WideCounts::W192(t.into_counts(threads)?),
-            Self::W256(t) => WideCounts::W256(t.into_counts(threads)?),
-        })
-    }
-}
 
 type ByteMap = HashMap<Vec<u8>, u64, foldhash::fast::RandomState>;
 
@@ -650,30 +176,20 @@ impl ByteUpdates {
 }
 
 enum SharedCounts {
-    Wide(WideShared),
+    /// k > 256: byte strings in maps that workers update.
     Bytes(ByteShared),
-    /// k <= 32: input is split into bins, counted at the end; see `crate::disk`.
+    /// k <= 256: input is split into bins, counted at the end; see `crate::disk`.
     Bins(Bins),
 }
 
 enum Buffers {
-    Wide(WideUpdates),
     Bytes(ByteUpdates),
     Bins(BinBuffers),
 }
 
 impl SharedCounts {
-    fn new(k: usize, partitions: usize, capacity: usize) -> Result<Self, Error> {
-        Ok(if k <= 128 {
-            Self::Wide(WideShared::new(k, capacity)?)
-        } else {
-            Self::Bytes(ByteShared::new(partitions, capacity)?)
-        })
-    }
-
     fn buffers(&self) -> Result<Buffers, Error> {
         Ok(match self {
-            Self::Wide(table) => Buffers::Wide(table.updates()),
             Self::Bytes(table) => Buffers::Bytes(ByteUpdates::new(table.shards.len())),
             Self::Bins(bins) => Buffers::Bins(bins.buffers()?),
         })
@@ -697,9 +213,6 @@ impl SharedCounts {
         offset: usize,
     ) -> Result<(), Error> {
         match (self, buffers) {
-            (Self::Wide(table), Buffers::Wide(buffers)) => {
-                table.count(batch, buffers, k, strand, offset)
-            }
             (Self::Bytes(table), Buffers::Bytes(buffers)) => {
                 for record in batch.records() {
                     if record.len() < k {
@@ -725,9 +238,11 @@ impl SharedCounts {
 
     fn finish(self, k: usize, strand: StrandMode, threads: usize) -> Result<Counter, Error> {
         let counts = match self {
-            Self::Wide(table) => Counts::Wide(table.into_counts(threads)?),
             Self::Bytes(table) => Counts::Bytes(table.into_counts()?),
-            Self::Bins(bins) => Counts::Packed(bins.into_counts(strand, threads).into_packed()?),
+            Self::Bins(bins) if k <= 32 => {
+                Counts::Packed(bins.into_counts(strand, threads).into_packed()?)
+            }
+            Self::Bins(bins) => Counts::Wide(bins.into_counts(strand, threads).into_wide()?),
         };
         Ok(Counter::from_counts(k, strand, counts, threads))
     }
@@ -737,10 +252,9 @@ impl SharedCounts {
 #[derive(Debug, Clone, Copy)]
 pub struct ParallelStats {
     /// Input submission and extraction, including waiting for workers, and for
-    /// k > 32 counting.
+    /// k > 256 counting.
     pub counting: Duration,
-    /// Counting bins (k <= 32), or applying updates still queued when input
-    /// ends.
+    /// Counting bins (k <= 256).
     pub finishing: Duration,
 }
 
@@ -749,20 +263,15 @@ pub struct ParallelStats {
 /// Bounded reusable sequence batches preserve record boundaries and split long
 /// records with k−1 context bases.
 ///
-/// For k <= 32, workers split the input into bins (see `crate::disk`), which
-/// are counted when it has ended, and the counts collected into tables. The
-/// bins take up to three eighths of the machine's memory before a temporary
-/// file holds the rest.
+/// For k <= 256, workers split the input into bins (see `crate::disk`), which
+/// are counted when it has ended, and the counts collected into tables, each
+/// built at once at its final size. The bins take up to three eighths of the
+/// machine's memory before a temporary file holds the rest.
 ///
-/// For longer k, workers aggregate updates into reusable local buffers, one per
-/// group of count tables, and hand each buffer to its group after a batch. Up
-/// to k = 128 a large group queues updates until it holds about one per table
-/// cache line; one worker then splits the queue by table and applies it, so
-/// each table is read into cache once and updated in a burst rather than
-/// missing the cache on every k-mer. Any worker can apply a group; updates
-/// never lock once per k-mer. Input buffering is bounded by worker count and
-/// batch size, and queued updates normally stay within an eighth of the tables'
-/// memory; the distinct-key tables remain unbounded.
+/// For longer k, workers aggregate updates of byte strings into reusable local
+/// buffers, one per map, and hand each buffer to its map after a batch;
+/// updates never lock once per k-mer. Input buffering is bounded by worker
+/// count and batch size; the distinct-key maps remain unbounded.
 ///
 /// Count tables remain partitioned through finalization, iteration, and output.
 /// Drop closes and joins workers.
@@ -786,7 +295,8 @@ impl ParallelCounter {
     }
 
     /// Divide a total distinct-key capacity hint between key partitions, for
-    /// k > 32. The hint is not a limit.
+    /// k > 256; shorter k-mers are counted in bins, and their tables made at
+    /// the size they need. The hint is not a limit.
     pub fn with_capacity(
         k: usize,
         strand: StrandMode,
@@ -796,7 +306,7 @@ impl ParallelCounter {
         if k == 0 {
             return Err(Error::InvalidK);
         }
-        if k <= 32 {
+        if k <= MAX_WIDE_K {
             let memory = crate::total_memory() / 4 * 3;
             let bins = Bins::new(k, strand, memory, &std::env::temp_dir())
                 .map_err(|_| Error::TemporaryFile)?;
@@ -805,12 +315,8 @@ impl ParallelCounter {
         // Enough that workers rarely find a
         // partition busy, few enough to keep per-worker buffers cache friendly.
         let partitions = (threads.min(32) * 32).next_power_of_two().clamp(16, 1024);
-        Self::start(
-            k,
-            strand,
-            threads,
-            SharedCounts::new(k, partitions, capacity)?,
-        )
+        let shared = SharedCounts::Bytes(ByteShared::new(partitions, capacity)?);
+        Self::start(k, strand, threads, shared)
     }
 
     /// Start workers that split input into `bins`.
@@ -1183,9 +689,9 @@ mod tests {
             })
             .collect();
         let sequence = genome.repeat(16);
-        for k in [129, 257] {
+        for k in [257, 300] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let shared = SharedCounts::new(k, 32, 0).unwrap();
+                let shared = SharedCounts::Bytes(ByteShared::new(32, 0).unwrap());
                 let mut buffers = shared.buffers().unwrap();
                 let batch = Batch {
                     bases: sequence.clone(),
@@ -1215,7 +721,7 @@ mod tests {
         for index in [BATCH_BASES - 1, BATCH_BASES + 29, 2 * BATCH_BASES] {
             long[index] = b'N';
         }
-        for k in [1, 31, 32, 33, 64, 65, 97, 128, 129] {
+        for k in [1, 31, 32, 33, 64, 65, 97, 128, 129, 192, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut expected = Counter::new(k, strand).unwrap();
                 for record in [&long[..], b"AC", b"GT", &long, b"ACGTTGCA"] {
@@ -1258,7 +764,7 @@ mod tests {
 
     #[test]
     fn partitioned_results_support_mutation_merging_and_both_outputs() {
-        for k in [1, 31, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129] {
+        for k in [1, 31, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129, 160, 161, 224, 225, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let record = b"acGTTGCAGATTCGAC".repeat(300);
                 let mut parallel = ParallelCounter::new(k, strand, 3).unwrap();
@@ -1325,17 +831,15 @@ mod tests {
     fn worker_overflow_releases_a_producer_blocked_on_a_full_queue() {
         let (send, receive) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
-            let mut counter = ParallelCounter::new(33, StrandMode::Forward, 3).unwrap();
+            let k = MAX_WIDE_K + 1;
+            let mut counter = ParallelCounter::new(k, StrandMode::Forward, 3).unwrap();
             let shared = counter.shared.as_ref().unwrap();
-            let SharedCounts::Wide(WideShared::W80(shared)) = shared.as_ref() else {
+            let SharedCounts::Bytes(shared) = shared.as_ref() else {
                 unreachable!()
             };
-            let mixed = mix_lo(0_u16, 0);
-            let low = mixed & (u64::MAX >> (64 - shared.entry_bits));
-            let group = &shared.groups[(mixed >> shared.entry_bits) as usize];
-            group.tables.lock().unwrap()[(low >> shared.layout.l_rem_bits) as usize]
-                .add(low & shared.layout.l_rem_mask(), 0, u64::MAX, Overflow::Reject)
-                .unwrap();
+            let key = vec![b'A'; k];
+            let shard = shared.hash.hash_one(&key) as usize & (shared.shards.len() - 1);
+            shared.shards[shard].0.lock().unwrap().insert(key, u64::MAX);
             let result = counter.add_record(&vec![b'A'; BATCH_BASES * 32]);
             let result = result.and_then(|()| counter.finish().map(|_| ()));
             send.send(result).unwrap();
@@ -1348,9 +852,9 @@ mod tests {
     }
 
     #[test]
-    fn queued_and_direct_groups_match_serial_counts() {
-        // Enough distinct keys that groups outgrow direct updates and queue,
-        // with repeats so that queued runs and existing keys are both hit.
+    fn binned_wide_counts_match_serial_counts() {
+        // Enough distinct keys that every table gets many, with repeats so
+        // that counts above one, and above what a slot holds, are made.
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let genome: Vec<u8> = (0..150_000)
             .map(|_| {
@@ -1363,7 +867,7 @@ mod tests {
         let mut sequence = genome.clone();
         sequence.extend_from_slice(&genome[..60_000]);
         sequence.extend_from_slice(&vec![b'A'; 5_000]);
-        for k in [33, 48, 64, 96, 128] {
+        for k in [33, 48, 64, 96, 128, 129, 200, 256] {
             for threads in [1, 4] {
                 let mut parallel = ParallelCounter::new(k, StrandMode::Canonical, threads).unwrap();
                 let mut serial = Counter::new(k, StrandMode::Canonical).unwrap();
@@ -1401,7 +905,7 @@ mod tests {
             &long,
             &random,
         ];
-        for k in [1, 3, 31, 32, 33, 63, 64, 65, 97, 128, 129] {
+        for k in [1, 3, 31, 32, 33, 63, 64, 65, 97, 128, 129, 193, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut serial = Counter::new(k, strand).unwrap();
                 for record in records {
@@ -1457,7 +961,7 @@ mod tests {
 
     #[test]
     fn checked_merge_matches_serial_and_rejects_incompatible_counters() {
-        for k in [1, 32, 33, 64, 65, 97, 128, 129] {
+        for k in [1, 32, 33, 64, 65, 97, 128, 129, 161, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let sequence = b"ACGTTGCAAGTC".repeat(20);
                 let mut left = Counter::new(k, strand).unwrap();
