@@ -20,7 +20,7 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 10 | BAM input | P2 | yes | no |
 | 11 | Command-line gaps | P2 | yes | **mostly done** |
 | 12 | Counts along reads | P3 | API only, in memory | API in Rust, Python and R; no command |
-| 13 | Count matrix over samples | P3 | no | no |
+| 13 | Count matrix over samples | P3 | no; MKMC, a tool of its own | **done** |
 | 14 | Adding to a database | P3 | recount or union | no |
 
 ## The database format
@@ -238,15 +238,23 @@ Breaking it again is fine: older versions are no longer read either.
 
 ### 13. Count matrix over samples
 
-- **KMC:** nothing; users ask for it (KMC #185).
+- **KMC:** nothing in KMC itself (KMC #185 asks for it). MKMC, from its authors,
+  counts each sample with KMC and merges the databases into a matrix, as text or
+  its own KMCDB format; kmtricks also builds matrices from reads.
 - **Add:** `merkat matrix a.merkat b.merkat ... -o out`, one row per k-mer and one
   column per sample, with a minimum count and number of samples; sparse and
   NumPy-readable output.
 - **Better:** one merge over all samples, bin by bin, in limited memory.
-- **How:** `ops` already merges any number of databases bin by bin, on all
-  threads and in some 200 MB; a matrix is that merge writing a row of counts
-  for each k-mer rather than one count. It suits k-mer GWAS and pangenome work,
-  which today build it from KMC databases with tools of their own.
+- **Done:** `merkat matrix`, `Matrix` in Rust, `merkat.matrix` in Python (NumPy
+  arrays that are views of the rows) and `merkat_matrix` in R: TSV or `.npy`,
+  counts or presence, limits on counts and on the number of samples. It reads
+  the databases as `ops` does, and merges the samples' records by taking the
+  least of their next keys or in buckets by value, whichever takes fewer steps
+  for how many samples the rows have. 8 samples of 87 million 31-mers (142
+  million rows) on 10 cores: TSV in 0.66 s, `.npy` in 1.13 s, the rows of all 8
+  in 0.46 s, in under 160 MB; their union takes 0.45 s.
+- **Left:** sparse output, for many samples that share few k-mers; a comparison
+  with MKMC and kmtricks.
 
 ### 14. Adding to a database
 
@@ -275,8 +283,8 @@ README).
 3. KFF and KMC files (6): done.
 4. Limited memory for k > 32 (5): done.
 5. Python and R up to date (8): done.
-6. Packages (7), so that nothing needs compiling.
-7. The count matrix (13): what KMC lacks, and little more than `ops`.
+6. The count matrix (13): done.
+7. Packages (7), so that nothing needs compiling.
 8. Read filtering (9), `merkat profile` (12) and the other command-line gaps
    (11).
 9. BAM (10), adding to a database (14), transforms (2).

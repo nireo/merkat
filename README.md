@@ -74,6 +74,23 @@ there, merkat takes 0.4 to 0.7 s. The results are the same.
 | Subtraction, merkat | **1.04 s** | 3.6 s | 176 MB |
 | Subtraction, KMC | 6.25 s | 17.5 s | 2.6 GB |
 
+**Count matrices** of 8 samples, the first 10 million C. elegans R1 reads in 8
+parts (87 million 31-mers each, 142 million in all): a row for every k-mer,
+with its count in each sample, on all 10 cores, median of 3 runs.
+
+| | Wall time | Peak memory |
+|---|---:|---:|
+| TSV (6.8 GB, to `/dev/null`) | 0.66 s | 148 MB |
+| NumPy `.npy` (6.7 GB) | 1.13 s | 159 MB |
+| `.npy`, `--packed` (3.4 GB) | 0.79 s | 144 MB |
+| `.npy`, `--presence --packed` (1.3 GB) | 0.66 s | 132 MB |
+| `--min-samples 8` (1.8 million rows) | 0.46 s | 86 MB |
+
+Their union with `ops` takes 0.45 s, and the TSV on one core 3.4 s. Of 64
+samples that share no k-mers (154 million), those of at least 2 are found in
+0.31 s. MKMC, from KMC's authors, and kmtricks also make matrices, from reads;
+they were not compared.
+
 **Conversions** of the database of the C. elegans R1 reads (263 million
 31-mers), on all 10 cores: wall time and peak memory, the median of 3 runs, and
 of one within 1 GiB. KMC converts between its databases and KFF files. Every
@@ -131,6 +148,10 @@ merkat histogram counts.merkat > counts.hist
 merkat ops 'a * b' a=sample1.merkat b=sample2.merkat -o shared.merkat
 merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.merkat
 
+# A count matrix: a row for each k-mer, a column for each sample
+merkat matrix *.merkat -o matrix.tsv
+merkat matrix *.merkat -o matrix.npy --min-count 2 --min-samples 5
+
 # KMC databases and KFF files, counted straight into or converted
 merkat count -k 31 --format kmc reads.fastq.gz -o counts  # counts.kmc_pre, counts.kmc_suf
 merkat count -k 31 --format kff reads.fastq.gz -o counts.kff
@@ -150,6 +171,14 @@ merkat convert counts.merkat -o counts.kff --min-count 2
   counts. `*` goes first. Counts of k-mers on both sides are added by `+` and
   the smaller kept by `*`; `+[max]`, `*[sum]` and the like choose another of
   sum, min, max, left, right, and for `*`, diff.
+- `matrix` reads the databases once, as `ops` does, and writes a row for every
+  k-mer that from `--min-samples` to `--max-samples` of them have, with its count
+  in each (0 if it is less than `--min-count`), or with `--presence` 1 or 0. A
+  sample is named after its file, or `NAME=FILE` names it. The output is TSV,
+  or with a `.npy` extension one NumPy structured array of fields `kmer` and
+  `counts`, which `numpy.load(path, mmap_mode="r")` maps without reading it;
+  `--packed` stores k-mers of up to 32 bases as 64-bit numbers. Rows are in
+  the same order for all databases of the same k, but not sorted.
 - `convert` reads merkat databases, KMC databases (of KMC 1 or 2, named by either
   file or by what their names start with) and KFF files of any kind of section,
   and writes any of them, as the output's extension or `--to` says. KMC holds
@@ -195,7 +224,7 @@ fn main() -> std::io::Result<()> {
 
 `ParallelCounter` counts on several threads, `DiskCounter` within a memory limit,
 `Database` looks k-mers up in a file without loading it, `SetOperation` combines
-databases, and `Dump` exports them. `Convert` converts between merkat databases,
+databases, `Matrix` makes count matrices of them, and `Dump` exports them. `Convert` converts between merkat databases,
 KMC databases and KFF files, and `Convert::from(counter)` writes what a `Counter`
 counted as one of them, letting go of each table once it is written.
 
@@ -226,6 +255,10 @@ with merkat.open_database("counts.merkat") as db:
 
 # The k-mers of both, written to a database; returns their spectrum
 merkat.ops("a * b", {"a": "x.merkat", "b": db}, "shared.merkat")
+
+# A count matrix, as NumPy arrays: k-mers, and a row of counts for each
+kmers, counts = merkat.matrix(["a.merkat", "b.merkat", "c.merkat"], min_samples=2)
+merkat.matrix({"x": "a.merkat", "y": db}, "matrix.npy", min_count=2)
 
 # KMC databases and KFF files, counted straight into or converted
 merkat.count_files_to_disk("reads.fastq.gz", "counts", k=31, format="kmc")
@@ -258,6 +291,9 @@ merkat_database_close(db)
 
 # The k-mers of both, written to a database; returns their spectrum
 merkat_ops("a * b", c(a = "x.merkat", b = "y.merkat"), output = "shared.merkat")
+
+# A count matrix: k-mers as row names, samples as column names
+m <- merkat_matrix(c("a.merkat", "b.merkat", x = "c.merkat"), min_samples = 2)
 
 # KMC databases and KFF files, counted straight into or converted
 merkat_count_files_to_disk("reads.fastq.gz", output = "counts", k = 31, format = "kmc")
