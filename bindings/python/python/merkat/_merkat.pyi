@@ -237,3 +237,19 @@ def ops(
     min_count: int = 1,
     max_count: int | None = None,
 ) -> list[tuple[int, int]]: ...
+
+class _MatrixRows(Buffer):
+    def __buffer__(self, flags: int, /) -> memoryview: ...
+
+def _matrix(
+    databases: Mapping[str, Database | PathLike] | Iterable[Database | PathLike],
+    output: PathLike | None = None,
+    *,
+    format: str | None = None,
+    min_count: int = 1,
+    min_samples: int = 1,
+    max_samples: int | None = None,
+    presence: bool = False,
+    packed: bool = False,
+    threads: int | None = None,
+) -> tuple[Any, ...]: ...

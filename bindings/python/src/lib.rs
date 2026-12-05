@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::input::{self, Progress};
 use merkat::{
-    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, InputStats,
+    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, InputStats, Matrix,
     ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
 };
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
     PyMemoryError, PyOSError, PyOverflowError, PyRuntimeError, PyTypeError, PyValueError,
 };
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 
@@ -1711,18 +1712,8 @@ fn ops(
         let name: String = name
             .extract()
             .map_err(|_| PyTypeError::new_err("database names must be strings"))?;
-        let opened = if let Ok(database) = database.cast::<PyDatabase>() {
-            let database = database.get();
-            paths.push(database.path.clone());
-            database.get_open()?
-        } else {
-            let path: PathBuf = database.extract().map_err(|_| {
-                PyTypeError::new_err("databases must be Database objects or paths")
-            })?;
-            let opened = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
-            paths.push(path);
-            Arc::new(opened)
-        };
+        let (path, opened) = database_or_path(py, &database)?;
+        paths.push(path);
         named.push((name, opened));
     }
     if let Some(output) = &output {
@@ -1747,6 +1738,178 @@ fn ops(
     result.map_err(map_io_error)
 }
 
+/// A `Database` object, or one opened from a path, and its path.
+fn database_or_path(
+    py: Python<'_>,
+    database: &Bound<'_, PyAny>,
+) -> PyResult<(PathBuf, Arc<Database>)> {
+    if let Ok(database) = database.cast::<PyDatabase>() {
+        let database = database.get();
+        return Ok((database.path.clone(), database.get_open()?));
+    }
+    let path: PathBuf = database
+        .extract()
+        .map_err(|_| PyTypeError::new_err("databases must be Database objects or paths"))?;
+    let opened = py.detach(|| Database::open(&path)).map_err(map_io_error)?;
+    Ok((path, Arc::new(opened)))
+}
+
+/// The bytes of the rows of a count matrix, which NumPy takes as they are,
+/// and may change, through the buffer protocol.
+#[pyclass(frozen, name = "_MatrixRows")]
+struct PyMatrixRows {
+    bytes: *mut [u8],
+}
+
+// SAFETY: the bytes are owned, and reached only through the buffer protocol,
+// whose users see to how they read and write them, as with a bytearray.
+unsafe impl Send for PyMatrixRows {}
+unsafe impl Sync for PyMatrixRows {}
+
+impl Drop for PyMatrixRows {
+    fn drop(&mut self) {
+        // SAFETY: the bytes were a box (see `matrix`), and no view of them is
+        // left, as each holds a reference to this object.
+        drop(unsafe { Box::from_raw(self.bytes) });
+    }
+}
+
+#[pymethods]
+impl PyMatrixRows {
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: std::ffi::c_int,
+    ) -> PyResult<()> {
+        let bytes = slf.get().bytes;
+        // SAFETY: Python gives a view to fill, which then holds a reference
+        // to this object, and so keeps the bytes.
+        let filled = unsafe {
+            ffi::PyBuffer_FillInfo(
+                view,
+                slf.as_ptr(),
+                bytes.cast::<std::ffi::c_void>(),
+                bytes.len() as ffi::Py_ssize_t,
+                0,
+                flags,
+            )
+        };
+        if filled == -1 {
+            return Err(PyErr::fetch(slf.py()));
+        }
+        Ok(())
+    }
+
+    unsafe fn __releasebuffer__(&self, _view: *mut ffi::Py_buffer) {}
+}
+
+/// Make a count matrix of databases, one for each sample (see `merkat matrix
+/// --help`, and `merkat.matrix`, which this is the part of in Rust):
+/// `databases` maps names to `Database` objects or paths, or is a sequence of
+/// them, each named after its file. To `output`, as `format` or its extension
+/// says, it returns `(rows, kmers)`; else `(rows, k, packed, count_bytes,
+/// samples)`, the bytes of the rows and how they are stored.
+#[pyfunction]
+#[pyo3(signature = (databases, output = None, *, format = None, min_count = 1, min_samples = 1, max_samples = None, presence = false, packed = false, threads = None))]
+#[allow(clippy::too_many_arguments)]
+fn _matrix<'py>(
+    py: Python<'py>,
+    databases: &Bound<'py, PyAny>,
+    output: Option<PathBuf>,
+    format: Option<&str>,
+    min_count: u64,
+    min_samples: usize,
+    max_samples: Option<usize>,
+    presence: bool,
+    packed: bool,
+    threads: Option<usize>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let threads = threads_or_all(threads)?;
+    let mut samples: Vec<(String, PathBuf, Arc<Database>)> = Vec::new();
+    if let Ok(databases) = databases.cast::<PyDict>() {
+        for (name, database) in databases.iter() {
+            let name: String = name
+                .extract()
+                .map_err(|_| PyTypeError::new_err("sample names must be strings"))?;
+            let (path, opened) = database_or_path(py, &database)?;
+            samples.push((name, path, opened));
+        }
+    } else {
+        let one = databases.is_instance_of::<PyString>()
+            || databases.is_instance_of::<PyBytes>()
+            || databases.hasattr("__fspath__")?
+            || databases.cast::<PyDatabase>().is_ok();
+        if one {
+            let message = "databases are a mapping of names to Database objects or paths, \
+                           or a sequence of them";
+            return Err(PyTypeError::new_err(message));
+        }
+        for database in databases.try_iter()? {
+            let (path, opened) = database_or_path(py, &database?)?;
+            let name = path.file_stem().unwrap_or(path.as_os_str());
+            samples.push((name.to_string_lossy().into_owned(), path, opened));
+        }
+    }
+    let npy = match (format, &output) {
+        (Some("npy"), Some(_)) => true,
+        (Some("tsv"), Some(_)) => false,
+        (Some(_), Some(_)) => return Err(PyValueError::new_err("format is 'tsv' or 'npy'")),
+        (Some(_), None) => return Err(PyValueError::new_err("format is that of an output")),
+        (None, output) => output
+            .as_ref()
+            .is_some_and(|output| output.extension().is_some_and(|extension| extension == "npy")),
+    };
+    if max_samples.is_some_and(|most| most < min_samples) {
+        return Err(PyValueError::new_err("max_samples is less than min_samples"));
+    }
+    if let Some(output) = &output {
+        let paths: Vec<PathBuf> = samples.iter().map(|(_, path, _)| path.clone()).collect();
+        check_output_path(&paths, output)?;
+    }
+    let mut matrix = Matrix::new()
+        .threads(threads)
+        .min_count(min_count)
+        .min_samples(min_samples)
+        .max_samples(max_samples.unwrap_or(usize::MAX))
+        .presence(presence)
+        .packed(packed);
+    for (name, _, database) in &samples {
+        matrix = matrix.sample(name, database).map_err(map_io_error)?;
+    }
+    match output {
+        Some(output) => {
+            let summary = py
+                .detach(|| -> std::io::Result<_> {
+                    let file = File::create(&output)?;
+                    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
+                    let summary = match npy {
+                        true => matrix.write_npy(&mut writer)?,
+                        false => matrix.write_tsv(&mut writer)?,
+                    };
+                    writer.flush()?;
+                    Ok(summary)
+                })
+                .map_err(map_io_error)?;
+            (summary.rows, summary.kmers).into_pyobject(py)
+        }
+        None => {
+            let (layout, rows) = py
+                .detach(|| -> std::io::Result<_> {
+                    let layout = matrix.layout()?;
+                    let mut rows = Vec::new();
+                    matrix.write_rows(&mut rows)?;
+                    Ok((layout, rows))
+                })
+                .map_err(map_io_error)?;
+            let rows = PyMatrixRows {
+                bytes: Box::into_raw(rows.into_boxed_slice()),
+            };
+            let made = (rows, layout.k, layout.packed, layout.count_bytes, layout.samples);
+            made.into_pyobject(py)
+        }
+    }
+}
+
 #[pymodule]
 fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1762,5 +1925,7 @@ fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_database, m)?)?;
     m.add_function(wrap_pyfunction!(ops, m)?)?;
+    m.add_class::<PyMatrixRows>()?;
+    m.add_function(wrap_pyfunction!(_matrix, m)?)?;
     Ok(())
 }

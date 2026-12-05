@@ -14,6 +14,7 @@ from merkat._merkat import (
     ops,
     read_binary,
 )
+from merkat._matrix import matrix
 
 __all__ = [
     "Counter",
@@ -25,6 +26,7 @@ __all__ = [
     "count_files_histogram",
     "count_files_to_disk",
     "count_records",
+    "matrix",
     "open_database",
     "ops",
     "read_binary",

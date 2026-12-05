@@ -654,6 +654,88 @@ def test_ops_combine_databases(tmp_path: Path, k: int) -> None:
 
 
 @pytest.mark.parametrize("k", [5, 31, 40, 100])
+def test_matrix_of_databases(tmp_path: Path, k: int) -> None:
+    np = pytest.importorskip("numpy")
+    samples = [
+        ["ACGTTGCAAGGCTTACGATCGATCGGATTACAGG" * 3, "A" * 60],
+        ["GGCTTACGATCGATCGGATTACAGGCCCATTAGA" * 2, "A" * 50],
+        ["TTTTGGGGCCCCAAAA" * 5, "ACGTTGCAAGGCTTACGATCGATCGGATTACAGG" * 4],
+    ]
+    expected = [reference_counts(records, k, True) for records in samples]
+    paths = []
+    for index, records in enumerate(samples):
+        path = tmp_path / f"{index}.merkat"
+        merkat.count_records(records, k).write_binary(path)
+        paths.append(path)
+    every = set().union(*expected)
+    want = {kmer: [counts.get(kmer, 0) for counts in expected] for kmer in every}
+
+    def rows_of(kmers, cells) -> dict[str, list[int]]:  # type: ignore[no-untyped-def]
+        rows = {kmer.decode(): [int(cell) for cell in row] for kmer, row in zip(kmers, cells)}
+        assert len(rows) == len(kmers)
+        return rows
+
+    kmers, counts = merkat.matrix(paths, threads=2)
+    assert kmers.dtype == np.dtype(f"S{k}")
+    assert counts.dtype == np.uint8 and counts.shape == (len(want), 3)
+    assert rows_of(kmers, counts) == want
+    # The same rows in the same order, on any number of threads.
+    again, _ = merkat.matrix(paths, threads=1)
+    assert again.tolist() == kmers.tolist()
+    # Names, Database objects, and the limits of rows and cells.
+    shared = {kmer: row for kmer, row in want.items() if sum(cell > 0 for cell in row) >= 2}
+    assert shared and len(shared) < len(want)
+    with merkat.Database(paths[0]) as first:
+        kmers, counts = merkat.matrix({"x": first, "y": str(paths[1]), "z": paths[2]}, min_samples=2)
+    assert rows_of(kmers, counts) == shared
+    kmers, present = merkat.matrix(paths, min_count=2, presence=True)
+    assert present.dtype == bool
+    twice = {kmer: [int(cell >= 2) for cell in row] for kmer, row in want.items() if max(row) >= 2}
+    assert rows_of(kmers, present) == twice
+    counts[:] = 0  # Arrays of the rows may be changed.
+    if k <= 32:
+        keys, counts = merkat.matrix(paths, packed=True, max_samples=1)
+        assert keys.dtype == np.uint64
+        assert len(keys) == sum(sum(cell > 0 for cell in row) == 1 for row in want.values())
+        with merkat.Database(paths[0]) as first:
+            assert first.get_packed_many(np.ascontiguousarray(keys)) == counts[:, 0].tolist()
+
+    # Written as TSV or as NumPy's .npy, as the extension or `format` says.
+    tsv = tmp_path / "m.tsv"
+    assert merkat.matrix(paths, tsv) == (len(want), len(want))
+    lines = tsv.read_text().splitlines()
+    assert lines[0] == "kmer\t0\t1\t2"
+    assert {line.split("\t")[0]: [int(cell) for cell in line.split("\t")[1:]] for line in lines[1:]} == want
+    for path, format in [(tmp_path / "m.npy", None), (tmp_path / "m.out", "npy")]:
+        assert merkat.matrix(paths, path, format=format, min_samples=2) == (len(shared), len(want))
+        loaded = np.load(path)
+        assert rows_of(loaded["kmer"], loaded["counts"]) == shared
+
+    with pytest.raises(TypeError, match="a mapping"):
+        merkat.matrix(paths[0])
+    with pytest.raises(TypeError, match="a mapping"):
+        merkat.matrix(str(paths[0]))
+    with pytest.raises(TypeError):
+        merkat.matrix([7])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="format"):
+        merkat.matrix(paths, format="npy")  # type: ignore[call-overload]
+    with pytest.raises(ValueError, match="format"):
+        merkat.matrix(paths, tmp_path / "m.csv", format="csv")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="less than"):
+        merkat.matrix(paths, min_samples=3, max_samples=2)
+    with pytest.raises(ValueError, match="must not be an input"):
+        merkat.matrix(paths, paths[0])
+    with pytest.raises(ValueError, match="two samples are named '0'"):
+        merkat.matrix([paths[0], paths[0]])
+    with pytest.raises(OSError):
+        merkat.matrix([tmp_path / "missing.merkat"])
+    other = tmp_path / "other.merkat"
+    merkat.count_records(samples[0], k + 1).write_binary(other)
+    with pytest.raises(ValueError, match=f"'0' has k = {k}, but 'other' k = {k + 1}"):
+        merkat.matrix([paths[0], other])
+
+
+@pytest.mark.parametrize("k", [5, 31, 40, 100])
 def test_kmc_and_kff_files(tmp_path: Path, k: int) -> None:
     records = [
         "ACGTTGCAAGGCTTACGATCGATCGGATTACAGGTTACGATCGA" * 4,

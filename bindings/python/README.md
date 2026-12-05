@@ -43,6 +43,13 @@ with merkat.open_database("counts.merkat") as db:
 spectrum = merkat.ops("(a + b) - c", {"a": "x.merkat", "b": "y.merkat", "c": "z.merkat"},
                       "out.merkat")
 
+# A count matrix of databases, one for each sample, in one pass over them:
+# NumPy arrays of the k-mers and of their counts (a row each, a column for each
+# sample), or a TSV or .npy file. Samples are named, or named after their files.
+kmers, counts = merkat.matrix(["a.merkat", "b.merkat", "c.merkat"], min_samples=2)
+kmers, present = merkat.matrix({"x": "a.merkat", "y": db}, presence=True)
+rows, kmers = merkat.matrix(["a.merkat", "b.merkat"], "matrix.npy", min_count=2)
+
 # KMC databases and KFF files: counted straight into, and converted between
 # them and merkat databases, as the extension or `to=` says
 merkat.count_files_to_disk("reads.fastq.gz", "counts", k=31, format="kmc")
