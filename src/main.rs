@@ -42,6 +42,9 @@ enum Command {
     Query(QueryArgs),
     /// Write how many k-mers of a merkat database were seen how many times
     Histogram(HistogramArgs),
+    /// Say what a merkat database, KMC database or KFF file holds: its k, its
+    /// k-mers and their counts
+    Info(InfoArgs),
     /// Make a database of the union, intersection or difference of others,
     /// which are read through once and not loaded
     Ops(OpsArgs),
@@ -204,6 +207,10 @@ struct DumpArgs {
     output: PathBuf,
     #[command(flatten)]
     filter: FilterArgs,
+    /// Write only k-mers that start with these bases, as they are written:
+    /// canonical k-mers are the smaller of a k-mer and its reverse complement
+    #[arg(long, value_name = "BASES")]
+    prefix: Option<String>,
     /// Write k-mers in alphabetical order, sorting them if the database is
     /// not sorted
     #[arg(long)]
@@ -260,10 +267,34 @@ struct HistogramArgs {
 }
 
 #[derive(Args)]
+#[command(after_help = "A line for each of these, a name and a value, separated by a tab:
+
+  format     merkat and its version, kmc or kff
+  k          the length of the k-mers
+  canonical  whether a k-mer and its reverse complement are one
+  kmers      how many k-mers there are
+  total      the sum of their counts
+  unique     how many have a count of 1
+  largest    the largest count
+  min_count  the least count that was written, and max_count the largest
+             (- if none), of the k-mers that were counted
+  counted    how many k-mers were counted, and counted_total the sum of their
+             counts, including those that were not written
+
+KMC databases and KFF files have only format, k, canonical and kmers.")]
+struct InfoArgs {
+    /// A merkat database ('-' means stdin), KMC database (by either of its
+    /// files, or what their names start with) or KFF file
+    #[arg(default_value = "-")]
+    input: PathBuf,
+}
+
+#[derive(Args)]
 #[command(after_help = "Examples:
   merkat ops 'a * b' a=x.merkat b=y.merkat -o both.merkat
   merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=z.merkat -o out.merkat
-  merkat ops 'a +[max] b' a=x.merkat b=y.merkat --histogram -")]
+  merkat ops 'a +[max] b' a=x.merkat b=y.merkat --histogram -
+  merkat ops 'a - b' a=x.merkat b=y.merkat --input-min-count b=2 --count-cap 255 -o out.merkat")]
 struct OpsArgs {
     /// What to make of the databases, by their names. 'a + b' has the k-mers
     /// of either, 'a * b' those of both, 'a - b' those of a that b does not
@@ -282,6 +313,18 @@ struct OpsArgs {
     output: Option<PathBuf>,
     #[command(flatten)]
     filter: FilterArgs,
+    /// Take only the k-mers of a database whose counts are at least N, as
+    /// NAME=N, or N for every database that is not named so
+    #[arg(long, value_name = "[NAME=]N")]
+    input_min_count: Vec<String>,
+    /// Take only the k-mers of a database whose counts are at most N, as
+    /// NAME=N, or N for every database that is not named so
+    #[arg(long, value_name = "[NAME=]N")]
+    input_max_count: Vec<String>,
+    /// Write larger counts of the result as N, before --min-count and
+    /// --max-count see them
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    count_cap: Option<u64>,
     /// Write how many k-mers of the result have which count to this file
     /// ('-' means stdout), of all of them, including those that the limits on
     /// counts leave out
@@ -589,6 +632,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Dump(args) => dump(args),
         Command::Query(args) => query(args),
         Command::Histogram(args) => histogram(args),
+        Command::Info(args) => info(args),
         Command::Ops(args) => ops(args),
         Command::Convert(args) => convert(args),
         Command::Matrix(args) => matrix(args),
@@ -719,6 +763,7 @@ fn dump(args: DumpArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
     let dump = Dump::new(args.resources.threads)
         .filter(args.filter.filter())
+        .prefix(args.prefix.as_deref().unwrap_or_default().as_bytes())
         .sorted(args.sorted)
         .memory(args.resources.memory())
         .directory(args.resources.directory());
@@ -947,6 +992,54 @@ fn histogram(args: HistogramArgs) -> io::Result<()> {
     write_histogram(&histogram.filtered(rows), args.full.then_some(rows), &args.output)
 }
 
+fn info(args: InfoArgs) -> io::Result<()> {
+    let path = &args.input;
+    let format = match is_stdio(path) {
+        true => Format::Merkat,
+        false => Format::of(path).map_err(about(path))?,
+    };
+    let mut lines: Vec<(&str, String)> = Vec::new();
+    if format == Format::Merkat {
+        let info = match open(path)? {
+            Source::File(mut file) => DatabaseInfo::read(&mut file),
+            Source::Stream(reader) => DatabaseInfo::read_through(reader),
+        };
+        let DatabaseInfo { header, summary } = info.map_err(about(path))?;
+        let kept = summary.histogram.filtered(summary.filter);
+        let unique = kept.rows().first().filter(|&&(count, _)| count == 1);
+        let limit = summary.filter.max_count.map_or("-".to_owned(), |most| most.to_string());
+        lines.extend([
+            ("format", format!("merkat {}", merkat::database::VERSION)),
+            ("k", header.k.to_string()),
+            ("canonical", (header.strand == StrandMode::Canonical).to_string()),
+            ("kmers", summary.entries.to_string()),
+            ("total", kept.total().to_string()),
+            ("unique", unique.map_or(0, |&(_, kmers)| kmers).to_string()),
+            ("largest", kept.max_count().to_string()),
+            ("min_count", summary.filter.min_count.to_string()),
+            ("max_count", limit),
+            ("counted", summary.histogram.distinct().to_string()),
+            ("counted_total", summary.histogram.total().to_string()),
+        ]);
+    } else {
+        let convert = Convert::open(path).map_err(about(path))?;
+        let name = if format == Format::Kmc { "kmc" } else { "kff" };
+        lines.extend([
+            ("format", name.to_owned()),
+            ("k", convert.k().to_string()),
+            ("canonical", (convert.strand() == StrandMode::Canonical).to_string()),
+        ]);
+        if let Some(kmers) = convert.kmers() {
+            lines.push(("kmers", kmers.to_string()));
+        }
+    }
+    let mut writer = io::stdout().lock();
+    for (name, value) in lines {
+        writeln!(writer, "{name}\t{value}")?;
+    }
+    writer.flush()
+}
+
 fn ops(args: OpsArgs) -> io::Result<()> {
     if args.output.is_none() && args.histogram.is_none() {
         return Err(io::Error::other("nothing to write: give --output or --histogram"));
@@ -967,7 +1060,20 @@ fn ops(args: OpsArgs) -> io::Result<()> {
     check_outputs(&paths, &outputs)?;
     let mut operation = SetOperation::parse(&args.expression)?
         .threads(args.threads)
-        .filter(args.filter.filter());
+        .filter(args.filter.filter())
+        .cap(args.count_cap);
+    let names: Vec<&str> = named.iter().map(|&(name, _)| name).collect();
+    let least = input_limits(&args.input_min_count, &names, "--input-min-count")?;
+    let most = input_limits(&args.input_max_count, &names, "--input-max-count")?;
+    for ((name, least), most) in names.iter().zip(least).zip(most) {
+        let filter = CountFilter {
+            min_count: least.unwrap_or(1),
+            max_count: most,
+        };
+        if operation.names().iter().any(|known| known == name) {
+            operation = operation.input_filter(name, filter)?;
+        }
+    }
     let mut databases = Vec::with_capacity(named.len());
     for (_, path) in &named {
         let why = "databases are read in any order, so must be files";
@@ -989,6 +1095,32 @@ fn ops(args: OpsArgs) -> io::Result<()> {
         write_histogram(&summary.histogram, None, path)?;
     }
     Ok(())
+}
+
+/// The limit of every input of `names` that `given` says, as NAME=N or N for
+/// those that are not named.
+fn input_limits(given: &[String], names: &[&str], flag: &str) -> io::Result<Vec<Option<u64>>> {
+    let (mut all, mut each) = (None, vec![None; names.len()]);
+    for given in given {
+        let (name, number) = match given.split_once('=') {
+            Some((name, number)) => (Some(name), number),
+            None => (None, given.as_str()),
+        };
+        let Ok(number) = number.parse::<u64>() else {
+            return Err(io::Error::other(format!("{flag} {given}: expected [NAME=]N")));
+        };
+        match name {
+            None => all = Some(number),
+            Some(name) => match names.iter().position(|&known| known == name) {
+                Some(index) => each[index] = Some(number),
+                None => {
+                    let message = format!("{flag} {given}: no database is named '{name}'");
+                    return Err(io::Error::other(message));
+                }
+            },
+        }
+    }
+    Ok(each.into_iter().map(|own| own.or(all)).collect())
 }
 
 fn matrix(args: MatrixArgs) -> io::Result<()> {
@@ -1189,6 +1321,21 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     }
     let InputStats { records, bases } = counted.input;
     let distinct = counted.summary.histogram.distinct();
+    if distinct == 0 {
+        let k = args.k;
+        let warning = match records {
+            0 => "the input has no records".to_owned(),
+            1 => format!(
+                "the input has no k-mer: its one record has no {k} bases in a row of only A, C, \
+                 G and T"
+            ),
+            _ => format!(
+                "the input has no k-mer: none of its {records} records has {k} bases in a row \
+                 of only A, C, G and T"
+            ),
+        };
+        writeln!(io::stderr().lock(), "merkat: warning: {warning}")?;
+    }
     if args.progress {
         writeln!(
             io::stderr().lock(),

@@ -182,6 +182,13 @@ impl Convert {
         self.source.about().strand
     }
 
+    /// How many k-mers there are, if that is known without reading them: of
+    /// a KFF file, only if none comes twice.
+    pub fn kmers(&self) -> Option<u64> {
+        let about = self.source.about();
+        about.unique.then_some(about.kmers)
+    }
+
     /// Work on up to `threads` threads, at least one [default: all cores].
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);

@@ -126,7 +126,8 @@ pub(crate) use write::{
 pub(crate) const MAGIC: &[u8; 8] = b"MERKATDB";
 const END_MAGIC: &[u8; 8] = b"MRKT_END";
 /// The only version read or written.
-const VERSION: u16 = 4;
+/// The version of the format that is written, and the only one read.
+pub const VERSION: u16 = 4;
 pub(crate) const HEADER_BYTES: usize = 32;
 pub(crate) const PART_HEADER: usize = 32;
 const END_BYTES: usize = 24;

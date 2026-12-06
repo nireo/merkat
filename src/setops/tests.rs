@@ -370,6 +370,70 @@ fn inputs_with_more_bins_and_fewer_are_merged() {
 }
 
 #[test]
+fn inputs_are_limited_and_counts_capped() {
+    for k in [5, 21, 45, 150] {
+        let samples: Vec<Vec<Vec<u8>>> = (0..3).map(|seed| sample(seed, 6_000)).collect();
+        let memories = [None, Some(1 << 30), Some(4096)];
+        let databases: Vec<Database> = samples
+            .iter()
+            .zip(memories)
+            .map(|(reads, memory)| database_of(reads, k, StrandMode::Canonical, memory))
+            .map(|bytes| opened(&bytes).unwrap())
+            .collect();
+        let limits = [
+            [CountFilter::at_least(2), CountFilter::default(), CountFilter::between(1, 1)],
+            [CountFilter::default(), CountFilter::between(2, 3), CountFilter::at_least(3)],
+        ];
+        for expression in ["a + b", "a * b", "a - b", "a ~ c", "(a + b) * c", "b + a +[max] c"] {
+            for taken in &limits {
+                for cap in [None, Some(1), Some(2), Some(1000)] {
+                    let operation = SetOperation::parse(expression).unwrap();
+                    let mut operation = operation.threads(3).cap(cap);
+                    let names = operation.names().to_vec();
+                    let index = |name: &String| (name.as_bytes()[0] - b'a') as usize;
+                    for name in &names {
+                        operation = operation.input(name, &databases[index(name)]).unwrap();
+                        operation = operation.input_filter(name, taken[index(name)]).unwrap();
+                    }
+                    let filter = CountFilter::between(2, 1000);
+                    let operation = operation.filter(filter);
+                    let mut bytes = Vec::new();
+                    let summary = operation.write_binary(&mut bytes).unwrap();
+                    // The model: inputs limited, the result capped and filtered.
+                    let models: Vec<Model> = names
+                        .iter()
+                        .map(|name| {
+                            let mut model = contents(&databases[index(name)]);
+                            model.retain(|_, &mut count| taken[index(name)].matches(count));
+                            model
+                        })
+                        .collect();
+                    let mut all = evaluate(&operation.root, &models);
+                    let capped = |count: u64| cap.map_or(count, |most| count.min(most));
+                    all.values_mut().for_each(|count| *count = capped(*count));
+                    let mut want = all.clone();
+                    want.retain(|_, &mut count| filter.matches(count));
+                    let shown = format!("{expression}, k = {k}, {taken:?}, cap {cap:?}");
+                    let result = opened(&bytes).unwrap();
+                    result.verify().unwrap();
+                    assert!(contents(&result) == want, "{shown}");
+                    let mut rows = BTreeMap::new();
+                    all.values().for_each(|&count| *rows.entry(count).or_insert(0) += 1);
+                    assert_eq!(summary.histogram, Histogram::from_rows(rows), "{shown}");
+                    assert_eq!(summary.entries, want.len() as u64, "{shown}");
+                    assert_eq!(result.summary(), &summary);
+                    assert_eq!(summary, operation.summary().unwrap());
+                }
+            }
+        }
+    }
+    let database = opened(&database_of(&sample(0, 600), 5, StrandMode::Canonical, None)).unwrap();
+    let operation = SetOperation::parse("a").unwrap().input("a", &database).unwrap();
+    let error = operation.input_filter("b", CountFilter::at_least(2)).err().unwrap();
+    assert!(error.to_string().contains("no 'b'"));
+}
+
+#[test]
 fn only_counts_of_the_filter_are_written() {
     let k = 21;
     let databases: Vec<Vec<u8>> = (0..2)

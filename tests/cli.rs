@@ -252,11 +252,27 @@ fn rejects_malformed_fastq_and_damaged_gzip() {
 
 #[test]
 fn handles_empty_and_short_inputs() {
-    for input in [b"".as_slice(), b">x\nAC\n", b"@x\n\n+\n\n", b">x\nNNNN\n"] {
-        let output = run(&["count", "-k", "3"], input);
-        assert!(table(&output).is_empty());
+    // Nothing is counted, and a warning says why.
+    let cases: [(&[u8], &str); 5] = [
+        (b"", "no records"),
+        (b">x\nAC\n", "its one record has no 3 bases in a row"),
+        (b"@x\n\n+\n\n", "its one record has no 3 bases"),
+        (b">x\nNNNN\n>y\nACNGT\n", "none of its 2 records has 3 bases"),
+        (b">x\nACG\n", ""),
+    ];
+    for (input, warning) in cases {
+        for input in [input.to_vec(), gzip(input)] {
+            let output = run(&["count", "-k", "3"], &input);
+            let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+            if warning.is_empty() {
+                assert!(stderr.is_empty() && !table(&output).is_empty(), "{stderr}");
+            } else {
+                assert!(table(&output).is_empty());
+                let warned = stderr.starts_with("merkat: warning: ") && stderr.contains(warning);
+                assert!(warned, "{stderr}");
+            }
+        }
     }
-    assert!(table(&run(&["count", "-k", "3"], &gzip(b""))).is_empty());
 }
 
 #[test]
@@ -945,6 +961,107 @@ fn dump_filters_and_sorts_whatever_the_database_and_the_threads() {
 }
 
 #[test]
+fn dumps_have_only_the_kmers_of_a_prefix() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(200, 300));
+    let database = temp.path("counts.merkat");
+    for k in ["3", "21", "32", "33", "64", "65", "129", "256"] {
+        let count = ["count", "-k", k, "--format", "binary", "-o", &database, &input];
+        succeed(&count);
+        for sorted in [false, true] {
+            let sorted: &[&str] = if sorted { &["--sorted"] } else { &[] };
+            let all = rows(&succeed(&[&["dump", "-t", "3", &database][..], sorted].concat()));
+            for prefix in ["A", "cg", "TTG", "ACGTACGTACGTACGTACGTACGTACGTACGTAC", &"G".repeat(3)] {
+                if prefix.len() > k.parse().unwrap() {
+                    continue;
+                }
+                let upper = prefix.to_ascii_uppercase();
+                let starts = |(kmer, _): &&(String, u64)| kmer.starts_with(&upper);
+                let expected: Vec<_> = all.iter().filter(starts).cloned().collect();
+                for threads in ["1", "4"] {
+                    let args = ["dump", "-t", threads, "--prefix", prefix, &database];
+                    let found = rows(&succeed(&[&args[..], sorted].concat()));
+                    assert!(found == expected, "k={k} prefix={prefix} {sorted:?}");
+                }
+            }
+        }
+        // A k-mer of each first base, and none longer than k or of other bases.
+        let first: u64 = ["A", "C", "G", "T"]
+            .iter()
+            .map(|base| rows(&succeed(&["dump", "--prefix", base, &database])).len() as u64)
+            .sum();
+        assert_eq!(first, rows(&succeed(&["dump", &database])).len() as u64);
+        let longer = "A".repeat(k.parse::<usize>().unwrap() + 1);
+        let output = run(&["dump", "--prefix", &longer, &database], b"");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("more than k"));
+        let output = run(&["dump", "--prefix", "ACN", &database], b"");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("A, C, G and T"));
+    }
+}
+
+#[test]
+fn info_says_what_a_file_of_kmers_holds() {
+    let temp = TempDir::new();
+    // ACG (and CGT) three times, GTA (TAC) once, TAA once, AAA four times.
+    let input = temp.file("reads.fa", b">x\nACGTAAAAAA\n>y\nACGNT\n");
+    let database = temp.path("counts.merkat");
+    let lines = |output: Output| -> Vec<(String, String)> {
+        let text = String::from_utf8(succeed_output(output)).unwrap();
+        let split = |line: &str| line.split_once('\t').map(|(a, b)| (a.to_owned(), b.to_owned()));
+        text.lines().map(|line| split(line).unwrap()).collect()
+    };
+    succeed(&["count", "-k", "3", "--format", "binary", "-o", &database, &input]);
+    let expected = [
+        ("format", "merkat 4"),
+        ("k", "3"),
+        ("canonical", "true"),
+        ("kmers", "4"),
+        ("total", "9"),
+        ("unique", "2"),
+        ("largest", "4"),
+        ("min_count", "1"),
+        ("max_count", "-"),
+        ("counted", "4"),
+        ("counted_total", "9"),
+    ];
+    let expected: Vec<(String, String)> =
+        expected.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    assert_eq!(lines(run(&["info", &database], b"")), expected);
+    assert_eq!(lines(run(&["info"], &fs::read(&database).unwrap())), expected);
+    // Limits on counts leave some out.
+    let args = ["count", "-k", "3", "--format", "binary", "--min-count", "2", "--max-count", "3"];
+    succeed(&[&args[..], &["-o", &database, &input]].concat());
+    let found = lines(run(&["info", &database], b""));
+    for (name, value) in [("kmers", "1"), ("total", "3"), ("unique", "0"), ("largest", "3")] {
+        assert!(found.contains(&(name.to_owned(), value.to_owned())), "{name}: {found:?}");
+    }
+    for (name, value) in [("min_count", "2"), ("max_count", "3"), ("counted", "4")] {
+        assert!(found.contains(&(name.to_owned(), value.to_owned())), "{name}: {found:?}");
+    }
+    // KMC databases and KFF files, of one strand.
+    let kmc = temp.path("counts");
+    succeed(&["count", "-k", "5", "--forward", "--format", "kmc", "-o", &kmc, &input]);
+    let kff = temp.path("counts.kff");
+    succeed(&["count", "-k", "5", "--forward", "--format", "kff", "-o", &kff, &input]);
+    for (path, format) in [(kmc.clone(), "kmc"), (format!("{kmc}.kmc_suf"), "kmc"), (kff, "kff")] {
+        let found = lines(run(&["info", &path], b""));
+        let want = [("format", format), ("k", "5"), ("canonical", "false"), ("kmers", "5")];
+        let want: Vec<(String, String)> =
+            want.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        assert_eq!(found, want, "{path}");
+    }
+    let output = run(&["info", &input], b"");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not a merkat database"));
+}
+
+/// The output of a run that must have succeeded.
+fn succeed_output(output: Output) -> Vec<u8> {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    output.stdout
+}
+
+#[test]
 fn inputs_can_be_listed_in_files() {
     let temp = TempDir::new();
     let first = temp.file("first.fa", b">x\nACGTA\n");
@@ -1149,6 +1266,24 @@ fn ops_combine_databases_as_the_expression_says() {
     let mut repeated = expected.clone();
     repeated.retain(|_, count| *count >= 2);
     assert_eq!(combined("c + b + a", &["--min-count", "2", "-t", "1"]), repeated);
+    // Inputs limited, as NAME=N or N for the others, and counts capped.
+    let limited = |table: &BTreeMap<String, u64>, least: u64, most: u64| -> BTreeMap<String, u64> {
+        let mut table = table.clone();
+        table.retain(|_, count| (least..=most).contains(count));
+        table
+    };
+    let mut expected = limited(a, 2, u64::MAX);
+    for (kmer, count) in limited(b, 1, 1).iter().chain(&limited(c, 2, u64::MAX)) {
+        *expected.entry(kmer.clone()).or_insert(0) += count;
+    }
+    assert!(!expected.is_empty());
+    let args = ["--input-min-count", "2", "--input-max-count", "b=1", "--input-min-count", "b=1"];
+    assert_eq!(combined("a + b + c", &args), expected);
+    expected.values_mut().for_each(|count| *count = (*count).min(2));
+    assert_eq!(combined("a + b + c", &[&args[..], &["--count-cap", "2"]].concat()), expected);
+    expected.retain(|_, count| *count >= 2);
+    let capped = [&args[..], &["--count-cap", "2", "--min-count", "2"]].concat();
+    assert_eq!(combined("a + b + c", &capped), expected);
 
     // The histogram alone, of all k-mers of the result.
     let (a, b) = (named("a", 0), named("b", 1));
@@ -1173,6 +1308,9 @@ fn ops_combine_databases_as_the_expression_says() {
         (vec!["ops", "a", &a, &b, "-o", &out], "the expression has no 'b'"),
         (vec!["ops", "a +", &a, "-o", &out], "expression: expected a name"),
         (vec!["ops", "a", &a, "-o", &databases[0]], "output must not be an input file"),
+        (vec!["ops", "a", &a, "-o", &out, "--input-min-count", "c=2"], "no database is named 'c'"),
+        (vec!["ops", "a", &a, "-o", &out, "--input-max-count", "a=x"], "expected [NAME=]N"),
+        (vec!["ops", "a", &a, "-o", &out, "--count-cap", "0"], "--count-cap"),
     ] {
         let failed = run(&args, b"");
         let stderr = String::from_utf8_lossy(&failed.stderr);

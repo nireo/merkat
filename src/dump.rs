@@ -20,7 +20,7 @@ use crate::database::{
 use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row, push_word_rows};
 use crate::convert::LongKeys;
 use crate::sorted::{self, Batch, LongBatch, LongSorter, Sorter};
-use crate::table::key_bits;
+use crate::table::{Mixer, key_bits};
 use crate::table_wide::{HighKey, unmix_lo};
 use crate::{CountFilter, Error, OUTPUT_CHUNK};
 
@@ -36,6 +36,7 @@ const UNKNOWN: u64 = 1 << 36;
 pub struct Dump {
     threads: usize,
     filter: CountFilter,
+    prefix: Vec<u8>,
     sorted: bool,
     entries: Option<u64>,
     memory: u64,
@@ -178,6 +179,7 @@ impl Dump {
         Self {
             threads: threads.max(1),
             filter: CountFilter::default(),
+            prefix: Vec::new(),
             sorted: false,
             entries: None,
             memory: crate::total_memory() / 4 * 3,
@@ -188,6 +190,14 @@ impl Dump {
     /// Write only k-mers whose counts match `filter`.
     pub fn filter(mut self, filter: CountFilter) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Write only k-mers that start with these bases, as they are written: of
+    /// canonical k-mers, the smaller of a k-mer and its reverse complement. It
+    /// must be of A, C, G and T, in either case, and no longer than k.
+    pub fn prefix(mut self, prefix: &[u8]) -> Self {
+        self.prefix = prefix.to_ascii_uppercase();
         self
     }
 
@@ -272,6 +282,10 @@ impl Dump {
         finish: impl Fn(T) -> io::Result<()> + Sync,
     ) -> io::Result<Summary> {
         let failed = || io::Error::other(Error::WorkerFailed);
+        let prefix = (!self.prefix.is_empty())
+            .then(|| Prefix::new(&self.prefix, header))
+            .transpose()?;
+        let prefix = &prefix;
         let turns = Mutex::new(Turns {
             source,
             found: 0,
@@ -299,6 +313,7 @@ impl Dump {
                             let mut own = state();
                             let mut run = Run::default();
                             let mut decoded = Decoded::new();
+                            let mut chosen = Chosen::default();
                             // (Disconnected tickets: the writer has stopped.)
                             while tickets.recv().is_ok() {
                                 let found = turns_ref.lock().map_err(|_| failed())?.find(&mut run);
@@ -310,6 +325,10 @@ impl Dump {
                                 let mut output = Output::new(std::mem::take(&mut text), &mut keep);
                                 let decoded = &mut decoded;
                                 decode_run(&run, header, self.filter, decoded, |records| {
+                                    let records = match prefix {
+                                        Some(prefix) => prefix.select(records, &mut chosen),
+                                        None => records,
+                                    };
                                     consume(&mut own, records, &mut output)
                                 })?;
                                 text = std::mem::take(output.buffer());
@@ -449,6 +468,109 @@ impl Dump {
         })?;
         Ok(summary)
     }
+}
+
+/// K-mers that start with some bases: those whose keys, as words (see
+/// `crate::convert::words`), have these bits under these masks.
+struct Prefix {
+    /// Of every word that the prefix is in: which it is, its mask, and the
+    /// bits wanted there.
+    words: Vec<(usize, u64, u64)>,
+    keys: Keys,
+    mixer: Mixer,
+    long: Option<LongKeys>,
+    size: usize,
+}
+
+impl Prefix {
+    fn new(prefix: &[u8], header: DatabaseHeader) -> io::Result<Self> {
+        let k = header.k;
+        if prefix.len() > k {
+            let message = format!("the prefix has {} bases, more than k = {k}", prefix.len());
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        let n = k.div_ceil(32);
+        let mut words: Vec<(usize, u64, u64)> = Vec::new();
+        for (at, &base) in prefix.iter().enumerate() {
+            let Some(code) = b"ACGT".iter().position(|&known| known == base) else {
+                let message = "the prefix must be of A, C, G and T";
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            };
+            // The first base is the highest of the highest word.
+            let bit = 2 * (k - 1 - at);
+            let word = n - 1 - bit / 64;
+            let index = match words.iter().position(|&(known, ..)| known == word) {
+                Some(index) => index,
+                None => {
+                    words.push((word, 0, 0));
+                    words.len() - 1
+                }
+            };
+            words[index].1 |= 3 << (bit % 64);
+            words[index].2 |= (code as u64) << (bit % 64);
+        }
+        let keys = header.keys();
+        let size = header.extra();
+        Ok(Self {
+            words,
+            keys,
+            mixer: header.mixer(),
+            long: (keys != Keys::Packed).then(|| LongKeys::new(k, keys, size)),
+            size,
+        })
+    }
+
+    #[inline(always)]
+    fn matches(&self, words: &[u64]) -> bool {
+        self.words
+            .iter()
+            .all(|&(word, mask, wanted)| words[word] & mask == wanted)
+    }
+
+    /// The records with the prefix, in `chosen`.
+    fn select<'r>(&self, records: Records<'_>, chosen: &'r mut Chosen) -> Records<'r> {
+        chosen.values.clear();
+        chosen.counts.clear();
+        chosen.extra.clear();
+        let pairs = records.values.iter().zip(records.counts);
+        match &self.long {
+            None => {
+                for (&value, &count) in pairs {
+                    if self.matches(&[self.mixer.unmix(value)]) {
+                        chosen.values.push(value);
+                        chosen.counts.push(count);
+                    }
+                }
+            }
+            Some(long) => {
+                for ((&value, &count), extra) in pairs.zip(records.extra.chunks_exact(self.size)) {
+                    chosen.words.clear();
+                    long.push_words(value, extra, &mut chosen.words);
+                    if self.matches(&chosen.words) {
+                        chosen.values.push(value);
+                        chosen.counts.push(count);
+                        chosen.extra.extend_from_slice(extra);
+                    }
+                }
+            }
+        }
+        let size = if self.keys == Keys::Packed { 0 } else { self.size };
+        debug_assert_eq!(chosen.extra.len(), chosen.values.len() * size);
+        Records {
+            values: &chosen.values,
+            counts: &chosen.counts,
+            extra: &chosen.extra,
+        }
+    }
+}
+
+/// The records that a [`Prefix`] chose, and the words of a key.
+#[derive(Default)]
+struct Chosen {
+    values: Vec<u64>,
+    counts: Vec<u64>,
+    extra: Vec<u8>,
+    words: Vec<u64>,
 }
 
 /// Records of a block that match a filter.

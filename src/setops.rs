@@ -956,8 +956,11 @@ pub struct SetOperation<'a> {
     root: Node,
     names: Vec<String>,
     inputs: Vec<Option<&'a Database>>,
+    /// Which k-mers of each input are taken.
+    taken: Vec<CountFilter>,
     threads: usize,
     filter: CountFilter,
+    cap: Option<u64>,
 }
 
 impl<'a> SetOperation<'a> {
@@ -975,12 +978,15 @@ impl<'a> SetOperation<'a> {
             return Err(parser.error(format!("unexpected '{character}'")));
         }
         let inputs = vec![None; parser.names.len()];
+        let taken = vec![CountFilter::default(); parser.names.len()];
         Ok(Self {
             root: flatten(root),
             names: parser.names,
             inputs,
+            taken,
             threads: std::thread::available_parallelism().map_or(1, usize::from),
             filter: CountFilter::default(),
+            cap: None,
         })
     }
 
@@ -998,9 +1004,26 @@ impl<'a> SetOperation<'a> {
         Ok(self)
     }
 
+    /// Take only the k-mers of the database of `name` whose counts match
+    /// `filter`, as if it had no others [default: all of them].
+    pub fn input_filter(mut self, name: &str, filter: CountFilter) -> io::Result<Self> {
+        let Some(index) = self.names.iter().position(|known| known == name) else {
+            return Err(invalid_input(format!("the expression has no '{name}'")));
+        };
+        self.taken[index] = filter;
+        Ok(self)
+    }
+
     /// Work on up to `threads` threads, at least one [default: all cores].
     pub fn threads(mut self, threads: usize) -> Self {
         self.threads = threads.max(1);
+        self
+    }
+
+    /// Make the counts of the result that are larger than `most` that, before
+    /// [`Self::filter`] and the histogram see them [default: none are].
+    pub fn cap(mut self, most: Option<u64>) -> Self {
+        self.cap = most;
         self
     }
 
@@ -1082,7 +1105,17 @@ impl<'a> SetOperation<'a> {
         let (keys, size) = (header.keys(), header.extra());
         let (inputs, decoded) = (&mut scratch.inputs, &mut scratch.decoded);
         while slices.next(inputs, decoded, &mut scratch.sorting)?.is_some() {
-            let made = evaluate(&self.root, &inputs[..], keys, size, &mut scratch.pool);
+            for (records, &taken) in inputs.iter_mut().zip(&self.taken) {
+                if !taken.is_all() {
+                    retain(records, taken, size);
+                }
+            }
+            let mut made = evaluate(&self.root, &inputs[..], keys, size, &mut scratch.pool);
+            if let Some(most) = self.cap
+                && made.counts.iter().any(|&count| count > most)
+            {
+                made.to_mut().counts.iter_mut().for_each(|count| *count = (*count).min(most));
+            }
             scratch.tally.add_all(&made.counts);
             if let Some(sections) = &mut sections {
                 let records = if self.filter.is_all() {
@@ -1142,6 +1175,36 @@ fn evaluate<'r>(
         made = next;
     }
     made.pop().expect("an operator has operands")
+}
+
+/// Keep only the records whose counts match `filter`, of keys with `size`
+/// bytes beside their values.
+fn retain(records: &mut Records, filter: CountFilter, size: usize) {
+    let (least, most) = (filter.min_count, filter.max_count.unwrap_or(u64::MAX));
+    let n = records.len();
+    let (values, counts) = (&mut records.values[..n], &mut records.counts[..n]);
+    // Which records match is as good as random, so nothing branches on it:
+    // every record is copied, and the next one goes past it if it matches.
+    let mut kept = 0;
+    if size == 0 {
+        for index in 0..n {
+            let count = counts[index];
+            values[kept] = values[index];
+            counts[kept] = count;
+            kept += usize::from(count >= least && count <= most);
+        }
+    } else {
+        for index in 0..n {
+            let count = counts[index];
+            values[kept] = values[index];
+            counts[kept] = count;
+            records.extra.copy_within(index * size..(index + 1) * size, kept * size);
+            kept += usize::from(count >= least && count <= most);
+        }
+    }
+    records.values.truncate(kept);
+    records.counts.truncate(kept);
+    records.extra.truncate(kept * size);
 }
 
 /// Keep records that were made to be made again.
