@@ -741,8 +741,10 @@ impl PyDatabase {
     }
 
     /// Write the k-mers whose counts are within limits as headerless
-    /// `KMER<TAB>COUNT` rows, in alphabetical order if `sorted`.
-    #[pyo3(signature = (path, *, min_count = 1, max_count = None, sorted = false))]
+    /// `KMER<TAB>COUNT` rows, in alphabetical order if `sorted`, and only
+    /// those that start with `prefix` if there is one: canonical k-mers are
+    /// the smaller of a k-mer and its reverse complement.
+    #[pyo3(signature = (path, *, min_count = 1, max_count = None, sorted = false, prefix = None))]
     fn write_tsv(
         &self,
         py: Python<'_>,
@@ -750,11 +752,22 @@ impl PyDatabase {
         min_count: u64,
         max_count: Option<u64>,
         sorted: bool,
+        prefix: Option<&str>,
     ) -> PyResult<()> {
         let database = self.get_open()?;
         check_output_path(std::slice::from_ref(&self.path), &path)?;
+        let prefix = prefix.unwrap_or_default();
+        let (bases, k) = (prefix.len(), database.k());
+        if bases > k {
+            let message = format!("the prefix has {bases} bases, more than k = {k}");
+            return Err(PyValueError::new_err(message));
+        }
+        if !prefix.bytes().all(|base| b"ACGTacgt".contains(&base)) {
+            return Err(PyValueError::new_err("the prefix must be of A, C, G and T"));
+        }
         let dump = Dump::new(self.threads)
             .filter(make_filter(min_count, max_count))
+            .prefix(prefix.as_bytes())
             .sorted(sorted);
         py.detach(|| -> std::io::Result<()> {
             let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path)?);
@@ -1750,9 +1763,16 @@ fn open_database(py: Python<'_>, path: PathBuf, threads: Option<usize>) -> PyRes
 /// `output` if there is one. `databases` maps names to `Database` objects or
 /// paths. Returns the count spectrum of the result, as sorted `(count,
 /// frequency)` pairs, of all its k-mers, including those that `min_count` and
-/// `max_count` leave out of `output`.
+/// `max_count` leave out of `output`. `input_min_count` and `input_max_count`
+/// take only the k-mers of some counts of the databases: an int for all, or a
+/// dict of names to ints. `count_cap` makes larger counts of the result that,
+/// before `min_count`, `max_count` and the spectrum see them.
 #[pyfunction]
-#[pyo3(signature = (expression, databases, output = None, *, threads = None, min_count = 1, max_count = None))]
+#[pyo3(signature = (
+    expression, databases, output = None, *, threads = None, min_count = 1, max_count = None,
+    input_min_count = None, input_max_count = None, count_cap = None
+))]
+#[allow(clippy::too_many_arguments)]
 fn ops(
     py: Python<'_>,
     expression: &str,
@@ -1761,12 +1781,33 @@ fn ops(
     threads: Option<usize>,
     min_count: u64,
     max_count: Option<u64>,
+    input_min_count: Option<&Bound<'_, PyAny>>,
+    input_max_count: Option<&Bound<'_, PyAny>>,
+    count_cap: Option<u64>,
 ) -> PyResult<Vec<(u64, u64)>> {
     let threads = threads_or_all(threads)?;
+    if count_cap == Some(0) {
+        return Err(PyValueError::new_err("count_cap must be at least 1"));
+    }
     let mut operation = SetOperation::parse(expression)
         .map_err(map_io_error)?
         .threads(threads)
-        .filter(make_filter(min_count, max_count));
+        .filter(make_filter(min_count, max_count))
+        .cap(count_cap);
+    let names: Vec<String> = databases
+        .keys()
+        .iter()
+        .map(|name| name.extract())
+        .collect::<PyResult<_>>()
+        .map_err(|_| PyTypeError::new_err("database names must be strings"))?;
+    let least = input_limits(input_min_count, &names, "input_min_count")?;
+    let most = input_limits(input_max_count, &names, "input_max_count")?;
+    for ((name, least), most) in names.iter().zip(least).zip(most) {
+        if operation.names().contains(name) {
+            let filter = make_filter(least.unwrap_or(1), most);
+            operation = operation.input_filter(name, filter).map_err(map_io_error)?;
+        }
+    }
     let mut named: Vec<(String, Arc<Database>)> = Vec::with_capacity(databases.len());
     let mut paths = Vec::new();
     for (name, database) in databases.iter() {
@@ -2056,6 +2097,34 @@ fn filter_reads(
         }
     };
     Ok(summary.map_err(map_io_error)?.into())
+}
+
+/// The limit of every database of `names` that `value` says: an int for
+/// all, or a mapping of some names to ints.
+fn input_limits(
+    value: Option<&Bound<'_, PyAny>>,
+    names: &[String],
+    what: &str,
+) -> PyResult<Vec<Option<u64>>> {
+    let Some(value) = value else {
+        return Ok(vec![None; names.len()]);
+    };
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let mut limits = vec![None; names.len()];
+        for (name, limit) in dict.iter() {
+            let name: String = name.extract()?;
+            let Some(index) = names.iter().position(|known| *known == name) else {
+                let message = format!("{what} names '{name}', which is not a database");
+                return Err(PyValueError::new_err(message));
+            };
+            limits[index] = Some(limit.extract()?);
+        }
+        return Ok(limits);
+    }
+    let limit: u64 = value.extract().map_err(|_| {
+        PyTypeError::new_err(format!("{what} is an int, or a dict of names to ints"))
+    })?;
+    Ok(vec![Some(limit); names.len()])
 }
 
 /// A `Database` object, or one opened from a path, and its path.

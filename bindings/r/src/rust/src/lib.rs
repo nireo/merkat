@@ -918,15 +918,28 @@ fn rust_merkat_database_write_tsv(
     min_count: f64,
     max_count: Nullable<f64>,
     sorted: bool,
+    prefix: Nullable<&str>,
 ) -> Result<()> {
     let filter = parse_filter(min_count, max_count)?;
     let path = parse_path(path, "path")?;
+    let prefix = match prefix {
+        Nullable::NotNull(prefix) => prefix,
+        Nullable::Null => "",
+    };
     with_database(&db, |open| {
         check_output_path(std::slice::from_ref(&open.path), &path)?;
+        let (bases, k) = (prefix.len(), open.database.k());
+        if bases > k {
+            return Err(r_err(format!("the prefix has {bases} bases, more than k = {k}")));
+        }
+        if !prefix.bytes().all(|base| b"ACGTacgt".contains(&base)) {
+            return Err(r_err("the prefix must be of A, C, G and T"));
+        }
         let file = File::create(&path).map_err(r_err)?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
         Dump::new(open.threads)
             .filter(filter)
+            .prefix(prefix.as_bytes())
             .sorted(sorted)
             .write_file_tsv(open.database.file(), &mut writer)
             .map_err(r_err)?;
@@ -955,6 +968,7 @@ fn rust_merkat_database_close(db: Robj) -> Result<()> {
 /// named `names`, as `expression` says, write it to `output` if there is one,
 /// and return its spectrum.
 #[extendr]
+#[allow(clippy::too_many_arguments)]
 fn rust_merkat_ops(
     expression: &str,
     names: Strings,
@@ -963,14 +977,36 @@ fn rust_merkat_ops(
     threads: Nullable<f64>,
     min_count: f64,
     max_count: Nullable<f64>,
+    input_min_count: Doubles,
+    input_max_count: Doubles,
+    count_cap: Nullable<f64>,
 ) -> Result<List> {
     let threads = parse_threads(threads)?;
     let filter = parse_filter(min_count, max_count)?;
     let paths = parse_paths(paths)?;
+    let cap = match count_cap {
+        Nullable::NotNull(cap) => Some(parse_u64_arg(cap, "count_cap", 1)?),
+        Nullable::Null => None,
+    };
     let mut operation = SetOperation::parse(expression)
         .map_err(r_err)?
         .threads(threads)
-        .filter(filter);
+        .filter(filter)
+        .cap(cap);
+    // A limit of each input, NA for none.
+    let limit = |value: Rfloat, what: &str| match Option::<f64>::from(value) {
+        None => Ok(None),
+        Some(value) => parse_u64_arg(value, what, 0).map(Some),
+    };
+    let limits = input_min_count.iter().zip(input_max_count.iter());
+    for (name, (least, most)) in names.iter().zip(limits) {
+        let least = limit(least, "input_min_count")?.unwrap_or(1);
+        let most = limit(most, "input_max_count")?;
+        let filter = CountFilter { min_count: least, max_count: most };
+        if !name.is_na() && operation.names().iter().any(|known| known == name.as_ref()) {
+            operation = operation.input_filter(name.as_ref(), filter).map_err(r_err)?;
+        }
+    }
     let databases = paths
         .iter()
         .map(|path| Database::open(path).map_err(|error| r_err(format!("{}: {error}", path.display()))))

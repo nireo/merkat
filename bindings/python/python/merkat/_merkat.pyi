@@ -81,6 +81,7 @@ class Database:
         min_count: int = 1,
         max_count: int | None = None,
         sorted: bool = False,
+        prefix: str | None = None,
     ) -> None: ...
     def verify(self) -> None: ...
     def close(self) -> None: ...
@@ -259,6 +260,9 @@ def ops(
     threads: int | None = None,
     min_count: int = 1,
     max_count: int | None = None,
+    input_min_count: int | Mapping[str, int] | None = None,
+    input_max_count: int | Mapping[str, int] | None = None,
+    count_cap: int | None = None,
 ) -> list[tuple[int, int]]: ...
 
 def profile(

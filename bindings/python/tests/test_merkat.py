@@ -409,6 +409,14 @@ def test_file_counting_binary_tsv_and_database_reader(tmp_path: Path) -> None:
         db.write_tsv(dumped_tsv, min_count=2, max_count=3, sorted=True)
         limited = {kmer: count for kmer, count in expected.items() if 2 <= count <= 3}
         assert rows(dumped_tsv) == sorted(limited.items())
+        for prefix in ["A", "cg", "T" * db.k]:
+            db.write_tsv(dumped_tsv, prefix=prefix, sorted=True)
+            chosen = {kmer: count for kmer, count in expected.items() if kmer.startswith(prefix.upper())}
+            assert rows(dumped_tsv) == sorted(chosen.items())
+        with pytest.raises(ValueError, match="more than k"):
+            db.write_tsv(dumped_tsv, prefix="A" * (db.k + 1))
+        with pytest.raises(ValueError, match="A, C, G and T"):
+            db.write_tsv(dumped_tsv, prefix="AN")
         with pytest.raises(ValueError, match="input"):
             db.write_tsv(bin_path)
     assert bin_path.read_bytes() == raw
@@ -650,6 +658,27 @@ def test_ops_combine_databases(tmp_path: Path, k: int) -> None:
     assert rows == spectrum(left)
     with merkat.Database(out) as made:
         assert dict(made.items()) == {kmer: count for kmer, count in left.items() if count >= 2}
+
+    # Inputs limited, an int for all or by name, and counts capped.
+    def limited(counts: dict[str, int], least: int, most: int | None = None) -> PyCounterRef:
+        return PyCounterRef({kmer: n for kmer, n in counts.items() if n >= least and (most is None or n <= most)})
+
+    databases = dict(zip("abc", paths))
+    made = limited(a, 2) + limited(b, 2, 3) + limited(c, 2)
+    rows = merkat.ops("a + b + c", databases, out, input_min_count=2, input_max_count={"b": 3})
+    assert rows == spectrum(made)
+    capped = {kmer: min(count, 3) for kmer, count in made.items()}
+    rows = merkat.ops("a + b + c", databases, out, input_min_count={"a": 2, "b": 2, "c": 2},
+                      input_max_count={"b": 3}, count_cap=3, min_count=3)
+    assert rows == spectrum(capped)
+    with merkat.Database(out) as result:
+        assert dict(result.items()) == {kmer: count for kmer, count in capped.items() if count == 3}
+    with pytest.raises(ValueError, match="'d', which is not a database"):
+        merkat.ops("a", {"a": paths[0]}, input_min_count={"d": 2})
+    with pytest.raises(TypeError, match="input_max_count"):
+        merkat.ops("a", {"a": paths[0]}, input_max_count="2")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="count_cap"):
+        merkat.ops("a", {"a": paths[0]}, count_cap=0)
 
     with pytest.raises(ValueError, match="expected a name"):
         merkat.ops("a +", {"a": paths[0]})

@@ -279,6 +279,14 @@ merkat_database_write_tsv(db, dumped_tsv)
 assert_equal(sort_df(read_tsv(dumped_tsv)), exp_files)
 merkat_database_write_tsv(db, dumped_tsv, min_count = 2, sorted = TRUE)
 assert_equal(read_tsv(dumped_tsv), exp_ge2)
+for (prefix in c("A", "cg")) {
+  merkat_database_write_tsv(db, dumped_tsv, sorted = TRUE, prefix = prefix)
+  chosen <- exp_files[startsWith(exp_files$kmer, toupper(prefix)), ]
+  rownames(chosen) <- NULL
+  assert_equal(read_tsv(dumped_tsv), chosen, prefix)
+}
+assert_error(merkat_database_write_tsv(db, dumped_tsv, prefix = "AAAAAA"), "more than k")
+assert_error(merkat_database_write_tsv(db, dumped_tsv, prefix = "AN"), "A, C, G and T")
 assert_error(merkat_database_write_tsv(db, bin_path), "input")
 
 merkat_database_close(db)
@@ -486,6 +494,26 @@ assert_error(merkat_ops("a + b", c(a = ops_a)), "no database for 'b'")
 assert_error(merkat_ops("a", c(ops_a)), "must name every file")
 assert_error(merkat_ops("a", c(a = ops_a), output = ops_a), "must not be an input")
 assert_error(merkat_ops("a", c(a = file.path(tmp, "missing.merkat"))))
+# Inputs limited, a number for all or by name, and counts capped.
+union_of <- function(a, b) {
+  all <- rbind(a, b)
+  rows <- aggregate(count ~ kmer, data = all, FUN = sum)
+  rows[order(rows$kmer), ]
+}
+limited <- union_of(a_rows[a_rows$count >= 2, ], b_rows[b_rows$count == 1, ])
+rows <- merkat_ops("a + b", c(a = ops_a, b = ops_b), output = ops_out,
+                   input_min_count = c(a = 2), input_max_count = c(b = 1))
+assert_equal(rows, spectrum_of(limited$count))
+made <- read_all(ops_out)
+assert_equal(made$kmer, limited$kmer)
+assert_equal(made$count, limited$count)
+rows <- merkat_ops("a + b", c(a = ops_a, b = ops_b), output = ops_out, input_min_count = 2,
+                   count_cap = 2)
+capped <- union_of(a_rows[a_rows$count >= 2, ], b_rows[b_rows$count >= 2, ])
+assert_equal(read_all(ops_out)$count, pmin(capped$count, 2))
+assert_error(merkat_ops("a", c(a = ops_a), input_min_count = c(c = 2)), "'c', which is not a database")
+assert_error(merkat_ops("a", c(a = ops_a), input_max_count = c(1, 2)), "one number")
+assert_error(merkat_ops("a", c(a = ops_a), count_cap = 0), "count_cap")
 
 # Count matrices of databases.
 ops_c <- file.path(tmp, "ops_c.merkat")

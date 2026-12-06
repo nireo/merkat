@@ -396,9 +396,15 @@ merkat_database_read <- function(db, n = 100000) {
 #' "y.merkat")`. The result is written to `output` if there is one, with the
 #' k-mers whose counts are within limits. Returns its count spectrum as a
 #' data.frame, of all its k-mers.
+#'
+#' `input_min_count` and `input_max_count` take only the k-mers of some counts
+#' of the databases: a number for all, or numbers named after some of them, as
+#' `c(b = 2)`. `count_cap` makes larger counts of the result that, before
+#' `min_count`, `max_count` and the spectrum see them.
 #' @export
 merkat_ops <- function(expression, databases, output = NULL, threads = NULL,
-                       min_count = 1, max_count = NULL) {
+                       min_count = 1, max_count = NULL, input_min_count = NULL,
+                       input_max_count = NULL, count_cap = NULL) {
   expression <- .check_scalar_string(expression, "expression")
   databases <- unlist(databases)
   if (!is.character(databases) || is.null(names(databases)) || any(names(databases) == "")) {
@@ -411,10 +417,37 @@ merkat_ops <- function(expression, databases, output = NULL, threads = NULL,
   threads <- .check_optional_numeric(threads, "threads")
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
+  count_cap <- .check_optional_numeric(count_cap, "count_cap")
+  input_min_count <- .per_input(input_min_count, names(databases), "input_min_count")
+  input_max_count <- .per_input(input_max_count, names(databases), "input_max_count")
   .as_df(.unwrap(.Call(
     wrap__rust_merkat_ops, expression, names(databases), paths, output, threads,
-    min_count, max_count
+    min_count, max_count, input_min_count, input_max_count, count_cap
   )))
+}
+
+# A limit of every database of `names`, NA for none: a number for all, or
+# numbers named after some of them.
+.per_input <- function(x, names, what) {
+  limits <- rep(NA_real_, length(names))
+  if (is.null(x)) {
+    return(limits)
+  }
+  if (!is.numeric(x) || anyNA(x)) {
+    stop(sprintf("`%s` must be a number, or numbers named after databases", what), call. = FALSE)
+  }
+  if (is.null(names(x))) {
+    if (length(x) != 1L) {
+      stop(sprintf("`%s` must be one number, or name the databases", what), call. = FALSE)
+    }
+    return(rep(as.double(x), length(names)))
+  }
+  unknown <- setdiff(names(x), names)
+  if (length(unknown) > 0L) {
+    stop(sprintf("`%s` names '%s', which is not a database", what, unknown[1]), call. = FALSE)
+  }
+  limits[match(names(x), names)] <- as.double(x)
+  limits
 }
 
 #' Make a count matrix of databases, one for each sample
@@ -479,13 +512,19 @@ merkat_database_rewind <- function(db) {
 
 #' Write the k-mers of a merkat_database within limits on their counts to a TSV
 #' file, in alphabetical order if `sorted`
+#'
+#' With a `prefix`, only the k-mers that start with it are written: canonical
+#' k-mers are the smaller of a k-mer and its reverse complement.
 #' @export
-merkat_database_write_tsv <- function(db, path, min_count = 1, max_count = NULL, sorted = FALSE) {
+merkat_database_write_tsv <- function(db, path, min_count = 1, max_count = NULL, sorted = FALSE,
+                                      prefix = NULL) {
   path <- path.expand(.check_scalar_string(path, "path"))
   min_count <- .check_scalar_numeric(min_count, "min_count")
   max_count <- .check_optional_numeric(max_count, "max_count")
   sorted <- .check_scalar_logical(sorted, "sorted")
-  .unwrap(.Call(wrap__rust_merkat_database_write_tsv, db, path, min_count, max_count, sorted))
+  if (!is.null(prefix)) prefix <- .check_scalar_string(prefix, "prefix")
+  .unwrap(.Call(wrap__rust_merkat_database_write_tsv, db, path, min_count, max_count, sorted,
+                prefix))
   invisible(path)
 }
 
