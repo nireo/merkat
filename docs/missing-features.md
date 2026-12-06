@@ -16,10 +16,10 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 6 | KMC and KFF files | P1 | yes | **done** |
 | 7 | Packages and binaries | P1 | yes | build from source |
 | 8 | Python and R up to date | P1 | Python, compiled by hand | **done** |
-| 9 | Read filtering | P2 | yes | no |
+| 9 | Read filtering | P2 | yes | **done** |
 | 10 | BAM input | P2 | yes | no |
 | 11 | Command-line gaps | P2 | yes | **mostly done** |
-| 12 | Counts along reads | P3 | API only, in memory | API in Rust, Python and R; no command |
+| 12 | Counts along reads | P3 | API only, in memory | **done** |
 | 13 | Count matrix over samples | P3 | no; MKMC, a tool of its own | **done** |
 | 14 | Adding to a database | P3 | recount or union | no |
 
@@ -199,8 +199,14 @@ Breaking it again is fine: older versions are no longer read either.
 - **Add:** `merkat filter DB reads`, with all three, by number or share of k-mers.
 - **Better:** read pairs kept together (KMC #68); wrapped FASTA (KMC #57); gzip
   output (asked about in KMC #20); no database in memory.
-- **Needs:** nothing that is missing: lookups (4) and counts along reads (12)
-  are done.
+- **Done:** `merkat filter`, `Filter` in Rust, `merkat.filter_reads` in Python
+  and `merkat_filter` in R: reads kept by a number or share of their k-mers
+  found (counts from `--min-count` to `--max-count`), trimmed or masked, with
+  KMC's semantics and the same output; pairs kept together; FASTA wrapped or
+  not; gzip in and out. 10 million reads of 100 bases against a 1.7 GB database
+  of 31-mers, on 10 cores: 6.5 s and 2.3 GB (KMC 20.5 s and 4.7 GB); trimmed
+  6.7 s (KMC 23.8), masked 6.4 s (KMC 23.7); 9.0 s writing gzip.
+- **Left:** BAM (10).
 
 ### 10. BAM input
 
@@ -218,7 +224,7 @@ Breaking it again is fine: older versions are no longer read either.
 - [x] limits on counts and histograms in Python and R
 - [ ] bzip2 and zstd input (KMC dropped bzip2)
 - [ ] dumping k-mers with a given prefix, and an `info` command
-- [ ] `merkat profile` (feature 12)
+- [x] `merkat profile` (feature 12)
 - [ ] a warning, not silence, for input without any k-mer
 - [x] all cores by default in Python and R (feature 8)
 
@@ -234,7 +240,13 @@ Breaking it again is fine: older versions are no longer read either.
 - **Done:** `Database::counts_along` in Rust, `counts_along` and
   `counts_along_buffer` in Python and `merkat_database_counts_along` in R, on
   databases larger than memory: 45 ns a k-mer (KMC 199).
-- **Left:** the command, and many reads in one call, on all threads.
+- **Done too:** `merkat profile`, `Profile` in Rust, `merkat.profile` in Python
+  and `merkat_profile` in R write the counts along every read of files, a line
+  each: 6.4 s for 10 million reads of 100 bases on 10 cores. Many reads in one
+  call, on all threads: `Database::counts_along_many`, `counts_along_many`
+  (and `_buffer`) in Python, `merkat_database_counts_along_many` in R; 100,000
+  reads from Python in 0.11 s, against 4.2 s one at a time.
+- **Left:** compact binary output.
 
 ### 13. Count matrix over samples
 
@@ -285,6 +297,6 @@ README).
 5. Python and R up to date (8): done.
 6. The count matrix (13): done.
 7. Packages (7), so that nothing needs compiling.
-8. Read filtering (9), `merkat profile` (12) and the other command-line gaps
-   (11).
+8. Read filtering (9) and `merkat profile` (12): done. The other command-line
+   gaps (11).
 9. BAM (10), adding to a database (14), transforms (2).

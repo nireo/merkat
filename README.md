@@ -60,6 +60,20 @@ The human database above is 46.8 GB, twice the memory of this machine. It opens
 at once, and looking up four million k-mers in it takes 6 seconds and 1 GB of
 memory.
 
+**Reads against a database**: the first 10 million C. elegans R2 reads (100
+bases each), against the database of the R1 reads (263 million 31-mers, 1.7 GB,
+already in memory), on all 10 cores. merkat writes the same reads as KMC; its
+peak memory includes the 1.7 GB of the database, which it maps.
+
+| | merkat | KMC |
+|---|---:|---:|
+| Reads with a k-mer in the database (`filter`) | **6.4 s**, 2.3 GB | 20.5 s, 4.7 GB |
+| Cut short at the first k-mer of count < 2 (`--trim`) | **6.4 s**, 2.3 GB | 23.8 s, 4.8 GB |
+| Masked (`--mask`) | **6.4 s**, 2.3 GB | 23.7 s, 4.8 GB |
+| Counts of every k-mer of every read (`profile`) | 6.4 s, 2.1 GB | |
+
+From gzip, `filter` takes 7.4 s, and writing gzip too 9.0 s.
+
 **Set operations** on the databases of the C. elegans R1 and R2 reads (263 and
 330 million 31-mers), each writing a database, on all 10 cores. The tools take
 turns, so neither finds the other's input in memory; with the inputs already
@@ -148,6 +162,12 @@ merkat histogram counts.merkat > counts.hist
 merkat ops 'a * b' a=sample1.merkat b=sample2.merkat -o shared.merkat
 merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.merkat
 
+# Reads against a database: those without any of its k-mers, of pairs of files,
+# kept together; and the count of every k-mer of every read
+merkat filter human.merkat r1.fq.gz r2.fq.gz --max-kmers 0 -o clean1.fq.gz -p clean2.fq.gz
+merkat filter genome.merkat reads.fq.gz --min-count 3 --trim -o trimmed.fq
+merkat profile counts.merkat reads.fq.gz -o profile.tsv
+
 # A count matrix: a row for each k-mer, a column for each sample
 merkat matrix *.merkat -o matrix.tsv
 merkat matrix *.merkat -o matrix.npy --min-count 2 --min-samples 5
@@ -166,6 +186,15 @@ merkat convert counts.merkat -o counts.kff --min-count 2
   those that are not there. Either strand finds a k-mer, unless it was counted
   with `--forward`. Many at a time are much faster than one by one, and `-m` sets
   how many if the database does not fit in memory.
+- `filter` keeps the reads of which from `--min-kmers` to `--max-kmers` k-mers
+  are found (a number, or with a decimal point a share, such as 0.5), a k-mer
+  being found if its count is from `--min-count` to `--max-count`. `--trim` cuts
+  every read short where its first k-mer that is not found starts, and `--mask`
+  writes N for every base of those. With `-p`, the inputs are pairs of files,
+  and the two reads of a pair are kept or left out together. Reads are written
+  in their format, as they were read if they are kept whole. `profile` writes a
+  line for every read: its name, and the count of each of its k-mers. Outputs
+  ending in `.gz` are compressed.
 - `ops` reads the databases once and loads none of them. `+` is a union, `*` an
   intersection, `-` leaves out the k-mers of the right, and `~` subtracts its
   counts. `*` goes first. Counts of k-mers on both sides are added by `+` and
@@ -217,14 +246,15 @@ fn main() -> std::io::Result<()> {
     let one = database.get(b"ACGTACGTACGTACGTACGTACGTACGTACG")?;
     let many = database.get_many(["ACGT...", "TGCA..."].map(str::as_bytes))?;
     let coverage = database.counts_along(b"ACGTACGT...")?; // every k-mer of a read
-    println!("{one} {many:?} {coverage:?}");
+    let reads = database.counts_along_many([&b"ACGTACGT..."[..], b"TTGCA..."])?; // many reads
+    println!("{one} {many:?} {coverage:?} {:?}", reads.get(0));
     Ok(())
 }
 ```
 
 `ParallelCounter` counts on several threads, `DiskCounter` within a memory limit,
-`Database` looks k-mers up in a file without loading it, `SetOperation` combines
-databases, `Matrix` makes count matrices of them, and `Dump` exports them. `Convert` converts between merkat databases,
+`Database` looks k-mers up in a file without loading it, `Profile` and `Filter`
+look up the reads of files in one, `SetOperation` combines databases, `Matrix` makes count matrices of them, and `Dump` exports them. `Convert` converts between merkat databases,
 KMC databases and KFF files, and `Convert::from(counter)` writes what a `Counter`
 counted as one of them, letting go of each table once it is written.
 
@@ -250,8 +280,13 @@ with merkat.open_database("counts.merkat") as db:
     db["ACGTACGTACGTACGTACGTACGTACGTACG"]
     found = db.get_many(kmers)
     coverage = db.counts_along(read)
+    coverages = db.counts_along_many(reads)
     for kmer, count in db.items():
         ...
+
+# Reads against a database: those without its k-mers, and the counts along each
+merkat.filter_reads("human.merkat", [("r1.fq.gz", "r2.fq.gz")], ("out1.fq.gz", "out2.fq.gz"), max_kmers=0)
+merkat.profile(db, "reads.fq.gz", "profile.tsv")
 
 # The k-mers of both, written to a database; returns their spectrum
 merkat.ops("a * b", {"a": "x.merkat", "b": db}, "shared.merkat")
@@ -286,8 +321,14 @@ merkat_count_files_to_disk("reads.fastq.gz", output = "counts.merkat", k = 31, m
 db <- merkat_open_database("counts.merkat")
 db[c("ACGTACGTACGTACGTACGTACGTACGTACG")]
 coverage <- merkat_database_counts_along(db, read)
+coverages <- merkat_database_counts_along_many(db, reads)
 chunk <- merkat_database_read(db, n = 100000)
 merkat_database_close(db)
+
+# Reads against a database: those without its k-mers, and the counts along each
+merkat_filter("human.merkat", c("r1.fq.gz", "r2.fq.gz"), "out1.fq.gz",
+              paired_output = "out2.fq.gz", max_kmers = 0)
+merkat_profile("counts.merkat", "reads.fq.gz", "profile.tsv")
 
 # The k-mers of both, written to a database; returns their spectrum
 merkat_ops("a * b", c(a = "x.merkat", b = "y.merkat"), output = "shared.merkat")
