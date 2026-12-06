@@ -146,9 +146,11 @@ merkat count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
 # Within 4 GiB of memory
 merkat count -k 31 --memory 4G reads.fastq.gz -o counts.tsv
 
-# To a compact database, and back to text
+# To a compact database, and back to text; what it holds
 merkat count -k 31 --format binary reads.fastq.gz -o counts.merkat
 merkat dump --min-count 2 --sorted counts.merkat > counts.tsv
+merkat dump --prefix ACGT counts.merkat > acgt.tsv
+merkat info counts.merkat
 
 # Look k-mers up in a database, which need not fit in memory
 merkat query counts.merkat ACGTACGTACGTACGTACGTACGTACGTACG
@@ -161,6 +163,7 @@ merkat histogram counts.merkat > counts.hist
 # Combine databases: the k-mers of both, and those of either but not of a third
 merkat ops 'a * b' a=sample1.merkat b=sample2.merkat -o shared.merkat
 merkat ops '(a + b) - c' a=x.merkat b=y.merkat c=contamination.merkat -o clean.merkat
+merkat ops 'a - b' a=x.merkat b=y.merkat --input-min-count b=2 --count-cap 255 -o out.merkat
 
 # Reads against a database: those without any of its k-mers, of pairs of files,
 # kept together; and the count of every k-mer of every read
@@ -199,7 +202,15 @@ merkat convert counts.merkat -o counts.kff --min-count 2
   intersection, `-` leaves out the k-mers of the right, and `~` subtracts its
   counts. `*` goes first. Counts of k-mers on both sides are added by `+` and
   the smaller kept by `*`; `+[max]`, `*[sum]` and the like choose another of
-  sum, min, max, left, right, and for `*`, diff.
+  sum, min, max, left, right, and for `*`, diff. `--input-min-count` and
+  `--input-max-count` take only the k-mers of some counts of an input (NAME=N,
+  or N for all), and `--count-cap` writes larger counts of the result as the
+  cap.
+- `info` says what a database holds, a line each: its format, k, strands,
+  k-mers, the sum and the largest of their counts, its limits on counts, and
+  what was counted; of KMC databases and KFF files, their format, k, strands
+  and k-mers. `dump --prefix` writes only the k-mers that start with some bases.
+- `count` warns when the input has no k-mer.
 - `matrix` reads the databases once, as `ops` does, and writes a row for every
   k-mer that from `--min-samples` to `--max-samples` of them have, with its count
   in each (0 if it is less than `--min-count`), or with `--presence` 1 or 0. A

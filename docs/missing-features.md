@@ -18,7 +18,7 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 8 | Python and R up to date | P1 | Python, compiled by hand | **done** |
 | 9 | Read filtering | P2 | yes | **done** |
 | 10 | BAM input | P2 | yes | no |
-| 11 | Command-line gaps | P2 | yes | **mostly done** |
+| 11 | Command-line gaps | P2 | yes | **done** but bzip2 and zstd |
 | 12 | Counts along reads | P3 | API only, in memory | **done** |
 | 13 | Count matrix over samples | P3 | no; MKMC, a tool of its own | **done** |
 | 14 | Adding to a database | P3 | recount or union | no |
@@ -223,9 +223,11 @@ Breaking it again is fine: older versions are no longer read either.
 - [x] binary output to stdout with limited memory
 - [x] limits on counts and histograms in Python and R
 - [ ] bzip2 and zstd input (KMC dropped bzip2)
-- [ ] dumping k-mers with a given prefix, and an `info` command
+- [x] dumping k-mers with a given prefix, and an `info` command
+- [x] limits on the counts of each input of `ops`, and a cap on counts (KMC's
+  `-ci`, `-cx` and `-cs`)
 - [x] `merkat profile` (feature 12)
-- [ ] a warning, not silence, for input without any k-mer
+- [x] a warning, not silence, for input without any k-mer
 - [x] all cores by default in Python and R (feature 8)
 
 ## P3: beyond KMC
@@ -297,6 +299,6 @@ README).
 5. Python and R up to date (8): done.
 6. The count matrix (13): done.
 7. Packages (7), so that nothing needs compiling.
-8. Read filtering (9) and `merkat profile` (12): done. The other command-line
-   gaps (11).
+8. Read filtering (9), `merkat profile` (12) and the other command-line gaps
+   (11): done, but bzip2 and zstd input.
 9. BAM (10), adding to a database (14), transforms (2).

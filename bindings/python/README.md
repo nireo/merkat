@@ -39,6 +39,7 @@ with merkat.open_database("counts.merkat") as db:
     # them all and where those of each end, as two uint64 buffers
     coverages = db.counts_along_many(reads)
     counts, ends = db.counts_along_many_buffer(reads)
+    db.write_tsv("acgt.tsv", prefix="ACGT", sorted=True)  # the k-mers starting so
     for kmer, count in db.items():
         ...
 
@@ -56,6 +57,9 @@ merkat.filter_reads(db, "reads.fq", "trimmed.fq", min_count=3, trim=True)
 # by name: Database objects or paths. Returns the spectrum of the result.
 spectrum = merkat.ops("(a + b) - c", {"a": "x.merkat", "b": "y.merkat", "c": "z.merkat"},
                       "out.merkat")
+# Only the k-mers of c seen twice or more, and counts of at most 255
+merkat.ops("a - c", {"a": "x.merkat", "c": "z.merkat"}, "out.merkat",
+           input_min_count={"c": 2}, count_cap=255)
 
 # A count matrix of databases, one for each sample, in one pass over them:
 # NumPy arrays of the k-mers and of their counts (a row each, a column for each

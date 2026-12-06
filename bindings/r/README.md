@@ -46,6 +46,7 @@ db[c("ACGTACGTACGTACGTACGTACGTACGTACG", "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT")]
 coverage <- merkat_database_counts_along(db, "ACGTACGTACGTACGTACGTACGTACGTACGTT")
 coverages <- merkat_database_counts_along_many(db, reads)  # a vector for each, on every core
 chunk <- merkat_database_read(db, n = 100000)
+merkat_database_write_tsv(db, "acgt.tsv", prefix = "ACGT", sorted = TRUE)  # starting so
 merkat_database_close(db)
 
 # Reads of files, as `merkat profile` and `merkat filter` read them: a line of
@@ -63,6 +64,9 @@ merkat_filter("counts.merkat", "reads.fq", "trimmed.fq", min_count = 3, trim = T
 # returns the spectrum of the result
 spectrum <- merkat_ops("(a + b) - c", c(a = "x.merkat", b = "y.merkat", c = "z.merkat"),
                        output = "out.merkat")
+# Only the k-mers of c seen twice or more, and counts of at most 255
+merkat_ops("a - c", c(a = "x.merkat", c = "z.merkat"), output = "out.merkat",
+           input_min_count = c(c = 2), count_cap = 255)
 
 # A count matrix of databases, one for each sample, in one pass over them: an
 # integer matrix with the k-mers as row names and the samples as column names
