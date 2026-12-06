@@ -204,8 +204,8 @@ Breaking it again is fine: older versions are no longer read either.
   found (counts from `--min-count` to `--max-count`), trimmed or masked, with
   KMC's semantics and the same output; pairs kept together; FASTA wrapped or
   not; gzip in and out. 10 million reads of 100 bases against a 1.7 GB database
-  of 31-mers, on 10 cores: 6.5 s and 2.3 GB (KMC 20.5 s and 4.7 GB); trimmed
-  6.7 s (KMC 23.8), masked 6.4 s (KMC 23.7); 9.0 s writing gzip.
+  of 31-mers, on 10 cores: 6.4 s and 2.3 GB (KMC 20.5 s and 4.7 GB); trimmed
+  6.4 s (KMC 23.8), masked 6.4 s (KMC 23.7); from gzip into gzip 9.2 s.
 - **Left:** BAM (10).
 
 ### 10. BAM input

@@ -72,7 +72,7 @@ peak memory includes the 1.7 GB of the database, which it maps.
 | Masked (`--mask`) | **6.4 s**, 2.3 GB | 23.7 s, 4.8 GB |
 | Counts of every k-mer of every read (`profile`) | 6.4 s, 2.1 GB | |
 
-From gzip, `filter` takes 7.4 s, and writing gzip too 9.0 s.
+From gzip, `filter` takes 7.4 s, and 9.2 s writing gzip too.
 
 **Set operations** on the databases of the C. elegans R1 and R2 reads (263 and
 330 million 31-mers), each writing a database, on all 10 cores. The tools take
