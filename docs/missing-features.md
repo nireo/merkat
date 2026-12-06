@@ -139,7 +139,7 @@ Breaking it again is fine: older versions are no longer read either.
   in 0.70 s (KMC 2.03 s), KFF to KMC in 1.17 s (KMC 1.37 s), and to or from
   merkat's own in 0.9 to 1.4 s; within `-m 1G`, under 730 MB and 2.4 s. Counting
   straight into either takes 4.3 to 4.9 s, also within 1 GiB, where KMC takes 22 s
-  (`benches/convert.py`, and the README).
+  (`benches/convert.py`, and docs/benchmarks.md).
 - **Left:** KMC databases as input to `count` (`-fkmc`); `convert` them first.
   KMC counts stop at 4294967295, as KMC's own do, and so do KFF counts of
   `count` for k ≤ 256.
@@ -287,8 +287,8 @@ Breaking it again is fine: older versions are no longer read either.
 
 Exact counts without a cap; format and compression detected from the content
 (KMC's `-fa` failed on wrapped FASTA in a test, and needs `-fm`); Python and R
-bindings that count and query; an MIT license; counting speed and memory (see the
-README).
+bindings that count and query; an MIT license; counting speed and memory (see
+docs/benchmarks.md).
 
 ## Suggested order
 
