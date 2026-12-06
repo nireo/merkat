@@ -1414,3 +1414,341 @@ fn matrix_has_a_column_of_counts_for_each_database() {
         assert!(!failed.status.success() && stderr.contains(message), "{args:?}: {stderr}");
     }
 }
+
+/// The counts of a database, and of what is not in it, as it is looked up.
+struct Counts {
+    k: usize,
+    table: BTreeMap<String, u64>,
+}
+
+impl Counts {
+    fn of(kmer: &[u8], table: &BTreeMap<String, u64>) -> u64 {
+        let reverse: Vec<u8> = kmer
+            .iter()
+            .rev()
+            .map(|&base| match base {
+                b'A' => b'T',
+                b'C' => b'G',
+                b'G' => b'C',
+                _ => b'A',
+            })
+            .collect();
+        let canonical = kmer.min(&reverse[..]);
+        let valid = kmer.iter().all(|base| b"ACGT".contains(base));
+        let key = std::str::from_utf8(canonical).unwrap();
+        valid
+            .then(|| table.get(key).copied())
+            .flatten()
+            .unwrap_or(0)
+    }
+
+    fn along(&self, sequence: &[u8]) -> Vec<u64> {
+        let upper = sequence.to_ascii_uppercase();
+        upper
+            .windows(self.k)
+            .map(|kmer| Self::of(kmer, &self.table))
+            .collect()
+    }
+}
+
+/// FASTQ reads of the genome of [`reads`] and of another, some lowercase and
+/// some too short for a k-mer, named in order.
+fn fastq_reads(number: usize, seed: u64) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
+    let fasta = reads(1, 2999);
+    let genome = &fasta[3..fasta.len() - 1];
+    let mut state = seed;
+    let mut random = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    let mut text = Vec::new();
+    let mut reads = Vec::new();
+    for index in 0..number {
+        let length = if index % 11 == 0 {
+            random() % 25
+        } else {
+            60 + random() % 120
+        };
+        let start = random() % (genome.len() - length);
+        let mut sequence: Vec<u8> = match index % 4 {
+            0 => (0..length).map(|_| b"ACGT"[random() % 4]).collect(),
+            _ => genome[start..start + length].to_vec(),
+        };
+        if index % 3 == 0 && length > 0 {
+            sequence[random() % length] = b'N';
+        }
+        if index % 7 == 0 {
+            sequence.make_ascii_lowercase();
+        }
+        let name = format!("r{seed}.{index}");
+        text.extend_from_slice(format!("@{name} some description\n").as_bytes());
+        text.extend_from_slice(&sequence);
+        text.extend_from_slice(b"\n+\n");
+        text.extend(std::iter::repeat_n(b'I', length));
+        text.push(b'\n');
+        reads.push((name, sequence));
+    }
+    (text, reads)
+}
+
+/// A database of the reads of [`reads`], and its counts.
+fn read_database(temp: &TempDir, k: usize) -> (String, Counts) {
+    let input = temp.file("genome.fa", &reads(300, 150));
+    let database = temp.path("genome.merkat");
+    let k_text = k.to_string();
+    succeed(&[
+        "count", "-k", &k_text, "--format", "binary", "-o", &database, &input,
+    ]);
+    let table = table(&succeed(&["count", "-k", &k_text, &input]));
+    (database, Counts { k, table })
+}
+
+#[test]
+fn profiles_have_the_counts_of_every_kmer_of_every_read() {
+    let temp = TempDir::new();
+    for k in [9, 31, 45] {
+        let (database, counts) = read_database(&temp, k);
+        let (text, reads) = fastq_reads(400, k as u64);
+        let input = temp.file("reads.fq", &text);
+        let mut expected = String::new();
+        for (name, sequence) in &reads {
+            expected += name;
+            for count in counts.along(sequence) {
+                expected += &format!("\t{count}");
+            }
+            expected += "\n";
+        }
+        for threads in ["1", "4"] {
+            let output = succeed(&["profile", "-t", threads, &database, &input]);
+            assert!(
+                output.stdout == expected.as_bytes(),
+                "k={k}, threads={threads}"
+            );
+        }
+        // From stdin and compressed, into a compressed file, with a summary.
+        let compressed = temp.path("profile.tsv.gz");
+        let output = run(
+            &["profile", &database, "-o", &compressed, "--progress"],
+            &gzip(&text),
+        );
+        assert!(output.status.success() && output.stdout.is_empty());
+        let mut found = String::new();
+        flate2::read::MultiGzDecoder::new(fs::File::open(&compressed).unwrap())
+            .read_to_string(&mut found)
+            .unwrap();
+        assert!(found == expected, "k={k}");
+        let summary = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            summary.starts_with(&format!("{} reads, ", reads.len())),
+            "{summary}"
+        );
+    }
+}
+
+#[test]
+fn filters_keep_trim_and_mask_reads_by_their_kmers() {
+    let temp = TempDir::new();
+    let k = 25;
+    let (database, counts) = read_database(&temp, k);
+    let (text, reads) = fastq_reads(500, 3);
+    let input = temp.file("reads.fq", &text);
+    let record = |name: &str, sequence: &[u8]| {
+        let mut text = format!("@{name} some description\n").into_bytes();
+        text.extend_from_slice(sequence);
+        text.extend_from_slice(b"\n+\n");
+        text.extend(std::iter::repeat_n(b'I', sequence.len()));
+        text.push(b'\n');
+        text
+    };
+    let found = |sequence: &[u8], least: u64| -> Vec<bool> {
+        counts
+            .along(sequence)
+            .into_iter()
+            .map(|count| count >= least)
+            .collect()
+    };
+    // Which reads are kept, by how many of their k-mers are found.
+    let kept = |args: &[&str], keep: &dyn Fn(usize, usize) -> bool, least: u64| {
+        let expected: Vec<u8> = reads
+            .iter()
+            .filter(|(_, sequence)| {
+                let found = found(sequence, least);
+                keep(found.iter().filter(|&&found| found).count(), found.len())
+            })
+            .flat_map(|(name, sequence)| record(name, sequence))
+            .collect();
+        let output = succeed(&[&["filter", &database, &input][..], args].concat());
+        assert!(output.stdout == expected, "{args:?}");
+    };
+    kept(&[], &|hits, _| hits >= 1, 1);
+    kept(&["--max-kmers", "0"], &|hits, _| hits == 0, 1);
+    kept(
+        &["--min-kmers", "0.5", "-t", "3"],
+        &|hits, all| all > 0 && hits * 2 >= all,
+        1,
+    );
+    kept(
+        &["--min-kmers", "10", "--max-kmers", "40"],
+        &|hits, _| (10..=40).contains(&hits),
+        1,
+    );
+    kept(&["--min-count", "3"], &|hits, _| hits >= 1, 3);
+    // Reads cut short at their first k-mer that is not found.
+    let trimmed: Vec<u8> = reads
+        .iter()
+        .filter_map(|(name, sequence)| {
+            let found = found(sequence, 1);
+            match found.iter().position(|&found| !found) {
+                None if !found.is_empty() => Some(record(name, sequence)),
+                Some(first) if first > 0 => Some(record(name, &sequence[..first + k - 1])),
+                _ => None,
+            }
+        })
+        .flatten()
+        .collect();
+    assert!(succeed(&["filter", &database, &input, "--trim"]).stdout == trimmed);
+    // Every base of a k-mer that is not found masked.
+    let masked: Vec<u8> = reads
+        .iter()
+        .flat_map(|(name, sequence)| {
+            let mut sequence = sequence.clone();
+            for (at, found) in found(&sequence.clone(), 1).into_iter().enumerate() {
+                if !found {
+                    sequence[at..at + k].fill(b'N');
+                }
+            }
+            record(name, &sequence)
+        })
+        .collect();
+    let output = temp.path("masked.fq.gz");
+    let mask = [
+        "filter",
+        &database,
+        &input,
+        "--mask",
+        "-o",
+        &output,
+        "--progress",
+    ];
+    let summary = String::from_utf8(succeed(&mask).stderr).unwrap();
+    assert!(
+        summary.contains(&format!("{} reads written", reads.len())),
+        "{summary}"
+    );
+    let mut found_text = Vec::new();
+    flate2::read::MultiGzDecoder::new(fs::File::open(&output).unwrap())
+        .read_to_end(&mut found_text)
+        .unwrap();
+    assert!(found_text == masked);
+}
+
+#[test]
+fn filters_keep_pairs_together() {
+    let temp = TempDir::new();
+    let (database, counts) = read_database(&temp, 21);
+    let (first_text, first) = fastq_reads(300, 5);
+    let (second_text, second) = fastq_reads(300, 6);
+    let inputs = [
+        temp.file("r1.fq", &first_text),
+        temp.file("r2.fq", &second_text),
+    ];
+    let hits = |sequence: &[u8]| {
+        counts
+            .along(sequence)
+            .iter()
+            .filter(|&&count| count > 0)
+            .count()
+    };
+    let outputs = [temp.path("out1.fq"), temp.path("out2.fq")];
+    let args = [
+        "filter",
+        &database,
+        &inputs[0],
+        &inputs[1],
+        "-o",
+        &outputs[0],
+        "-p",
+        &outputs[1],
+    ];
+    succeed(&args);
+    let kept: Vec<usize> = (0..first.len())
+        .filter(|&index| hits(&first[index].1) + hits(&second[index].1) > 0)
+        .collect();
+    assert!(kept.len() < first.len() && !kept.is_empty());
+    for (output, (text, reads)) in outputs
+        .iter()
+        .zip([(&first_text, &first), (&second_text, &second)])
+    {
+        let expected: Vec<&str> = std::str::from_utf8(text)
+            .unwrap()
+            .split_inclusive('\n')
+            .collect::<Vec<_>>()
+            .chunks(4)
+            .enumerate()
+            .filter(|(index, _)| kept.contains(index))
+            .flat_map(|(_, lines)| lines.iter().copied())
+            .collect();
+        assert_eq!(fs::read_to_string(output).unwrap(), expected.concat());
+        assert_eq!(reads.len(), 300);
+    }
+    // Mistakes in pairs.
+    let error = |args: &[&str]| {
+        let output = run(args, b"");
+        assert!(!output.status.success(), "{args:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let half = second_text
+        .iter()
+        .enumerate()
+        .filter(|&(_, &byte)| byte == b'\n')
+        .nth(4 * 150 - 1)
+        .unwrap()
+        .0;
+    let shorter = temp.file("short.fq", &second_text[..=half]);
+    let mut message = error(&[
+        "filter",
+        &database,
+        &inputs[0],
+        &shorter,
+        "-o",
+        &outputs[0],
+        "-p",
+        &outputs[1],
+    ]);
+    assert!(
+        message.contains("short.fq") && message.contains("fewer reads than"),
+        "{message}"
+    );
+    message = error(&[
+        "filter",
+        &database,
+        &inputs[0],
+        "-o",
+        &outputs[0],
+        "-p",
+        &outputs[1],
+    ]);
+    assert!(message.contains("in pairs"), "{message}");
+    let compressed = temp.path("out2.fq.gz");
+    message = error(&[
+        "filter",
+        &database,
+        &inputs[0],
+        &inputs[1],
+        "-o",
+        &outputs[0],
+        "-p",
+        &compressed,
+    ]);
+    assert!(message.contains("'.gz'"), "{message}");
+    message = error(&["filter", &database, &inputs[0], "--min-kmers", "1.5"]);
+    assert!(message.contains("from 0.0 to 1.0"), "{message}");
+    message = error(&["filter", &database, &inputs[0], "--trim", "--mask"]);
+    assert!(message.contains("cannot be used with"), "{message}");
+    message = error(&["filter", &database, &inputs[0], "-o", &inputs[0]]);
+    assert!(fs::read(&inputs[0]).unwrap() == first_text, "{message}");
+    message = error(&["profile", &inputs[0], &inputs[1]]);
+    assert!(message.contains("expected a merkat database"), "{message}");
+}

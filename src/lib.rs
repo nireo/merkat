@@ -19,6 +19,7 @@ mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
 mod query;
+mod reads;
 mod setops;
 mod sink;
 mod sortcount;
@@ -36,12 +37,13 @@ pub use dump::Dump;
 pub use histogram::Histogram;
 use histogram::Tally;
 pub use input::InputStats;
-pub use lookup::Database;
+pub use lookup::{CountsAlong, Database};
 pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
+pub use reads::{Action, Filter, Limit, Profile, ReadsSummary};
 pub use setops::SetOperation;
 use sink::{Output, push_mixed_rows, push_row, push_wide_row, write_ordered};
 use table::PackedCounts;

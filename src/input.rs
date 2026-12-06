@@ -488,27 +488,7 @@ fn decompress_concurrently<R: Read + Send + 'static>(
     let (recycle, recycled) = crossbeam_channel::bounded::<Vec<u8>>(8);
     let decoding = std::thread::Builder::new()
         .name("decoder".into())
-        .spawn(move || {
-            loop {
-                // Buffers keep their full length; the decoded bytes follow
-                // the first `gzip::WINDOW`.
-                let mut chunk = recycled
-                    .try_recv()
-                    .unwrap_or_else(|_| vec![0; DECODED_BUFFER_SIZE]);
-                match decoder.read_chunk(&mut chunk) {
-                    Ok(0) => return, // End of stream: dropping the sender signals EOF.
-                    Ok(len) => {
-                        if sender.send(Ok((chunk, len))).is_err() {
-                            return; // The parser stopped early.
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        return;
-                    }
-                }
-            }
-        })?;
+        .spawn(move || decode_chunks(&mut decoder, &sender, &recycled))?;
     let mut chunks = Decoded {
         source: DecoderThread { receiver, recycle },
         chunk: Vec::new(),
@@ -524,6 +504,102 @@ fn decompress_concurrently<R: Read + Send + 'static>(
     decoding
         .join()
         .map_err(|_| io::Error::other("gzip decoder failed"))
+}
+
+/// Send what `decoder` decodes, a chunk at a time, until the end of its
+/// stream, an error, or no one takes them any more.
+fn decode_chunks<R: Read>(
+    decoder: &mut gzip::GzDecoder<R>,
+    sender: &crossbeam_channel::Sender<io::Result<(Vec<u8>, usize)>>,
+    recycled: &crossbeam_channel::Receiver<Vec<u8>>,
+) {
+    loop {
+        // Buffers keep their full length; the decoded bytes follow the first
+        // `gzip::WINDOW`.
+        let mut chunk = recycled
+            .try_recv()
+            .unwrap_or_else(|_| vec![0; DECODED_BUFFER_SIZE]);
+        match decoder.read_chunk(&mut chunk) {
+            Ok(0) => return, // End of stream: dropping the sender signals EOF.
+            Ok(len) => {
+                if sender.send(Ok((chunk, len))).is_err() {
+                    return; // The parser stopped early.
+                }
+            }
+            Err(error) => {
+                let _ = sender.send(Err(error));
+                return;
+            }
+        }
+    }
+}
+
+/// The decoded bytes of a FASTA or FASTQ file, or of stdin if `path` is '-',
+/// gzip or not as its first bytes say. A large gzip file is decompressed on up
+/// to `decoders` threads, and a stream on a thread of its own.
+pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Send>> {
+    if path.as_os_str() == "-" {
+        return decoded_stream(io::stdin());
+    }
+    let file = File::open(path)?;
+    #[cfg(any(unix, windows))]
+    if decoders > 1 && concurrent_file(path) {
+        let metadata = file.metadata()?;
+        let mut magic = [0; 2];
+        if metadata.is_file()
+            && metadata.len() >= pargz::MIN_FILE
+            && pargz::read_at(&file, &mut magic, 0)? == 2
+            && magic == [0x1f, 0x8b]
+        {
+            let decoder = pargz::ParallelDecoder::new(file, metadata.len(), decoders)?;
+            return Ok(Box::new(Decoded {
+                source: decoder,
+                chunk: Vec::new(),
+                unread: 0..0,
+            }));
+        }
+        // Looking at the start of the file has moved past it.
+        #[cfg(windows)]
+        if metadata.is_file() {
+            io::Seek::rewind(&mut &file)?;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = decoders;
+    decoded_stream(file)
+}
+
+/// The decoded bytes of a stream, as [`decoded`] has them.
+fn decoded_stream<R: Read + Send + 'static>(mut reader: R) -> io::Result<Box<dyn BufRead + Send>> {
+    let mut magic = [0; 2];
+    let mut size = 0;
+    while size < magic.len() {
+        match reader.read(&mut magic[size..]) {
+            Ok(0) => break,
+            Ok(n) => size += n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let reader = io::Cursor::new(magic).take(size as u64).chain(reader);
+    if size < 2 || magic != [0x1f, 0x8b] {
+        return Ok(Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)));
+    }
+    let (sender, receiver) = crossbeam_channel::bounded(4);
+    let (recycle, recycled) = crossbeam_channel::bounded(8);
+    let mut decoder = gzip::GzDecoder::new(reader);
+    let thread = std::thread::Builder::new()
+        .name("decoder".into())
+        .spawn(move || decode_chunks(&mut decoder, &sender, &recycled))?;
+    Ok(Box::new(Decoded {
+        source: DecodingThread {
+            receiver,
+            recycle,
+            thread: Some(thread),
+        },
+        chunk: Vec::new(),
+        unread: 0..0,
+    }))
 }
 
 /// Where decoded chunks come from.
@@ -559,6 +635,34 @@ impl DecodedSource for DecoderThread {
             Ok(chunk) => chunk.map(|(chunk, len)| (chunk, gzip::WINDOW..gzip::WINDOW + len)),
             // The decoder finished (or failed after reporting its error).
             Err(_) => Ok((Vec::new(), 0..0)),
+        }
+    }
+}
+
+/// Decompresses a stream on a thread of its own, for as long as it is read.
+struct DecodingThread {
+    receiver: crossbeam_channel::Receiver<io::Result<(Vec<u8>, usize)>>,
+    recycle: crossbeam_channel::Sender<Vec<u8>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DecodedSource for DecodingThread {
+    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        if used.len() == DECODED_BUFFER_SIZE {
+            let _ = self.recycle.try_send(used);
+        }
+        match self.receiver.recv() {
+            Ok(chunk) => chunk.map(|(chunk, len)| (chunk, gzip::WINDOW..gzip::WINDOW + len)),
+            Err(_) => {
+                // The stream ended, unless the decoder failed without saying
+                // so, which would leave it cut short.
+                if let Some(thread) = self.thread.take()
+                    && thread.join().is_err()
+                {
+                    return Err(io::Error::other("gzip decoder failed"));
+                }
+                Ok((Vec::new(), 0..0))
+            }
         }
     }
 }
@@ -765,7 +869,7 @@ impl<R: BufRead> Lines<R> {
 /// whitespace and structural punctuation are errors.
 // Branch-free folds let LLVM validate many bytes per vector instruction.
 #[inline]
-fn valid_sequence(bytes: &[u8]) -> bool {
+pub(crate) fn valid_sequence(bytes: &[u8]) -> bool {
     bytes.iter().fold(true, |valid, &byte| {
         let folded = byte | 0x20;
         valid & ((folded.wrapping_sub(b'a') < 26) | (byte == b'.') | (byte == b'-'))
@@ -774,7 +878,7 @@ fn valid_sequence(bytes: &[u8]) -> bool {
 
 /// Quality scores are printable ASCII, '!' through '~'.
 #[inline]
-fn valid_quality(bytes: &[u8]) -> bool {
+pub(crate) fn valid_quality(bytes: &[u8]) -> bool {
     bytes.iter().fold(true, |valid, &byte| {
         valid & (byte.wrapping_sub(b'!') <= b'~' - b'!')
     })
@@ -782,14 +886,14 @@ fn valid_quality(bytes: &[u8]) -> bool {
 
 /// Remove one line-ending CR, matching `Lines::line`.
 #[inline]
-fn without_cr(line: &[u8]) -> &[u8] {
+pub(crate) fn without_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
 /// The positions of the newlines in some bytes, found 64 bytes at a time.
 /// Lines of reads are short: searching for the end of each on its own takes
 /// longer than everything else the parser does.
-struct Newlines<'a> {
+pub(crate) struct Newlines<'a> {
     bytes: &'a [u8],
     /// The block being looked at, and its newlines not yet returned.
     base: usize,
@@ -797,7 +901,7 @@ struct Newlines<'a> {
 }
 
 impl<'a> Newlines<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
         let mut newlines = Self {
             bytes,
             base: 0,
@@ -821,7 +925,7 @@ impl<'a> Newlines<'a> {
     }
 
     #[inline(always)]
-    fn next(&mut self) -> Option<usize> {
+    pub(crate) fn next(&mut self) -> Option<usize> {
         while self.mask == 0 {
             if self.bytes.len() - self.base <= 64 {
                 return None;

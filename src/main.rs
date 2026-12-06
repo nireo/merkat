@@ -11,12 +11,15 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
-    Convert, CountFilter, Database, DiskCounter, Dump, Format, Histogram, Matrix, ParallelCounter,
-    ParallelInput, SetOperation, StrandMode, kmc_paths,
+    Action, Convert, CountFilter, Database, DiskCounter, Dump, Filter, Format, Histogram, Limit,
+    Matrix, ParallelCounter, ParallelInput, Profile, ReadsSummary, SetOperation, StrandMode,
+    kmc_paths,
 };
 use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
+/// The level of gzip of reads and profiles that are written compressed.
+const GZIP_LEVEL: u32 = 4;
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +51,12 @@ enum Command {
     /// k-mer that enough of them have, with its count in each. They are read
     /// through once and not loaded
     Matrix(MatrixArgs),
+    /// Write the count of every k-mer of every read in a merkat database, which
+    /// is neither loaded nor has to fit in memory
+    Profile(ProfileArgs),
+    /// Write the reads that their k-mers in a merkat database say to keep, or
+    /// trim or mask them by those
+    Filter(ReadFilterArgs),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -361,6 +370,137 @@ struct ConvertArgs {
     resources: ResourceArgs,
 }
 
+/// How reads are looked up in a database.
+#[derive(Args)]
+struct LookupArgs {
+    /// Threads; reading, decompressing and writing have their own besides
+    /// [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
+    /// Look up as many k-mers at a time as about this much memory is enough
+    /// for. More is faster if the database does not fit in memory
+    #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size, default_value = "1G")]
+    memory: u64,
+    /// Report a summary on stderr at the end
+    #[arg(long)]
+    progress: bool,
+}
+
+impl LookupArgs {
+    /// Say on stderr what was read, found and written, if asked to.
+    fn report(&self, summary: &ReadsSummary, started: Instant, filtered: bool) -> io::Result<()> {
+        if !self.progress {
+            return Ok(());
+        }
+        let ReadsSummary {
+            reads,
+            bases,
+            kmers,
+            found,
+            written,
+            masked,
+            ..
+        } = *summary;
+        let mut line = format!("{reads} reads, {bases} bases, {found} of {kmers} k-mers found");
+        if filtered {
+            line += &format!(", {written} reads written, {masked} bases masked");
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        writeln!(io::stderr().lock(), "{line}, {elapsed:.1}s elapsed")
+    }
+}
+
+#[derive(Args)]
+#[command(after_help = "Examples:
+  merkat profile counts.merkat reads.fastq.gz -o profile.tsv
+  merkat profile counts.merkat contigs.fasta -o profile.tsv.gz
+
+Every line is of a read: its name, the first word of its header, and then the
+count of each of its k-mers from the first on, separated by tabs. K-mers with
+other bases than A, C, G and T have a count of 0.")]
+struct ProfileArgs {
+    /// Database file
+    database: PathBuf,
+    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
+    /// '@FILE' the files that FILE lists, one per line
+    #[arg(value_name = "INPUT", default_value = "-")]
+    inputs: Vec<PathBuf>,
+    /// Output file; '-' means stdout. It is compressed with gzip if its name
+    /// ends in '.gz'
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    #[command(flatten)]
+    lookup: LookupArgs,
+}
+
+#[derive(Args)]
+#[command(after_help = "Examples:
+  merkat filter human.merkat reads.fastq.gz --max-kmers 0 -o clean.fastq.gz
+  merkat filter target.merkat r1.fq.gz r2.fq.gz --min-kmers 0.5 -o out1.fq.gz -p out2.fq.gz
+  merkat filter reads.merkat reads.fastq.gz --min-count 3 --trim -o trimmed.fastq
+
+A k-mer is found if its count in the database is from --min-count to
+--max-count. Reads are kept, without --trim or --mask, if from --min-kmers to
+--max-kmers of their k-mers are found; the two reads of a pair count as one, and
+are kept or left out together. Reads are written in their format, as they were
+read if they are kept whole.")]
+struct ReadFilterArgs {
+    /// Database file
+    database: PathBuf,
+    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
+    /// '@FILE' the files that FILE lists, one per line. With --paired-output,
+    /// pairs of files, the first reads and the second
+    #[arg(value_name = "INPUT", default_value = "-")]
+    inputs: Vec<PathBuf>,
+    /// Output file of the reads, or of the first reads of pairs; '-' means
+    /// stdout. It is compressed with gzip if its name ends in '.gz'
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    /// Output file of the second reads of pairs, whose inputs are then pairs of
+    /// files
+    #[arg(short = 'p', long, value_name = "FILE")]
+    paired_output: Option<PathBuf>,
+    /// A k-mer is found if its count in the database is at least this
+    #[arg(long, value_name = "N", default_value_t = 1,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: u64,
+    /// A k-mer is found if its count in the database is at most this
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    max_count: Option<u64>,
+    /// Keep the reads of which at least this many k-mers are found, or this
+    /// share of them, such as 0.5 [default: 1, or 0 with --max-kmers]
+    #[arg(long, value_name = "N", value_parser = parse_limit)]
+    min_kmers: Option<Limit>,
+    /// Keep the reads of which at most this many k-mers are found, or this
+    /// share of them, such as 0.1
+    #[arg(long, value_name = "N", value_parser = parse_limit)]
+    max_kmers: Option<Limit>,
+    /// Rather, cut every read short where its first k-mer that is not found
+    /// starts, and leave it out if that is its first
+    #[arg(long, conflicts_with_all = ["min_kmers", "max_kmers", "mask"])]
+    trim: bool,
+    /// Rather, write N for every base of every k-mer that is not found, and
+    /// keep every read
+    #[arg(long, conflicts_with_all = ["min_kmers", "max_kmers"])]
+    mask: bool,
+    #[command(flatten)]
+    lookup: LookupArgs,
+}
+
+/// A number of k-mers, or with a decimal point a share of them.
+fn parse_limit(value: &str) -> Result<Limit, String> {
+    let wrong = || "expected a number of k-mers, or a share of them such as 0.5".to_owned();
+    if !value.contains('.') {
+        return value.parse().map(Limit::Kmers).map_err(|_| wrong());
+    }
+    let share = value.parse::<f64>().map_err(|_| wrong())?;
+    match (0.0..=1.0).contains(&share) {
+        true => Ok(Limit::Share(share)),
+        false => Err("expected a share from 0.0 to 1.0".to_owned()),
+    }
+}
+
 fn all_cores() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -452,6 +592,8 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Ops(args) => ops(args),
         Command::Convert(args) => convert(args),
         Command::Matrix(args) => matrix(args),
+        Command::Profile(args) => profile(args),
+        Command::Filter(args) => filter_reads(args),
     }
 }
 
@@ -621,6 +763,137 @@ fn query(args: QueryArgs) -> io::Result<()> {
         }
     }
     writer.flush()
+}
+
+/// The inputs of reads, with those of the lists among them, and the database
+/// first: those that the outputs must not be.
+fn read_inputs(database: &Path, inputs: Vec<PathBuf>) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let inputs = expand_lists(inputs)?;
+    if inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
+        return Err(io::Error::other("stdin ('-') may only be specified once"));
+    }
+    let mut all = vec![database.to_owned()];
+    all.extend_from_slice(&inputs);
+    Ok((inputs, all))
+}
+
+/// The level of gzip that an output is written in, if any.
+fn gzip_level(path: &Path) -> Option<u32> {
+    let compressed = path.extension().is_some_and(|extension| extension == "gz");
+    compressed.then_some(GZIP_LEVEL)
+}
+
+fn profile(args: ProfileArgs) -> io::Result<()> {
+    let started = Instant::now();
+    let (inputs, all) = read_inputs(&args.database, args.inputs)?;
+    check_outputs(&all, &[&args.output])?;
+    let why = "k-mers can only be looked up in a file";
+    let database = open_database(&args.database, why)?;
+    let profile = Profile::new(&database)
+        .threads(args.lookup.threads)
+        .memory(args.lookup.memory)
+        .gzip(gzip_level(&args.output));
+    let mut writer = LazySendOutput::new(&args.output);
+    let summary = profile.write_tsv(&inputs, &mut writer)?;
+    writer.flush()?;
+    args.lookup.report(&summary, started, false)
+}
+
+fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
+    let started = Instant::now();
+    let (inputs, all) = read_inputs(&args.database, args.inputs)?;
+    let outputs = [Some(&args.output), args.paired_output.as_ref()];
+    let outputs: Vec<&Path> = outputs
+        .into_iter()
+        .flatten()
+        .map(PathBuf::as_path)
+        .collect();
+    check_outputs(&all, &outputs)?;
+    if let Some(second) = &args.paired_output {
+        if inputs.len() % 2 != 0 {
+            return Err(io::Error::other(
+                "with --paired-output, give the inputs in pairs: the first reads and the second",
+            ));
+        }
+        if gzip_level(&args.output) != gzip_level(second) {
+            return Err(io::Error::other(
+                "compress both outputs, with names that end in '.gz', or neither",
+            ));
+        }
+    }
+    let why = "k-mers can only be looked up in a file";
+    let database = open_database(&args.database, why)?;
+    let action = match (args.trim, args.mask) {
+        (true, _) => Action::Trim,
+        (_, true) => Action::Mask,
+        _ => {
+            let least = Limit::Kmers(u64::from(args.max_kmers.is_none()));
+            Action::Keep {
+                min: args.min_kmers.unwrap_or(least),
+                max: args.max_kmers.unwrap_or(Limit::Share(1.0)),
+            }
+        }
+    };
+    let filter = Filter::new(&database)
+        .threads(args.lookup.threads)
+        .memory(args.lookup.memory)
+        .gzip(gzip_level(&args.output))
+        .found(CountFilter {
+            min_count: args.min_count,
+            max_count: args.max_count,
+        })
+        .action(action);
+    let mut first = LazySendOutput::new(&args.output);
+    let summary = match &args.paired_output {
+        None => filter.write(&inputs, &mut first)?,
+        Some(path) => {
+            let pairs: Vec<_> = inputs.chunks(2).map(|pair| (&pair[0], &pair[1])).collect();
+            let mut second = LazySendOutput::new(path);
+            let summary = filter.write_pairs(&pairs, &mut first, &mut second)?;
+            second.flush()?;
+            summary
+        }
+    };
+    first.flush()?;
+    args.lookup.report(&summary, started, true)
+}
+
+/// As [`LazyOutput`], for a thread of its own.
+struct LazySendOutput<'a> {
+    path: &'a Path,
+    writer: Option<Box<dyn Write + Send>>,
+}
+
+impl<'a> LazySendOutput<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, writer: None }
+    }
+
+    fn open(&mut self) -> io::Result<&mut Box<dyn Write + Send>> {
+        if self.writer.is_none() {
+            self.writer = Some(if is_stdio(self.path) {
+                Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout()))
+            } else {
+                let file = File::create(self.path).map_err(about(self.path))?;
+                Box::new(OutputFile::new(file))
+            });
+        }
+        Ok(self.writer.as_mut().expect("it has just been opened"))
+    }
+}
+
+impl Write for LazySendOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.open()?.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.open()?.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.open()?.flush()
+    }
 }
 
 /// An output that is opened when something is written to it: errors found

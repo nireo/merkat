@@ -38,6 +38,13 @@ const AHEAD: usize = 32;
 const READ_BUFFER: usize = 1 << 20;
 /// Lookups that a thread is worth starting for.
 const THREAD_LOOKUPS: usize = 16 * 1024;
+/// K-mers along sequences that a thread is worth starting for, to find their
+/// keys.
+const THREAD_KMERS: usize = 64 * 1024;
+/// The bin of a k-mer along a sequence that has other bases than A, C, G and
+/// T: one that no database has.
+const NO_BIN: u16 = u16::MAX;
+const _: () = assert!(crate::superkmer::BINS < NO_BIN as usize);
 
 /// A database file that k-mers are looked up in, of any size: what is not
 /// needed stays on disk.
@@ -405,67 +412,270 @@ impl Database {
     /// The counts of the k-mers of a sequence, from its first on. K-mers with
     /// other bases than A, C, G and T have none.
     pub fn counts_along(&self, sequence: &[u8]) -> io::Result<Vec<u64>> {
+        let mut along = Along::default();
+        self.look_up_along(&[sequence], self.threads, &mut along)?;
+        Ok(along.counts)
+    }
+
+    /// The counts of the k-mers of many sequences, as [`Self::counts_along`]
+    /// has those of each, but much faster than one at a time: they are looked
+    /// up together, on as many threads as the database has.
+    pub fn counts_along_many<'a>(
+        &self,
+        sequences: impl IntoIterator<Item = &'a [u8]>,
+    ) -> io::Result<CountsAlong> {
+        let sequences: Vec<&[u8]> = sequences.into_iter().collect();
+        let mut along = Along::default();
+        self.look_up_along(&sequences, self.threads, &mut along)?;
+        Ok(CountsAlong {
+            counts: along.counts,
+            ends: along.ends,
+        })
+    }
+
+    /// Look up every k-mer along `sequences` on up to `threads` threads: the
+    /// counts of those of sequence `i` are `along.counts[along.ends[i - 1]..
+    /// along.ends[i]]`, from its first k-mer on.
+    pub(crate) fn look_up_along(
+        &self,
+        sequences: &[&[u8]],
+        threads: usize,
+        along: &mut Along,
+    ) -> io::Result<()> {
         let k = self.header.k;
-        if sequence.len() < k {
-            return Ok(Vec::new());
+        let mut kmers = 0;
+        along.ends.clear();
+        along.ends.extend(sequences.iter().map(|sequence| {
+            kmers += (sequence.len() + 1).saturating_sub(k);
+            kmers
+        }));
+        along.counts.clear();
+        if kmers == 0 {
+            return Ok(());
         }
-        if self.header.keys() != Keys::Packed {
-            return self.get_many(sequence.windows(k));
+        let pieces = kmers.div_ceil(THREAD_KMERS).clamp(1, threads.max(1));
+        let each = kmers.div_ceil(pieces);
+        let ends = &along.ends;
+        if self.header.keys() == Keys::Packed {
+            along.keys.clear();
+            along.bins.clear();
+            along.keys.reserve(kmers);
+            along.bins.reserve(kmers);
+            along.counts.reserve(kmers);
+            let counts = &mut along.counts.spare_capacity_mut()[..kmers];
+            let keys = &mut along.keys.spare_capacity_mut()[..kmers];
+            let bins = &mut along.bins.spare_capacity_mut()[..kmers];
+            let parts = keys.chunks_mut(each).zip(bins.chunks_mut(each));
+            let parts = parts.zip(counts.chunks_mut(each)).enumerate();
+            on_all(parts, |(index, ((keys, bins), counts))| {
+                let mut scratch = Scratch::new();
+                let cutter = Cutter::new(k, false);
+                let mut at = 0;
+                for bases in segments(sequences, ends, k, index * each, keys.len()) {
+                    let end = at + bases.len() + 1 - k;
+                    let (keys, bins) = (&mut keys[at..end], &mut bins[at..end]);
+                    self.fill_packed(bases, keys, bins, &cutter, &mut scratch);
+                    at = end;
+                }
+                debug_assert_eq!(at, keys.len());
+                counts.iter_mut().for_each(|count| _ = count.write(0));
+            })?;
+            // SAFETY: every key, bin and count has just been written.
+            unsafe {
+                along.keys.set_len(kmers);
+                along.bins.set_len(kmers);
+                along.counts.set_len(kmers);
+            }
+            let (keys, bins) = (&along.keys[..], &along.bins[..]);
+            let counts = &mut along.counts;
+            return match self.header.binning {
+                Binning::Minimizer => {
+                    let wanted = AlongKeys::<true> {
+                        database: self,
+                        keys,
+                        bins,
+                    };
+                    self.look_up_all_on::<true>(threads, &wanted, counts)
+                }
+                Binning::Value => {
+                    let wanted = AlongKeys::<false> {
+                        database: self,
+                        keys,
+                        bins,
+                    };
+                    self.look_up_all_on::<true>(threads, &wanted, counts)
+                }
+            };
         }
+        along.sought.clear();
+        along.extra.clear();
+        along.sought.reserve(kmers);
+        along.extra.reserve(kmers * self.extra);
+        along.counts.reserve(kmers);
+        let counts = &mut along.counts.spare_capacity_mut()[..kmers];
+        let sought = &mut along.sought.spare_capacity_mut()[..kmers];
+        let extra = &mut along.extra.spare_capacity_mut()[..kmers * self.extra];
+        let parts = sought
+            .chunks_mut(each)
+            .zip(extra.chunks_mut(each * self.extra.max(1)));
+        let parts = parts.zip(counts.chunks_mut(each)).enumerate();
+        on_all(parts, |(index, ((sought, extra), counts))| {
+            let mut scratch = Scratch::new();
+            let cutter = Cutter::new(k, false);
+            let mut long = LongScratch::default();
+            let mut at = 0;
+            for bases in segments(sequences, ends, k, index * each, sought.len()) {
+                let end = at + bases.len() + 1 - k;
+                let extra = &mut extra[at * self.extra..end * self.extra];
+                let sought = &mut sought[at..end];
+                self.fill_long(bases, sought, extra, &cutter, &mut scratch, &mut long);
+                at = end;
+            }
+            debug_assert_eq!(at, sought.len());
+            counts.iter_mut().for_each(|count| _ = count.write(0));
+        })?;
+        // SAFETY: as above.
+        unsafe {
+            along.sought.set_len(kmers);
+            along.extra.set_len(kmers * self.extra);
+            along.counts.set_len(kmers);
+        }
+        let wanted = LongSlices {
+            database: self,
+            sought: &along.sought,
+            extra: &along.extra,
+        };
+        self.look_up_all_on::<true>(threads, &wanted, &mut along.counts)
+    }
+
+    /// Write the key and bin of every k-mer of `bases`, of k <= 32: the key of
+    /// the strand that is stored, and a bin of [`NO_BIN`] where it has other
+    /// bases than A, C, G and T.
+    #[inline]
+    fn fill_packed(
+        &self,
+        bases: &[u8],
+        keys: &mut [MaybeUninit<u64>],
+        bins: &mut [MaybeUninit<u16>],
+        cutter: &Cutter,
+        scratch: &mut Scratch,
+    ) {
+        let k = self.header.k;
+        debug_assert!(keys.len() == bases.len() + 1 - k && bins.len() == keys.len());
         let canonical = self.header.strand == StrandMode::Canonical;
-        let kmers = sequence.len() - k + 1;
-        // The k-mers without other bases, and for every stretch of those, how
-        // many there are before it and where it starts.
-        let mut keys = Vec::with_capacity(kmers);
-        let mut stretches = Vec::new();
         let (mask, high) = (u64::MAX >> (64 - 2 * k), 2 * (k - 1));
         let (mut forward, mut reverse, mut valid) = (0, 0, 0);
-        for (index, &byte) in sequence.iter().enumerate() {
+        let mut step = |byte: u8| {
             let base = DNA_BASES[usize::from(byte)];
-            if base == u8::MAX {
-                valid = 0;
-                continue;
-            }
-            valid += 1;
-            let base = u64::from(base);
+            valid = if base < 4 { valid + 1 } else { 0 };
+            let base = u64::from(base & 3);
             forward = ((forward << 2) | base) & mask;
             reverse = (reverse >> 2) | ((base ^ 3) << high);
-            if valid >= k {
-                if valid == k {
-                    stretches.push((keys.len(), index + 1 - k));
-                }
-                keys.push(if canonical {
-                    forward.min(reverse)
-                } else {
-                    forward
-                });
+            let key = if canonical {
+                forward.min(reverse)
+            } else {
+                forward
+            };
+            (key, valid >= k)
+        };
+        let (first, rest) = bases.split_at(k - 1);
+        first.iter().for_each(|&byte| _ = step(byte));
+        let mut all_valid = true;
+        for (&byte, key) in rest.iter().zip(keys.iter_mut()) {
+            let (own, valid) = step(byte);
+            key.write(own);
+            all_valid &= valid;
+        }
+        let minimizer = self.header.binning == Binning::Minimizer;
+        let mut at = 0;
+        if minimizer && all_valid {
+            // The bins are found for all of those with the same minimizer at
+            // once.
+            let _ = cutter.cut(bases, scratch, |run| {
+                let bin = MaybeUninit::new(run.bin as u16);
+                bins[at..at + run.kmers].fill(bin);
+                at += run.kmers;
+                Ok::<_, ()>(())
+            });
+            debug_assert_eq!(at, bins.len());
+            return;
+        }
+        let mut valid = 0;
+        for (index, &byte) in bases.iter().enumerate() {
+            valid = if DNA_BASES[usize::from(byte)] < 4 {
+                valid + 1
+            } else {
+                0
+            };
+            if let Some(at) = index.checked_sub(k - 1) {
+                bins[at].write(if valid >= k { 0 } else { NO_BIN });
             }
         }
-        // The bins are found for all of those with the same minimizer at once.
-        let mut bins = Vec::new();
-        if self.header.binning == Binning::Minimizer {
-            bins.reserve(keys.len());
-            Cutter::new(k, false).cut(sequence, &mut Scratch::new(), |run| {
-                bins.extend(std::iter::repeat_n(run.bin as u16, run.kmers));
-                Ok::<_, io::Error>(())
-            })?;
+        if !minimizer {
+            return;
         }
-        let mut counts = vec![0; kmers];
-        let along = KeysAlong {
-            database: self,
-            keys: &keys,
-            bins: &bins,
-        };
-        self.look_up_all::<true>(&along, &mut counts[..keys.len()])?;
-        // Move them to where their k-mers are, which is further on.
-        let (mut end, mut next) = (keys.len(), kmers);
-        for &(first, at) in stretches.iter().rev() {
-            counts.copy_within(first..end, at);
-            counts[at + (end - first)..next].fill(0);
-            (end, next) = (first, at);
+        // SAFETY: every bin has just been written.
+        let bins = unsafe { bins.assume_init_mut() };
+        // Those of the k-mers without other bases, in order.
+        let _ = cutter.cut(bases, scratch, |run| {
+            for _ in 0..run.kmers {
+                while bins[at] == NO_BIN {
+                    at += 1;
+                }
+                bins[at] = run.bin as u16;
+                at += 1;
+            }
+            Ok::<_, ()>(())
+        });
+    }
+
+    /// Write what is sought of every k-mer of `bases`, of k > 32, and what
+    /// has to be beside its value: nothing where it has other bases than A, C,
+    /// G and T.
+    fn fill_long(
+        &self,
+        bases: &[u8],
+        sought: &mut [MaybeUninit<Option<Sought>>],
+        extra: &mut [MaybeUninit<u8>],
+        cutter: &Cutter,
+        scratch: &mut Scratch,
+        long: &mut LongScratch,
+    ) {
+        let (k, size) = (self.header.k, self.extra);
+        debug_assert!(sought.len() == bases.len() + 1 - k && extra.len() == sought.len() * size);
+        let minimizer = self.header.binning == Binning::Minimizer;
+        let windows = bases.windows(k).zip(sought.iter_mut());
+        for (index, (kmer, sought)) in windows.enumerate() {
+            long.extra.clear();
+            let value = long_value(self, kmer, &mut long.normal, &mut long.extra);
+            long.extra.resize(size, 0);
+            let beside = extra[index * size..][..size].iter_mut();
+            beside
+                .zip(&long.extra)
+                .for_each(|(at, &byte)| _ = at.write(byte));
+            sought.write(value.map(|value| match minimizer {
+                true => Sought { value, bin: 0 },
+                false => self.sought(value),
+            }));
         }
-        counts[..next].fill(0);
-        Ok(counts)
+        if !minimizer {
+            return;
+        }
+        // SAFETY: what is sought of every k-mer has just been written.
+        let sought = unsafe { sought.assume_init_mut() };
+        let mut at = 0;
+        let _ = cutter.cut(bases, scratch, |run| {
+            for _ in 0..run.kmers {
+                while sought[at].is_none() {
+                    at += 1;
+                }
+                if let Some(sought) = &mut sought[at] {
+                    sought.bin = run.bin as u32;
+                }
+                at += 1;
+            }
+            Ok::<_, ()>(())
+        });
     }
 
     /// The value of a key, and its bin, if it may be in the database.
@@ -609,10 +819,21 @@ impl Database {
         keys: &impl Wanted,
         counts: &mut [u64],
     ) -> io::Result<()> {
+        self.look_up_all_on::<GUESS>(self.threads, keys, counts)
+    }
+
+    /// Look up keys as [`Self::look_up_all`] does, on up to `threads` threads
+    /// where the blocks are in memory.
+    fn look_up_all_on<const GUESS: bool>(
+        &self,
+        threads: usize,
+        keys: &impl Wanted,
+        counts: &mut [u64],
+    ) -> io::Result<()> {
         if counts.len() >= cold::LEAST && self.is_cold(keys, counts.len()) {
             return self.look_up_cold(keys, counts);
         }
-        let threads = counts.len().div_ceil(THREAD_LOOKUPS).min(self.threads);
+        let threads = counts.len().div_ceil(THREAD_LOOKUPS).min(threads);
         if threads <= 1 {
             return self.look_up::<GUESS>(0, keys, counts);
         }
@@ -815,28 +1036,6 @@ impl Wanted for PackedKeys<'_> {
     }
 }
 
-/// Keys of which one strand has been chosen, and the bins are known if their
-/// values do not say them.
-struct KeysAlong<'a> {
-    database: &'a Database,
-    keys: &'a [u64],
-    bins: &'a [u16],
-}
-
-impl Wanted for KeysAlong<'_> {
-    #[inline(always)]
-    fn sought(&self, index: usize) -> Option<Sought> {
-        let value = self.database.mixer.mix(self.keys[index]);
-        Some(match self.bins.get(index) {
-            Some(&bin) => Sought {
-                value,
-                bin: bin.into(),
-            },
-            None => self.database.sought(value),
-        })
-    }
-}
-
 /// Keys of k > 32.
 struct LongKeys<'a> {
     database: &'a Database,
@@ -887,38 +1086,45 @@ impl<'a> LongKeys<'a> {
 
     /// The value of a k-mer, what is beside it having been added.
     fn value(&mut self, kmer: &[u8]) -> Option<u64> {
-        /// The low word is said by the value and the high part.
-        fn seek<H: HighKey>((hi, lo): (H, u64), size: usize, extra: &mut Vec<u8>) -> u64 {
-            extra.extend_from_slice(&hi.to_extra()[..size]);
-            mix_lo(hi, lo)
-        }
-        let size = self.database.extra;
-        let strand = self.database.header.strand;
-        let start = self.extra.len();
-        let value = match kmer.len() {
-            ..=40 => {
-                let (hi, lo) = pack_kmer128(kmer, strand)?;
-                seek((hi as u16, lo), size, &mut self.extra)
-            }
-            41..=48 => {
-                let (hi, lo) = pack_kmer128(kmer, strand)?;
-                seek((hi as u32, lo), size, &mut self.extra)
-            }
-            49..=64 => seek(pack_kmer128(kmer, strand)?, size, &mut self.extra),
-            65..=96 => seek(pack_kmer192(kmer, strand)?, size, &mut self.extra),
-            97..=128 => seek(pack_kmer256(kmer, strand)?, size, &mut self.extra),
-            _ => {
-                let (forward, reverse) = &mut self.scratch;
-                pack_bases(
-                    normalize_bytes(kmer, strand, forward, reverse)?,
-                    &mut self.extra,
-                );
-                hash_whole(&self.extra[start..])
-            }
-        };
-        debug_assert_eq!(self.extra.len() - start, self.database.extra);
-        Some(value)
+        long_value(self.database, kmer, &mut self.scratch, &mut self.extra)
     }
+}
+
+/// The value of a k-mer of k > 32 in `database`, unless it has other bases than
+/// A, C, G and T, with what is beside it added to `extra`.
+fn long_value(
+    database: &Database,
+    kmer: &[u8],
+    (forward, reverse): &mut (Vec<u8>, Vec<u8>),
+    extra: &mut Vec<u8>,
+) -> Option<u64> {
+    /// The low word is said by the value and the high part.
+    fn seek<H: HighKey>((hi, lo): (H, u64), size: usize, extra: &mut Vec<u8>) -> u64 {
+        extra.extend_from_slice(&hi.to_extra()[..size]);
+        mix_lo(hi, lo)
+    }
+    let size = database.extra;
+    let strand = database.header.strand;
+    let start = extra.len();
+    let value = match kmer.len() {
+        ..=40 => {
+            let (hi, lo) = pack_kmer128(kmer, strand)?;
+            seek((hi as u16, lo), size, extra)
+        }
+        41..=48 => {
+            let (hi, lo) = pack_kmer128(kmer, strand)?;
+            seek((hi as u32, lo), size, extra)
+        }
+        49..=64 => seek(pack_kmer128(kmer, strand)?, size, extra),
+        65..=96 => seek(pack_kmer192(kmer, strand)?, size, extra),
+        97..=128 => seek(pack_kmer256(kmer, strand)?, size, extra),
+        _ => {
+            pack_bases(normalize_bytes(kmer, strand, forward, reverse)?, extra);
+            hash_whole(&extra[start..])
+        }
+    };
+    debug_assert_eq!(extra.len() - start, database.extra);
+    Some(value)
 }
 
 impl Wanted for LongKeys<'_> {
@@ -929,5 +1135,167 @@ impl Wanted for LongKeys<'_> {
     fn extra(&self, index: usize) -> &[u8] {
         let size = self.database.extra;
         &self.extra[size * index..][..size]
+    }
+}
+
+/// What is kept from one lookup along sequences to the next: what is sought
+/// of every k-mer, and the counts that are found.
+#[derive(Default)]
+pub(crate) struct Along {
+    /// Of k <= 32: the keys, of the strand that is stored, and their bins, or
+    /// [`NO_BIN`].
+    keys: Vec<u64>,
+    bins: Vec<u16>,
+    /// Of k > 32.
+    sought: Vec<Option<Sought>>,
+    extra: Vec<u8>,
+    /// The counts of the k-mers of all sequences, one after the other.
+    pub(crate) counts: Vec<u64>,
+    /// Where the k-mers of each sequence end among them.
+    pub(crate) ends: Vec<usize>,
+}
+
+/// What finding what is sought of k-mers of k > 32 takes.
+#[derive(Default)]
+struct LongScratch {
+    normal: (Vec<u8>, Vec<u8>),
+    extra: Vec<u8>,
+}
+
+/// The bases of the `kmers` k-mers from the `first` on, of those of all
+/// `sequences` one after the other, whose k-mers end at `ends`: of every
+/// sequence that has some of them, the part with those.
+fn segments<'a, 's: 'a>(
+    sequences: &'a [&'s [u8]],
+    ends: &'a [usize],
+    k: usize,
+    first: usize,
+    kmers: usize,
+) -> impl Iterator<Item = &'s [u8]> + 'a {
+    let last = first + kmers;
+    let from = ends.partition_point(|&end| end <= first);
+    let sequences = sequences[from..].iter().zip(&ends[from..]);
+    sequences
+        .map_while(move |(&sequence, &end)| {
+            let start = end - (sequence.len() + 1).saturating_sub(k);
+            (start < last).then_some((sequence, start, end))
+        })
+        .filter(|&(_, start, end)| start < end)
+        .map(move |(sequence, start, end)| {
+            let (from, to) = (first.max(start) - start, last.min(end) - start);
+            &sequence[from..to + k - 1]
+        })
+}
+
+/// Do `work` on every item, each on a thread of its own but the first, which
+/// this thread does.
+fn on_all<T: Send>(items: impl Iterator<Item = T>, work: impl Fn(T) + Sync) -> io::Result<()> {
+    let mut items = items.peekable();
+    let Some(first) = items.next() else {
+        return Ok(());
+    };
+    if items.peek().is_none() {
+        work(first);
+        return Ok(());
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items.map(|item| scope.spawn(move || work(item))).collect();
+        work(first);
+        workers.into_iter().try_for_each(|worker| {
+            worker
+                .join()
+                .map_err(|_| io::Error::other(crate::Error::WorkerFailed))
+        })
+    })
+}
+
+/// Keys along sequences, of k <= 32, of a database whose bins are those of
+/// the minimizers of k-mers if `MINIMIZER`, and else said by their values.
+struct AlongKeys<'a, const MINIMIZER: bool> {
+    database: &'a Database,
+    keys: &'a [u64],
+    bins: &'a [u16],
+}
+
+impl<const MINIMIZER: bool> Wanted for AlongKeys<'_, MINIMIZER> {
+    #[inline(always)]
+    fn sought(&self, index: usize) -> Option<Sought> {
+        let value = self.database.mixer.mix(self.keys[index]);
+        let bin = self.bins[index];
+        if MINIMIZER {
+            // A database has no bin of NO_BIN.
+            return Some(Sought {
+                value,
+                bin: bin.into(),
+            });
+        }
+        (bin != NO_BIN).then(|| self.database.sought(value))
+    }
+}
+
+/// Keys of k > 32, as [`LongKeys`] has them.
+struct LongSlices<'a> {
+    database: &'a Database,
+    sought: &'a [Option<Sought>],
+    extra: &'a [u8],
+}
+
+impl Wanted for LongSlices<'_> {
+    #[inline(always)]
+    fn sought(&self, index: usize) -> Option<Sought> {
+        self.sought[index]
+    }
+
+    #[inline(always)]
+    fn extra(&self, index: usize) -> &[u8] {
+        let size = self.database.extra;
+        &self.extra[size * index..][..size]
+    }
+}
+
+/// The counts of the k-mers along many sequences, from the first k-mer of
+/// each on, as [`Database::counts_along_many`] finds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CountsAlong {
+    counts: Vec<u64>,
+    ends: Vec<usize>,
+}
+
+impl CountsAlong {
+    /// The number of sequences.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// The counts of the k-mers of the sequence with that index.
+    pub fn get(&self, index: usize) -> Option<&[u64]> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
+        Some(&self.counts[start..end])
+    }
+
+    /// The counts of the k-mers of every sequence, in order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u64]> + '_ {
+        (0..self.len()).map(|index| self.get(index).expect("a sequence"))
+    }
+
+    /// The counts of the k-mers of all sequences, one after the other.
+    pub fn counts(&self) -> &[u64] {
+        &self.counts
+    }
+
+    /// Where the counts of each sequence end in [`Self::counts`].
+    pub fn ends(&self) -> &[usize] {
+        &self.ends
+    }
+
+    /// The counts of all sequences and where those of each end.
+    pub fn into_parts(self) -> (Vec<u64>, Vec<usize>) {
+        (self.counts, self.ends)
     }
 }

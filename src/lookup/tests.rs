@@ -197,6 +197,111 @@ fn counts_along_a_sequence_are_those_of_its_kmers() {
 }
 
 #[test]
+fn counts_along_many_sequences_are_those_along_each() {
+    // Enough k-mers for several threads, which take sequences apart.
+    let genome = random_sequence(150_000, 41);
+    let mut sequences: Vec<Vec<u8>> = Vec::new();
+    let mut at = 0;
+    for (index, length) in [0, 1, 30, 31, 32, 33, 150, 7_000, 64, 90_000, 5, 40_000]
+        .into_iter()
+        .cycle()
+        .take(60)
+        .enumerate()
+    {
+        let mut sequence = genome[at % 100_000..][..length.min(50_000)].to_vec();
+        if index % 4 == 1 && sequence.len() > 40 {
+            sequence[index % 40] = b'N';
+        }
+        if index % 6 == 2 {
+            sequence.make_ascii_lowercase();
+        }
+        sequences.push(sequence);
+        at += 997;
+    }
+    for k in [1, 21, 31, 32, 33, 64, 130] {
+        for strand in [StrandMode::Canonical, StrandMode::Forward] {
+            let mut counter = Counter::new(k, strand).unwrap();
+            counter.add_record(&genome).unwrap();
+            counter.add_record(&genome[20_000..60_000]).unwrap();
+            let mut bytes = Vec::new();
+            counter.write_binary(&mut bytes).unwrap();
+            let mut databases = vec![opened(&bytes).unwrap()];
+            if k <= DiskCounter::MAX_K {
+                let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
+                let mut input = disk.input();
+                input.add_record(&genome).unwrap();
+                input.add_record(&genome[20_000..60_000]).unwrap();
+                input.finish().unwrap();
+                let mut bytes = Vec::new();
+                disk.finish().unwrap().write_binary(&mut bytes).unwrap();
+                databases.push(opened(&bytes).unwrap());
+            }
+            for mut database in databases {
+                for threads in [1, 3, 8] {
+                    database = database.with_threads(threads);
+                    let database = &database;
+                    let many = database
+                        .counts_along_many(sequences.iter().map(Vec::as_slice))
+                        .unwrap();
+                    assert_eq!(many.len(), sequences.len());
+                    for (index, sequence) in sequences.iter().enumerate() {
+                        let expected: Vec<_> =
+                            sequence.windows(k).map(|kmer| counter.get(kmer)).collect();
+                        let found = many.get(index).unwrap();
+                        assert!(found == expected, "k={k}, threads={threads}, {index}");
+                    }
+                    assert!(
+                        many.iter().eq(sequences
+                            .iter()
+                            .map(|sequence| { database.counts_along(sequence).unwrap() }))
+                    );
+                    let ends = many.ends();
+                    assert_eq!(ends.last().copied(), Some(many.counts().len()));
+                    let none = database.counts_along_many([]).unwrap();
+                    assert!(none.is_empty() && none.counts().is_empty());
+                    // As if the database were not in memory.
+                    let mut along = Along::default();
+                    let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
+                    database
+                        .look_up_along(&sequences, threads, &mut along)
+                        .unwrap();
+                    let mut counts = vec![0; along.counts.len()];
+                    match (database.header.keys(), database.header.binning) {
+                        (Keys::Packed, Binning::Minimizer) => {
+                            let (keys, bins) = (&along.keys[..], &along.bins[..]);
+                            let wanted = AlongKeys::<true> {
+                                database,
+                                keys,
+                                bins,
+                            };
+                            database.look_up_cold(&wanted, &mut counts).unwrap();
+                        }
+                        (Keys::Packed, Binning::Value) => {
+                            let (keys, bins) = (&along.keys[..], &along.bins[..]);
+                            let wanted = AlongKeys::<false> {
+                                database,
+                                keys,
+                                bins,
+                            };
+                            database.look_up_cold(&wanted, &mut counts).unwrap();
+                        }
+                        _ => {
+                            let wanted = LongSlices {
+                                database,
+                                sought: &along.sought,
+                                extra: &along.extra,
+                            };
+                            database.look_up_cold(&wanted, &mut counts).unwrap();
+                        }
+                    }
+                    assert!(counts == along.counts && counts == many.counts(), "k={k}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn kmers_that_were_left_out_are_not_found() {
     let filter = CountFilter::between(2, 3);
     for k in [21, 31, 40, 200] {
