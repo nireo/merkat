@@ -303,6 +303,12 @@ for (k in c(1, 31, 32, 33, 64, 129)) {
     seq <- records[1]
     n <- nchar(seq) - k + 1
     assert_equal(merkat_database_counts_along(db, seq), counter[substring(seq, seq_len(n), seq_len(n) + k - 1)])
+    sequences <- na.omit(c(records, tolower(records[1]), "", substr(records, 3, 200), "ACGTNACGT"))
+    sequences <- as.character(sequences)
+    alongs <- lapply(sequences, function(s) if (nchar(s) == 0) numeric(0) else merkat_database_counts_along(db, s))
+    assert_equal(merkat_database_counts_along_many(db, sequences), alongs, sprintf("many, k=%d", k))
+    assert_equal(merkat_database_counts_along_many(db, character()), list())
+    assert_error(merkat_database_counts_along_many(db, records), "NA")
     merkat_database_close(db)
   }
 }
@@ -525,6 +531,87 @@ assert_error(merkat_matrix(samples, format = "npy"), "format")
 assert_error(merkat_matrix(samples, output = tsv_out, format = "csv"), "format")
 assert_error(merkat_matrix(c(ops_a, file.path(tmp, "missing.merkat"))), "missing.merkat")
 assert_error(merkat_matrix(character()), "paths")
+
+# Reads profiled and filtered by their k-mers
+set.seed(7)
+genome <- paste(sample(c("A", "C", "G", "T"), 4000, replace = TRUE), collapse = "")
+other <- paste(sample(c("A", "C", "G", "T"), 4000, replace = TRUE), collapse = "")
+k <- 21
+counter <- merkat_counter(k)
+merkat_add_records(counter, genome)
+genome_db <- file.path(tmp, "genome.merkat")
+merkat_write_binary(counter, genome_db)
+starts <- (seq_len(200) * 37) %% 3500 + 1
+lengths <- 15 + (seq_len(200) * 13) %% 140
+reads <- ifelse(seq_len(200) %% 4 == 0, substring(other, starts, starts + lengths - 1),
+                substring(genome, starts, starts + lengths - 1))
+names <- sprintf("r%d", seq_along(reads))
+fastq <- function(names, reads) {
+  quality <- vapply(nchar(reads), function(n) strrep("I", n), character(1))
+  as.vector(rbind(paste0("@", names, " about it"), reads, "+", quality))
+}
+reads_fq <- file.path(tmp, "reads.fq")
+writeLines(fastq(names, reads), reads_fq)
+db <- merkat_open_database(genome_db)
+alongs <- merkat_database_counts_along_many(db, reads)
+profile_tsv <- file.path(tmp, "profile.tsv")
+summary <- merkat_profile(db, reads_fq, profile_tsv, threads = 2)
+lines <- vapply(seq_along(reads), function(i) paste(c(names[i], alongs[[i]]), collapse = "\t"), character(1))
+assert_equal(readLines(profile_tsv), lines)
+assert_equal(summary[["reads"]], 200)
+assert_equal(summary[["kmers"]], as.double(sum(lengths(alongs))))
+assert_equal(summary[["found"]], as.double(sum(unlist(alongs) > 0)))
+summary <- merkat_profile(genome_db, reads_fq, file.path(tmp, "profile.tsv.gz"), memory = "64M")
+assert_equal(readLines(gzfile(file.path(tmp, "profile.tsv.gz"))), lines)
+
+hits <- vapply(alongs, function(a) sum(a > 0), numeric(1))
+all <- lengths(alongs)
+kept_fq <- file.path(tmp, "kept.fq")
+kept <- function(keep, ...) {
+  summary <- merkat_filter(db, reads_fq, kept_fq, ...)
+  assert_equal(readLines(kept_fq), fastq(names[keep], reads[keep]), paste(names(list(...)), collapse = " "))
+  assert_equal(summary[["written"]], as.double(sum(keep)))
+}
+kept(hits >= 1)
+kept(hits == 0, max_kmers = 0)
+kept(all > 0 & hits >= 0.5 * all, min_share = 0.5)
+kept(hits >= 5 & hits <= 50, min_kmers = 5, max_kmers = 50)
+kept(all > 0 & hits == all, min_share = 1)
+first_absent <- vapply(alongs, function(a) if (all(a > 0)) NA_real_ else as.double(which(a == 0)[1]), numeric(1))
+trimmed <- ifelse(is.na(first_absent), reads, substr(reads, 1, first_absent + k - 2))
+keep <- all > 0 & (is.na(first_absent) | first_absent > 1)
+summary <- merkat_filter(genome_db, reads_fq, kept_fq, trim = TRUE)
+assert_equal(readLines(kept_fq), fastq(names[keep], trimmed[keep]))
+merkat_filter(db, reads_fq, file.path(tmp, "masked.fq.gz"), mask = TRUE, min_count = 2)
+masked <- readLines(gzfile(file.path(tmp, "masked.fq.gz")))
+assert_equal(masked[c(TRUE, FALSE, FALSE, FALSE)], paste0("@", names, " about it"))
+assert_equal(nchar(masked[c(FALSE, TRUE, FALSE, FALSE)]), nchar(reads))
+
+# Pairs, kept together
+mates <- c(reads[101:200], reads[1:100])
+mates_fq <- file.path(tmp, "mates.fq")
+writeLines(fastq(names, mates), mates_fq)
+outs <- file.path(tmp, c("out1.fq", "out2.fq"))
+summary <- merkat_filter(db, c(reads_fq, mates_fq), outs[1], paired_output = outs[2], max_kmers = 0)
+mate_hits <- c(hits[101:200], hits[1:100])
+keep <- hits + mate_hits == 0
+assert_equal(readLines(outs[1]), fastq(names[keep], reads[keep]))
+assert_equal(readLines(outs[2]), fastq(names[keep], mates[keep]))
+assert_equal(summary[["reads"]], 400)
+short_fq <- file.path(tmp, "short.fq")
+writeLines(fastq(names[1:10], reads[1:10]), short_fq)
+assert_error(merkat_filter(db, c(reads_fq, short_fq), outs[1], paired_output = outs[2]), "fewer reads than")
+assert_error(merkat_filter(db, reads_fq, outs[1], paired_output = outs[2]), "pairs")
+assert_error(merkat_filter(db, c(reads_fq, mates_fq), outs[1], paired_output = paste0(outs[2], ".gz")), "gz")
+assert_error(merkat_filter(db, reads_fq, kept_fq, min_kmers = 1, min_share = 0.5), "not both")
+assert_error(merkat_filter(db, reads_fq, kept_fq, min_share = 1.5), "from 0 to 1")
+assert_error(merkat_filter(db, reads_fq, kept_fq, trim = TRUE, mask = TRUE), "not both")
+assert_error(merkat_filter(db, reads_fq, kept_fq, trim = TRUE, max_kmers = 0), "trim")
+assert_error(merkat_filter(db, reads_fq, kept_fq, min_count = 0), "min_count")
+assert_error(merkat_filter(db, reads_fq, reads_fq), "input")
+assert_error(merkat_profile(db, file.path(tmp, "missing.fq"), profile_tsv), "missing.fq")
+assert_error(merkat_profile(reads_fq, reads_fq, profile_tsv), "merkat database")
+merkat_database_close(db)
 
 # 5. Argument validation & error handling
 assert_error(merkat_counter(0))

@@ -569,6 +569,18 @@ def test_database_lookups(tmp_path: Path, k: int, canonical: bool, on_disk: bool
             buffer = db.counts_along_buffer(record.encode())
             assert memoryview(buffer).cast("Q").tolist() == along
         assert db.counts_along("AC"[: k - 1]) == []
+        # Many sequences at once, of every kind and length, short ones too.
+        sequences = [*records, "AC"[: k - 1], records[0].encode(), "", *(r[i:] for r in records for i in (1, 7))]
+        alongs = [db.counts_along(sequence) for sequence in sequences]
+        assert db.counts_along_many(sequences) == alongs
+        assert db.counts_along_many(iter(sequences * 30)) == alongs * 30
+        assert db.counts_along_many([]) == []
+        counts_buffer, ends_buffer = db.counts_along_many_buffer(sequences)
+        flat, ends = memoryview(counts_buffer).cast("Q").tolist(), memoryview(ends_buffer).cast("Q").tolist()
+        assert ends == [sum(map(len, alongs[: i + 1])) for i in range(len(alongs))]
+        assert [flat[a:b] for a, b in zip([0, *ends], ends)] == alongs
+        with pytest.raises(TypeError):
+            db.counts_along_many("ACGT")  # type: ignore[arg-type]
 
         if k <= 32:
             keys = [encode_2bit(kmer) for kmer in expected]
@@ -783,3 +795,113 @@ def test_kmc_and_kff_files(tmp_path: Path, k: int) -> None:
         merkat.convert(tmp_path / "counted.kff", tmp_path / "x", to="csv")  # type: ignore[arg-type]
     with pytest.raises(FileNotFoundError):
         merkat.convert(tmp_path / "missing.kff", tmp_path / "x.merkat")
+
+
+def fastq(reads: list[tuple[str, str]]) -> str:
+    return "".join(f"@{name} about it\n{sequence}\n+\n{'I' * len(sequence)}\n" for name, sequence in reads)
+
+
+@pytest.mark.parametrize("k", [11, 31, 40])
+def test_reads_are_profiled_and_filtered(tmp_path: Path, k: int) -> None:
+    genome = "".join("ACGT"[hash((k, i)) % 4] for i in range(5_000))
+    other = "".join("ACGT"[hash((k, i, 1)) % 4] for i in range(5_000))
+    path = tmp_path / "genome.merkat"
+    merkat.count_records([genome, genome[1000:2000]], k).write_binary(path)
+    reads = []
+    for i in range(300):
+        source = other if i % 4 == 0 else genome
+        start, length = (i * 37) % 4_000, 20 + (i * 13) % 150
+        sequence = source[start : start + length]
+        if i % 5 == 0:
+            sequence = sequence[:10] + "N" + sequence[11:]
+        reads.append((f"r{i}", sequence.lower() if i % 9 == 0 else sequence))
+    first = tmp_path / "first.fq"
+    first.write_text(fastq(reads[:200]))
+    second = tmp_path / "second.fq.gz"
+    second.write_bytes(gzip.compress(fastq(reads[200:]).encode()))
+    inputs = [first, second]
+
+    with merkat.Database(path) as db:
+        alongs = db.counts_along_many([sequence for _, sequence in reads])
+        # A line of the counts of every read.
+        out = tmp_path / "profile.tsv"
+        summary = merkat.profile(db, inputs, out, threads=2)
+        expected = "".join("\t".join([name, *map(str, along)]) + "\n" for (name, _), along in zip(reads, alongs))
+        assert out.read_text() == expected
+        found = sum(count > 0 for along in alongs for count in along)
+        assert (summary.reads, summary.kmers, summary.found) == (len(reads), sum(map(len, alongs)), found)
+        assert summary.bases == sum(len(sequence) for _, sequence in reads)
+        assert merkat.profile(path, inputs, tmp_path / "profile.tsv.gz", memory="64M") == summary
+        assert gzip.decompress((tmp_path / "profile.tsv.gz").read_bytes()).decode() == expected
+
+        def kept(keep, **limits) -> None:
+            out = tmp_path / "kept.fq"
+            summary = merkat.filter_reads(db, inputs, out, **limits)
+            expected = [read for read, along in zip(reads, alongs) if keep(sum(count > 0 for count in along), len(along))]
+            assert out.read_text() == fastq(expected), limits
+            assert (summary.reads, summary.written) == (len(reads), len(expected))
+
+        kept(lambda hits, _: hits >= 1)
+        kept(lambda hits, _: hits == 0, max_kmers=0)
+        kept(lambda hits, all: all > 0 and hits >= 0.5 * all, min_kmers=0.5)
+        kept(lambda hits, _: 5 <= hits <= 50, min_kmers=5, max_kmers=50)
+        kept(lambda hits, all: hits <= 0.25 * all, max_kmers=0.25)
+
+        # Cut short, or masked.
+        trimmed = []
+        for (name, sequence), along in zip(reads, alongs):
+            first_absent = next((i for i, count in enumerate(along) if count == 0), None)
+            if along and first_absent is None:
+                trimmed.append((name, sequence))
+            elif first_absent:
+                trimmed.append((name, sequence[: first_absent + k - 1]))
+        merkat.filter_reads(db, inputs, tmp_path / "trimmed.fq", trim=True)
+        assert (tmp_path / "trimmed.fq").read_text() == fastq(trimmed)
+        masked = []
+        for (name, sequence), along in zip(reads, alongs):
+            bases = list(sequence)
+            for i, count in enumerate(along):
+                if count == 0:
+                    bases[i : i + k] = "N" * k
+            masked.append((name, "".join(bases)))
+        summary = merkat.filter_reads(db, inputs, tmp_path / "masked.fq.gz", mask=True)
+        assert gzip.decompress((tmp_path / "masked.fq.gz").read_bytes()).decode() == fastq(masked)
+        assert summary.written == len(reads)
+        covered = [{i + j for i, count in enumerate(along) if count == 0 for j in range(k)} for along in alongs]
+        assert summary.masked == sum(map(len, covered))
+
+        # Pairs, kept together, given as pairs or two by two.
+        mates = tmp_path / "mates.fq"
+        mates.write_text(fastq((reads[100:] + reads[:100])[:200]))
+        outs = (tmp_path / "out1.fq", tmp_path / "out2.fq")
+        paired = merkat.filter_reads(db, [(first, mates)], outs, max_kmers=0, min_kmers=0)
+        hits = [sum(count > 0 for count in along) for along in alongs]
+        pairs = [i for i in range(200) if hits[i] + hits[(i + 100) % 300] == 0]
+        assert outs[0].read_text() == fastq([reads[i] for i in pairs])
+        assert outs[1].read_text() == fastq([reads[(i + 100) % 300] for i in pairs])
+        assert paired.reads == 400 and paired.written == 2 * len(pairs)
+        with pytest.raises(OSError, match="second.fq.gz: has fewer reads than"):
+            merkat.filter_reads(db, [first, second, mates, first], outs)
+
+        # Mistakes.
+        with pytest.raises(ValueError, match="share"):
+            merkat.filter_reads(db, inputs, out, min_kmers=1.5)
+        with pytest.raises(TypeError):
+            merkat.filter_reads(db, inputs, out, min_kmers="1")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="not both"):
+            merkat.filter_reads(db, inputs, out, trim=True, mask=True)
+        with pytest.raises(ValueError, match="min_kmers"):
+            merkat.filter_reads(db, inputs, out, trim=True, max_kmers=0)
+        with pytest.raises(ValueError, match="min_count"):
+            merkat.filter_reads(db, inputs, out, min_count=0)
+        with pytest.raises(ValueError, match="even"):
+            merkat.filter_reads(db, [first], outs)
+        with pytest.raises(ValueError, match="'.gz'"):
+            merkat.filter_reads(db, [(first, mates)], (outs[0], tmp_path / "x.fq.gz"))
+        with pytest.raises(ValueError, match="input"):
+            merkat.profile(db, inputs, first)
+        with pytest.raises(OSError, match="line 1"):
+            (tmp_path / "bad.fq").write_text("ACGT\n")
+            merkat.profile(db, tmp_path / "bad.fq", out)
+        with pytest.raises(FileNotFoundError):
+            merkat.profile(db, tmp_path / "missing.fq", out)

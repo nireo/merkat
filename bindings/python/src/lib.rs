@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::input::{self, Progress};
 use merkat::{
-    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, InputStats, Matrix,
-    ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
+    Action, Convert, CountFilter, Counter, CountsAlong, Database, DiskCounter, Dump, Filter,
+    Format, InputStats, Limit, Matrix, ParallelCounter, Profile, ReadsSummary, SetOperation,
+    StrandMode, Summary, kmc_paths,
 };
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
@@ -15,13 +16,17 @@ use pyo3::exceptions::{
 };
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple,
+};
 
 const IO_BUFFER_SIZE: usize = 64 * 1024;
 const RECORD_BATCH_BYTES: usize = 1024 * 1024;
 const QUERY_BATCH_ITEMS: usize = 4096;
 const SIGNAL_CHECK_STRIDE: usize = 65_536;
 const MIN_DISK_MEMORY: u64 = 64 << 20;
+/// The gzip level of outputs whose names end in '.gz', as `merkat` writes.
+const GZIP_LEVEL: u32 = 4;
 
 fn map_error(error: merkat::Error) -> PyErr {
     match error {
@@ -447,7 +452,19 @@ fn extract_kmers(
     batch: usize,
     mut look_up: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
 ) -> PyResult<()> {
-    reject_single_sequence(kmers, "get_many()")?;
+    extract_sequences(py, kmers, "get_many()", batch, &mut look_up)
+}
+
+/// The sequences of an iterable, one after the other, and where each ends,
+/// `batch` of them at a time.
+fn extract_sequences(
+    py: Python<'_>,
+    kmers: &Bound<'_, PyAny>,
+    name: &str,
+    batch: usize,
+    mut look_up: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
+) -> PyResult<()> {
+    reject_single_sequence(kmers, name)?;
     let (mut bytes, mut ends) = (Vec::new(), Vec::new());
     for (index, item) in kmers.try_iter()?.enumerate() {
         if index.is_multiple_of(SIGNAL_CHECK_STRIDE) {
@@ -520,6 +537,21 @@ impl PyDatabase {
         let bytes = extract_seq_bytes(sequence)?;
         py.detach(|| database.counts_along(bytes.as_slice()))
             .map_err(map_io_error)
+    }
+
+    fn along_many(&self, py: Python<'_>, sequences: &Bound<'_, PyAny>) -> PyResult<CountsAlong> {
+        let database = self.get_open()?;
+        let mut along = None;
+        let name = "counts_along_many()";
+        extract_sequences(py, sequences, name, usize::MAX, |bytes, ends| {
+            let counts = py.detach(|| database.counts_along_many(pieces(bytes, ends)));
+            along = Some(counts.map_err(map_io_error)?);
+            Ok(())
+        })?;
+        match along {
+            Some(along) => Ok(along),
+            None => database.counts_along_many([]).map_err(map_io_error),
+        }
     }
 
     fn iterate(&self, with_counts: bool) -> PyResult<PyDatabaseIterator> {
@@ -653,6 +685,35 @@ impl PyDatabase {
         sequence: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         counts_buffer(py, self.along(py, sequence))
+    }
+
+    /// The counts of all k-mers of every sequence of an iterable, a list for
+    /// each, as `counts_along` gives them. They are looked up together, on
+    /// all the threads of the database, which is much faster than one
+    /// sequence at a time.
+    fn counts_along_many<'py>(
+        &self,
+        py: Python<'py>,
+        sequences: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let along = self.along_many(py, sequences)?;
+        let lists: PyResult<Vec<_>> = along.iter().map(|counts| PyList::new(py, counts)).collect();
+        PyList::new(py, lists?)
+    }
+
+    /// As `counts_along_many`, as two raw native-endian `uint64`
+    /// `bytearray`s: the counts of all the sequences, one after the other, and
+    /// where those of each end. With NumPy, `np.split(np.frombuffer(counts,
+    /// dtype="uint64"), np.frombuffer(ends, dtype="uint64")[:-1])` makes an
+    /// array for each.
+    fn counts_along_many_buffer<'py>(
+        &self,
+        py: Python<'py>,
+        sequences: &Bound<'py, PyAny>,
+    ) -> PyResult<(Bound<'py, PyByteArray>, Bound<'py, PyByteArray>)> {
+        let (counts, ends) = self.along_many(py, sequences)?.into_parts();
+        let ends = ends.into_iter().map(|end| end as u64).collect();
+        Ok((counts_buffer(py, Ok(counts))?, counts_buffer(py, Ok(ends))?))
     }
 
     /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs,
@@ -1738,6 +1799,265 @@ fn ops(
     result.map_err(map_io_error)
 }
 
+/// What `profile` and `filter_reads` read, and what they wrote.
+#[pyclass(name = "ReadsSummary", module = "merkat", frozen, eq, hash, get_all)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PyReadsSummary {
+    /// The reads, and their bases.
+    reads: u64,
+    bases: u64,
+    /// Their k-mers, and those of them found: in the database for `profile`,
+    /// with counts within the limits for `filter_reads`.
+    kmers: u64,
+    found: u64,
+    /// The reads written, and their bases, of which `masked` were masked.
+    written: u64,
+    written_bases: u64,
+    masked: u64,
+}
+
+impl From<ReadsSummary> for PyReadsSummary {
+    fn from(summary: ReadsSummary) -> Self {
+        Self {
+            reads: summary.reads,
+            bases: summary.bases,
+            kmers: summary.kmers,
+            found: summary.found,
+            written: summary.written,
+            written_bases: summary.written_bases,
+            masked: summary.masked,
+        }
+    }
+}
+
+#[pymethods]
+impl PyReadsSummary {
+    fn __repr__(&self) -> String {
+        format!(
+            "ReadsSummary(reads={}, bases={}, kmers={}, found={}, written={}, \
+             written_bases={}, masked={})",
+            self.reads,
+            self.bases,
+            self.kmers,
+            self.found,
+            self.written,
+            self.written_bases,
+            self.masked
+        )
+    }
+}
+
+/// The gzip level of an output: compressed if its name ends in '.gz'.
+fn gzip_level(path: &Path) -> Option<u32> {
+    path.extension()
+        .is_some_and(|extension| extension == "gz")
+        .then_some(GZIP_LEVEL)
+}
+
+/// A file created for writing reads to.
+fn reads_output(path: &Path) -> std::io::Result<BufWriter<File>> {
+    let file = File::create(path).map_err(|error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+    })?;
+    Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, file))
+}
+
+/// The memory to look up k-mers in, or 1 GiB.
+fn lookup_memory(memory: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
+    memory.map_or(Ok(1 << 30), parse_memory_size)
+}
+
+/// A number of k-mers, if an int, or a share of them, if a float.
+fn extract_limit(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Limit> {
+    if value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyBool>() {
+        return Ok(Limit::Kmers(value.extract()?));
+    }
+    if value.is_instance_of::<PyFloat>() {
+        let share: f64 = value.extract()?;
+        if !(0.0..=1.0).contains(&share) {
+            let message = format!("{name} as a share is from 0.0 to 1.0");
+            return Err(PyValueError::new_err(message));
+        }
+        return Ok(Limit::Share(share));
+    }
+    let message = format!("{name} is a number of k-mers (int) or a share of them (float)");
+    Err(PyTypeError::new_err(message))
+}
+
+/// Paths, given one by one or as pairs, as pairs.
+fn extract_pairs(inputs: &Bound<'_, PyAny>) -> PyResult<Vec<(PathBuf, PathBuf)>> {
+    let mut paths = Vec::new();
+    let wrong = || PyTypeError::new_err("inputs are pairs of paths, or paths two by two");
+    if inputs.is_instance_of::<PyString>() || inputs.hasattr("__fspath__")? {
+        return Err(wrong());
+    }
+    for item in inputs.try_iter()? {
+        let item = item?;
+        if item.is_instance_of::<PyString>() || item.hasattr("__fspath__")? {
+            paths.push(item.extract::<PathBuf>()?);
+            continue;
+        }
+        let pair: Vec<PathBuf> = item.extract().map_err(|_| wrong())?;
+        if pair.len() != 2 {
+            return Err(wrong());
+        }
+        paths.extend(pair);
+    }
+    if paths.len() % 2 != 0 {
+        let message = "inputs of pairs are an even number of files, the first reads and the second";
+        return Err(PyValueError::new_err(message));
+    }
+    let mut paths = paths.into_iter();
+    Ok(std::iter::from_fn(|| Some((paths.next()?, paths.next()?))).collect())
+}
+
+/// Write a line for every read of the FASTA or FASTQ files `inputs`, gzip or
+/// not, as `merkat profile` does: its name, and the count in `database` of
+/// each of its k-mers from the first on, separated by tabs. `output` is
+/// compressed if its name ends in '.gz'. `database` is a `Database` or a
+/// path. Returns a `ReadsSummary`.
+#[pyfunction]
+#[pyo3(signature = (database, inputs, output, *, threads = None, memory = None))]
+fn profile(
+    py: Python<'_>,
+    database: &Bound<'_, PyAny>,
+    inputs: &Bound<'_, PyAny>,
+    output: PathBuf,
+    threads: Option<usize>,
+    memory: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyReadsSummary> {
+    let threads = threads_or_all(threads)?;
+    let memory = lookup_memory(memory)?;
+    let inputs = extract_paths(inputs)?;
+    let (path, database) = database_or_path(py, database)?;
+    check_output_path(&[&inputs[..], &[path]].concat(), &output)?;
+    let profile = Profile::new(&database)
+        .threads(threads)
+        .memory(memory)
+        .gzip(gzip_level(&output));
+    let summary = py.detach(|| -> std::io::Result<_> {
+        let mut writer = reads_output(&output)?;
+        let summary = profile.write_tsv(&inputs, &mut writer)?;
+        writer.flush()?;
+        Ok(summary)
+    });
+    Ok(summary.map_err(map_io_error)?.into())
+}
+
+/// Write the reads of the FASTA or FASTQ files `inputs` that their k-mers say
+/// to keep, as `merkat filter` does. A k-mer is found if its count in
+/// `database` (a `Database` or a path) is from `min_count` to `max_count`.
+/// Reads are kept if from `min_kmers` to `max_kmers` of their k-mers are
+/// found, each a number (int) or a share of them (float, such as 0.5); or,
+/// with `trim`, cut short where their first k-mer that is not found starts;
+/// or, with `mask`, written with N for every base of the k-mers that are not.
+/// With a pair of outputs, the inputs are pairs of files, of the first reads
+/// and the second, and the two reads of a pair are kept or left out together.
+/// Outputs are compressed if their names end in '.gz'. Returns a
+/// `ReadsSummary`.
+#[pyfunction]
+#[pyo3(signature = (
+    database, inputs, output, *, min_count = 1, max_count = None, min_kmers = None,
+    max_kmers = None, trim = false, mask = false, threads = None, memory = None
+))]
+#[allow(clippy::too_many_arguments)]
+fn filter_reads(
+    py: Python<'_>,
+    database: &Bound<'_, PyAny>,
+    inputs: &Bound<'_, PyAny>,
+    output: &Bound<'_, PyAny>,
+    min_count: u64,
+    max_count: Option<u64>,
+    min_kmers: Option<&Bound<'_, PyAny>>,
+    max_kmers: Option<&Bound<'_, PyAny>>,
+    trim: bool,
+    mask: bool,
+    threads: Option<usize>,
+    memory: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PyReadsSummary> {
+    let threads = threads_or_all(threads)?;
+    let memory = lookup_memory(memory)?;
+    if min_count == 0 || max_count.is_some_and(|most| most < min_count) {
+        let message = "min_count is at least 1, and max_count at least min_count";
+        return Err(PyValueError::new_err(message));
+    }
+    let limits = min_kmers.is_some() || max_kmers.is_some();
+    let action = match (trim, mask) {
+        (true, true) => return Err(PyValueError::new_err("trim or mask, not both")),
+        _ if (trim || mask) && limits => {
+            let message = "min_kmers and max_kmers are of keeping reads, not of trim or mask";
+            return Err(PyValueError::new_err(message));
+        }
+        (true, false) => Action::Trim,
+        (false, true) => Action::Mask,
+        (false, false) => Action::Keep {
+            min: match min_kmers {
+                Some(least) => extract_limit(least, "min_kmers")?,
+                None => Limit::Kmers(u64::from(max_kmers.is_none())),
+            },
+            max: match max_kmers {
+                Some(most) => extract_limit(most, "max_kmers")?,
+                None => Limit::Share(1.0),
+            },
+        },
+    };
+    let single = output.is_instance_of::<PyString>() || output.hasattr("__fspath__")?;
+    let outputs: Vec<PathBuf> = match single {
+        true => vec![output.extract()?],
+        false => output.extract().map_err(|_| {
+            PyTypeError::new_err("output is a path, or a pair of them for pairs of reads")
+        })?,
+    };
+    let (path, database) = database_or_path(py, database)?;
+    let filter = Filter::new(&database)
+        .threads(threads)
+        .memory(memory)
+        .gzip(gzip_level(&outputs[0]))
+        .found(make_filter(min_count, max_count))
+        .action(action);
+    let summary = match &outputs[..] {
+        [output] => {
+            let inputs = extract_paths(inputs)?;
+            check_output_path(&[&inputs[..], &[path]].concat(), output)?;
+            py.detach(|| -> std::io::Result<_> {
+                let mut writer = reads_output(output)?;
+                let summary = filter.write(&inputs, &mut writer)?;
+                writer.flush()?;
+                Ok(summary)
+            })
+        }
+        [first, second] => {
+            let pairs = extract_pairs(inputs)?;
+            if gzip_level(first) != gzip_level(second) {
+                let message = "compress both outputs, with names that end in '.gz', or neither";
+                return Err(PyValueError::new_err(message));
+            }
+            if first == second {
+                return Err(PyValueError::new_err("the two outputs must differ"));
+            }
+            let mut all: Vec<PathBuf> = pairs
+                .iter()
+                .flat_map(|(first, second)| [first.clone(), second.clone()])
+                .collect();
+            all.push(path);
+            check_output_path(&all, first)?;
+            check_output_path(&all, second)?;
+            py.detach(|| -> std::io::Result<_> {
+                let (mut first, mut second) = (reads_output(first)?, reads_output(second)?);
+                let summary = filter.write_pairs(&pairs, &mut first, &mut second)?;
+                first.flush()?;
+                second.flush()?;
+                Ok(summary)
+            })
+        }
+        _ => {
+            let message = "output is a path, or a pair of them for pairs of reads";
+            return Err(PyValueError::new_err(message));
+        }
+    };
+    Ok(summary.map_err(map_io_error)?.into())
+}
+
 /// A `Database` object, or one opened from a path, and its path.
 fn database_or_path(
     py: Python<'_>,
@@ -1925,6 +2245,9 @@ fn _merkat(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(read_binary, m)?)?;
     m.add_function(wrap_pyfunction!(open_database, m)?)?;
     m.add_function(wrap_pyfunction!(ops, m)?)?;
+    m.add_class::<PyReadsSummary>()?;
+    m.add_function(wrap_pyfunction!(profile, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_reads, m)?)?;
     m.add_class::<PyMatrixRows>()?;
     m.add_function(wrap_pyfunction!(_matrix, m)?)?;
     Ok(())

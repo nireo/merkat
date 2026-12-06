@@ -35,8 +35,22 @@ with merkat.open_database("counts.merkat") as db:
     print(db["ACGTACGTACGTACGTACGTACGTACGTACG"])
     print(db.get_many(["ACGT...", "TGCA..."]))
     coverage = db.counts_along("ACGTACGT...")
+    # Of many reads at once, on every core: a list for each, or the counts of
+    # them all and where those of each end, as two uint64 buffers
+    coverages = db.counts_along_many(reads)
+    counts, ends = db.counts_along_many_buffer(reads)
     for kmer, count in db.items():
         ...
+
+# Reads of files, as `merkat profile` and `merkat filter` read them: a line of
+# the counts of the k-mers of every read, or the reads kept, trimmed or masked
+# by which of their k-mers are in a database. Outputs whose names end in .gz
+# are compressed. Both return a ReadsSummary of what was read and written.
+merkat.profile("counts.merkat", "reads.fastq.gz", "profile.tsv")
+merkat.filter_reads("human.merkat", "reads.fastq.gz", "clean.fastq.gz", max_kmers=0)
+merkat.filter_reads(db, [("r1.fq.gz", "r2.fq.gz")], ("out1.fq.gz", "out2.fq.gz"),
+                    min_kmers=0.5)  # pairs, kept together; a float is a share
+merkat.filter_reads(db, "reads.fq", "trimmed.fq", min_count=3, trim=True)
 
 # Union, intersection and differences of databases (see `merkat ops --help`),
 # by name: Database objects or paths. Returns the spectrum of the result.
@@ -69,7 +83,9 @@ merkat.convert("counts.kff", "counts.merkat")
   `histogram()`, `top_k()`, `get_many()`, or `write_binary()` + `open_database()`.
 - A `Database` can be used from several threads at the same time. Look many
   k-mers up in one call: that is much faster, above all when the database does
-  not fit in memory.
+  not fit in memory. `counts_along_many` of 100,000 reads of 100 bases takes
+  0.11 s, against 4.2 s for `counts_along` of each (0.07 s as buffers).
+- `profile` and `filter_reads` look k-mers up with `memory=` 1 GiB unless set.
 - Wheels target Python's `abi3` (3.11+) limited API (standard GIL builds).
 
 ## Development

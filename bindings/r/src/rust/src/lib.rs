@@ -7,14 +7,17 @@ use extendr_api::prelude::*;
 use extendr_api::robj::{AsTypedSlice, ToVectorValue};
 use merkat::database::{DatabaseReader, Positioned};
 use merkat::{
-    Convert, CountFilter, Counter, Database, DiskCounter, Dump, Format, Histogram, Matrix,
-    MatrixLayout, ParallelCounter, SetOperation, StrandMode, Summary, kmc_paths,
+    Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format,
+    Histogram, Limit, Matrix, MatrixLayout, ParallelCounter, Profile, ReadsSummary,
+    SetOperation, StrandMode, Summary, kmc_paths,
 };
 
 type Result<T> = std::result::Result<T, String>;
 
 const IO_BUFFER_SIZE: usize = 64 * 1024;
 const MIN_DISK_MEMORY: u64 = 64 << 20;
+/// The gzip level of outputs whose names end in '.gz', as `merkat` writes.
+const GZIP_LEVEL: u32 = 4;
 
 struct RCounter(RefCell<Counter>);
 
@@ -677,6 +680,201 @@ fn rust_merkat_database_counts_along(db: Robj, sequence: &str) -> Result<Doubles
     })
 }
 
+/// The counts of all k-mers of every sequence, a vector for each.
+#[extendr]
+fn rust_merkat_database_counts_along_many(db: Robj, sequences: Strings) -> Result<List> {
+    if sequences.iter().any(|sequence| sequence.is_na()) {
+        return Err(r_err("sequences must not be NA"));
+    }
+    with_database(&db, |open| {
+        let sequences = sequences.iter().map(|sequence| sequence.as_bytes());
+        let along = open.database.counts_along_many(sequences).map_err(r_err)?;
+        let counts = along.iter().map(|counts| {
+            Doubles::from_values(counts.iter().map(|&count| count as f64))
+        });
+        Ok(List::from_values(counts))
+    })
+}
+
+/// What `work` makes of the database `db`: a merkat_database, or the path of
+/// one, which is opened for it.
+fn with_any_database<T>(db: &Robj, work: impl FnOnce(&Database, &Path) -> Result<T>) -> Result<T> {
+    if let Some(path) = db.as_str() {
+        let path = parse_path(path, "database")?;
+        let database = Database::open(&path)
+            .map_err(|error| r_err(format!("{}: {error}", path.display())))?;
+        return work(&database, &path);
+    }
+    with_database(db, |open| work(&open.database, &open.path))
+}
+
+/// What was read and written, by name.
+fn reads_summary(summary: ReadsSummary) -> List {
+    list!(
+        reads = summary.reads as f64,
+        bases = summary.bases as f64,
+        kmers = summary.kmers as f64,
+        found = summary.found as f64,
+        written = summary.written as f64,
+        written_bases = summary.written_bases as f64,
+        masked = summary.masked as f64
+    )
+}
+
+/// The gzip level of an output: compressed if its name ends in '.gz'.
+fn gzip_level(path: &Path) -> Option<u32> {
+    path.extension()
+        .is_some_and(|extension| extension == "gz")
+        .then_some(GZIP_LEVEL)
+}
+
+/// A file created for writing reads to.
+fn reads_output(path: &Path) -> Result<BufWriter<File>> {
+    let file = File::create(path).map_err(|error| r_err(format!("{}: {error}", path.display())))?;
+    Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, file))
+}
+
+/// The memory to look up k-mers in, or 1 GiB if it is `NULL`.
+fn parse_lookup_memory(memory: Robj) -> Result<u64> {
+    match memory.is_null() {
+        true => Ok(1 << 30),
+        false => parse_memory_size(memory),
+    }
+}
+
+/// Write a line for every read of `inputs`: its name and the counts of its
+/// k-mers in `db`.
+#[extendr]
+fn rust_merkat_profile(
+    db: Robj,
+    inputs: Strings,
+    output: &str,
+    threads: Nullable<f64>,
+    memory: Robj,
+) -> Result<List> {
+    let threads = parse_threads(threads)?;
+    let memory = parse_lookup_memory(memory)?;
+    let inputs = parse_paths(inputs)?;
+    let output = parse_path(output, "output")?;
+    with_any_database(&db, |database, path| {
+        check_output_path(&[&inputs[..], &[path.to_owned()]].concat(), &output)?;
+        let profile = Profile::new(database)
+            .threads(threads)
+            .memory(memory)
+            .gzip(gzip_level(&output));
+        let mut writer = reads_output(&output)?;
+        let summary = profile.write_tsv(&inputs, &mut writer).map_err(r_err)?;
+        writer.flush().map_err(r_err)?;
+        Ok(reads_summary(summary))
+    })
+}
+
+/// A limit of a number of k-mers, or of a share of them, but not both.
+fn parse_limit(kmers: Nullable<f64>, share: Nullable<f64>, name: &str) -> Result<Option<Limit>> {
+    match (kmers, share) {
+        (Nullable::NotNull(_), Nullable::NotNull(_)) => Err(r_err(format!(
+            "give {name}_kmers or {name}_share, not both"
+        ))),
+        (Nullable::NotNull(kmers), _) => {
+            Ok(Some(Limit::Kmers(parse_u64_arg(kmers, &format!("{name}_kmers"), 0)?)))
+        }
+        (_, Nullable::NotNull(share)) if !(0.0..=1.0).contains(&share) => Err(r_err(format!(
+            "{name}_share must be from 0 to 1"
+        ))),
+        (_, Nullable::NotNull(share)) => Ok(Some(Limit::Share(share))),
+        _ => Ok(None),
+    }
+}
+
+/// Write the reads of `inputs` that their k-mers in `db` say to keep, or
+/// trimmed or masked by them; with `paired_output`, of pairs of inputs.
+#[extendr]
+#[allow(clippy::too_many_arguments)]
+fn rust_merkat_filter(
+    db: Robj,
+    inputs: Strings,
+    output: &str,
+    paired_output: Nullable<&str>,
+    min_count: f64,
+    max_count: Nullable<f64>,
+    min_kmers: Nullable<f64>,
+    max_kmers: Nullable<f64>,
+    min_share: Nullable<f64>,
+    max_share: Nullable<f64>,
+    trim: bool,
+    mask: bool,
+    threads: Nullable<f64>,
+    memory: Robj,
+) -> Result<List> {
+    let threads = parse_threads(threads)?;
+    let memory = parse_lookup_memory(memory)?;
+    let found = parse_filter(min_count, max_count)?;
+    if found.min_count == 0 || found.max_count.is_some_and(|most| most < found.min_count) {
+        return Err(r_err("min_count must be at least 1, and max_count at least min_count"));
+    }
+    let least = parse_limit(min_kmers, min_share, "min")?;
+    let most = parse_limit(max_kmers, max_share, "max")?;
+    let action = match (trim, mask) {
+        (true, true) => return Err(r_err("trim or mask, not both")),
+        _ if (trim || mask) && (least.is_some() || most.is_some()) => {
+            return Err(r_err("limits on k-mers are of keeping reads, not of trim or mask"));
+        }
+        (true, false) => Action::Trim,
+        (false, true) => Action::Mask,
+        (false, false) => Action::Keep {
+            min: least.unwrap_or(Limit::Kmers(u64::from(most.is_none()))),
+            max: most.unwrap_or(Limit::Share(1.0)),
+        },
+    };
+    let inputs = parse_paths(inputs)?;
+    let output = parse_path(output, "output")?;
+    let second = match paired_output {
+        Nullable::NotNull(second) => Some(parse_path(second, "paired_output")?),
+        Nullable::Null => None,
+    };
+    with_any_database(&db, |database, path| {
+        let all = [&inputs[..], &[path.to_owned()]].concat();
+        let filter = Filter::new(database)
+            .threads(threads)
+            .memory(memory)
+            .gzip(gzip_level(&output))
+            .found(found)
+            .action(action);
+        check_output_path(&all, &output)?;
+        let summary = match &second {
+            None => {
+                let mut writer = reads_output(&output)?;
+                let summary = filter.write(&inputs, &mut writer).map_err(r_err)?;
+                writer.flush().map_err(r_err)?;
+                summary
+            }
+            Some(second) => {
+                check_output_path(&all, second)?;
+                if inputs.len() % 2 != 0 {
+                    return Err(r_err(
+                        "with paired_output, give the inputs in pairs: the first reads and the second",
+                    ));
+                }
+                if gzip_level(&output) != gzip_level(second) {
+                    return Err(r_err(
+                        "compress both outputs, with names that end in '.gz', or neither",
+                    ));
+                }
+                if output == *second {
+                    return Err(r_err("output and paired_output must differ"));
+                }
+                let pairs: Vec<_> = inputs.chunks(2).map(|pair| (&pair[0], &pair[1])).collect();
+                let (mut first, mut second) = (reads_output(&output)?, reads_output(second)?);
+                let summary = filter.write_pairs(&pairs, &mut first, &mut second).map_err(r_err)?;
+                first.flush().map_err(r_err)?;
+                second.flush().map_err(r_err)?;
+                summary
+            }
+        };
+        Ok(reads_summary(summary))
+    })
+}
+
 #[extendr]
 fn rust_merkat_database_read(db: Robj, n: f64) -> Result<List> {
     let n = parse_usize_arg(n, "n", 0)?;
@@ -1039,6 +1237,9 @@ extendr_module! {
     fn rust_merkat_database_header;
     fn rust_merkat_database_histogram;
     fn rust_merkat_database_counts_along;
+    fn rust_merkat_database_counts_along_many;
+    fn rust_merkat_profile;
+    fn rust_merkat_filter;
     fn rust_merkat_database_read;
     fn rust_merkat_database_rewind;
     fn rust_merkat_database_write_tsv;

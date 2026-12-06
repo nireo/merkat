@@ -353,6 +353,18 @@ merkat_database_counts_along <- function(db, sequence) {
   .unwrap(.Call(wrap__rust_merkat_database_counts_along, db, sequence))
 }
 
+#' The counts of all k-mers of many sequences, a numeric vector for each
+#'
+#' As `merkat_database_counts_along` of each, but looked up together, on all
+#' the threads of the database: much faster for many short sequences.
+#' @export
+merkat_database_counts_along_many <- function(db, sequences) {
+  if (!is.character(sequences)) {
+    stop("`sequences` must be a character vector", call. = FALSE)
+  }
+  .unwrap(.Call(wrap__rust_merkat_database_counts_along_many, db, sequences))
+}
+
 #' The k-mer count spectrum a merkat_database has stored, as a data.frame
 #'
 #' `all_counted` includes the k-mers that were counted but, by limits on their
@@ -544,4 +556,73 @@ merkat_convert <- function(input, output, to = NULL, threads = NULL, memory = NU
     wrap__rust_merkat_convert, input, output, to, threads, memory, temp_dir,
     min_count, max_count
   ))
+}
+
+.reads_inputs <- function(database, inputs) {
+  if (!inherits(database, "merkat_database")) {
+    database <- path.expand(.check_scalar_string(database, "database"))
+  }
+  inputs <- .check_character_vec(inputs, "inputs")
+  list(database = database, inputs = path.expand(inputs))
+}
+
+#' Write the counts of the k-mers of every read of files
+#'
+#' A line for every read of the FASTA or FASTQ files `inputs`, gzip or not, as
+#' `merkat profile` writes: its name, and then the count in `database` (a
+#' merkat_database, or the path of one) of each of its k-mers from the first
+#' on, separated by tabs. `output` is compressed if its name ends in `.gz`.
+#' Returns what was read, as `c(reads = , bases = , kmers = , found = , ...)`.
+#' @export
+merkat_profile <- function(database, inputs, output, threads = NULL, memory = NULL) {
+  read <- .reads_inputs(database, inputs)
+  output <- path.expand(.check_scalar_string(output, "output"))
+  threads <- .check_optional_numeric(threads, "threads")
+  if (!is.null(memory)) memory <- .check_memory(memory)
+  invisible(unlist(.unwrap(.Call(
+    wrap__rust_merkat_profile, read$database, read$inputs, output, threads, memory
+  ))))
+}
+
+#' Write the reads of files that their k-mers say to keep
+#'
+#' As `merkat filter`: a k-mer is found if its count in `database` (a
+#' merkat_database, or the path of one) is from `min_count` to `max_count`.
+#' Reads are kept if from `min_kmers` to `max_kmers` of their k-mers are found,
+#' or from `min_share` to `max_share` of them (such as 0.5); by default, if at
+#' least one is, or none with a maximum. With `trim`, every read is cut short
+#' where its first k-mer that is not found starts instead, and with `mask`,
+#' written with N for every base of the k-mers that are not.
+#'
+#' With `paired_output`, `inputs` are pairs of files, the first reads and the
+#' second, one after the other; the first reads go to `output` and the second
+#' to `paired_output`, and the two reads of a pair are kept or left out
+#' together. Outputs are compressed if their names end in `.gz`. Returns what
+#' was read and written, as `c(reads = , bases = , kmers = , found = , written
+#' = , written_bases = , masked = )`.
+#' @export
+merkat_filter <- function(database, inputs, output, paired_output = NULL,
+                          min_count = 1, max_count = NULL, min_kmers = NULL,
+                          max_kmers = NULL, min_share = NULL, max_share = NULL,
+                          trim = FALSE, mask = FALSE, threads = NULL, memory = NULL) {
+  read <- .reads_inputs(database, inputs)
+  output <- path.expand(.check_scalar_string(output, "output"))
+  if (!is.null(paired_output)) {
+    paired_output <- path.expand(.check_scalar_string(paired_output, "paired_output"))
+  }
+  min_count <- .check_scalar_numeric(min_count, "min_count")
+  max_count <- .check_optional_numeric(max_count, "max_count")
+  min_kmers <- .check_optional_numeric(min_kmers, "min_kmers")
+  max_kmers <- .check_optional_numeric(max_kmers, "max_kmers")
+  min_share <- .check_optional_numeric(min_share, "min_share")
+  max_share <- .check_optional_numeric(max_share, "max_share")
+  trim <- .check_scalar_logical(trim, "trim")
+  mask <- .check_scalar_logical(mask, "mask")
+  threads <- .check_optional_numeric(threads, "threads")
+  if (!is.null(memory)) memory <- .check_memory(memory)
+  invisible(unlist(.unwrap(.Call(
+    wrap__rust_merkat_filter, read$database, read$inputs, output, paired_output,
+    min_count, max_count, min_kmers, max_kmers, min_share, max_share, trim, mask,
+    threads, memory
+  ))))
 }

@@ -44,8 +44,20 @@ db <- merkat_open_database("counts.merkat")
 merkat_database_header(db)
 db[c("ACGTACGTACGTACGTACGTACGTACGTACG", "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT")]
 coverage <- merkat_database_counts_along(db, "ACGTACGTACGTACGTACGTACGTACGTACGTT")
+coverages <- merkat_database_counts_along_many(db, reads)  # a vector for each, on every core
 chunk <- merkat_database_read(db, n = 100000)
 merkat_database_close(db)
+
+# Reads of files, as `merkat profile` and `merkat filter` read them: a line of
+# the counts of the k-mers of every read, or the reads kept, trimmed or masked
+# by which of their k-mers are in a database (a merkat_database or a path).
+# Outputs whose names end in .gz are compressed. Both return what was read and
+# written, as c(reads = , bases = , kmers = , found = , written = , ...).
+merkat_profile("counts.merkat", "reads.fastq.gz", "profile.tsv")
+merkat_filter("human.merkat", "reads.fastq.gz", "clean.fastq.gz", max_kmers = 0)
+merkat_filter("target.merkat", c("r1.fq.gz", "r2.fq.gz"), "out1.fq.gz",
+              paired_output = "out2.fq.gz", min_share = 0.5)  # pairs, kept together
+merkat_filter("counts.merkat", "reads.fq", "trimmed.fq", min_count = 3, trim = TRUE)
 
 # Union, intersection and differences of databases (see ?merkat_ops), by name;
 # returns the spectrum of the result
@@ -70,7 +82,8 @@ merkat_convert("counts.kff", "counts.merkat")
 ## Notes
 
 - Every function works on all cores unless `threads` says otherwise, and
-  `memory` is three quarters of the machine's unless set.
+  `memory` is three quarters of the machine's unless set (1 GiB to look k-mers
+  up in for `merkat_profile` and `merkat_filter`).
 - All k-mer counts and totals are returned as R `numeric` (`double`), which
   represents integers exactly up to $2^{53}$ without overflowing R's 32-bit
   `integer` type.
