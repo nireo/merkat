@@ -35,6 +35,7 @@ pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
 pub use dump::Dump;
 pub use histogram::Histogram;
+use histogram::Tally;
 pub use input::InputStats;
 pub use lookup::{CountsAlong, Database};
 pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
@@ -44,6 +45,7 @@ pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
 pub use reads::{Action, Filter, Limit, Profile, ReadsSummary};
 pub use setops::SetOperation;
+use sink::{Output, push_wide_row};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};
 
@@ -183,6 +185,42 @@ impl WideCounts {
 
     fn len(&self) -> usize {
         dispatch_wide!(self, c => c.len())
+    }
+
+    /// Tallies the k-mers of the tables `partitions`, and writes the rows of
+    /// those that `filter` lets through.
+    ///
+    /// The loop is a function for each width of key, and is compiled here: in
+    /// the nine arms of its caller it is a third slower for 49 to 64 bases,
+    /// and as a function next to that caller a twentieth.
+    fn push_rows(
+        &self,
+        partitions: std::ops::Range<usize>,
+        k: usize,
+        filter: CountFilter,
+        tally: &mut Tally,
+        output: &mut Output<'_>,
+    ) -> io::Result<()> {
+        fn push<H: HighKey>(
+            counts: &PackedCountsWide<H>,
+            partitions: std::ops::Range<usize>,
+            k: usize,
+            filter: CountFilter,
+            tally: &mut Tally,
+            output: &mut Output<'_>,
+        ) -> io::Result<()> {
+            for partition in partitions {
+                for (l_rem, h, count) in counts.tables()[partition].iter() {
+                    tally.add(count, 1);
+                    if filter.matches(count) {
+                        let (hi, lo) = counts.key(partition, l_rem, h);
+                        push_wide_row(hi, lo, k, count, output)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        dispatch_wide!(self, c => push(c, partitions, k, filter, tally, output))
     }
 
     fn add_records<'a>(
@@ -717,11 +755,23 @@ fn visit_words_record<const T: usize, const CANONICAL: bool>(
         if valid_run < k {
             continue;
         }
-        if CANONICAL && reverse.iter().rev().lt(forward.iter().rev()) {
-            emit(&reverse)?;
-        } else {
-            emit(&forward)?;
+        // A=0, C=1, G=2, T=3 makes numeric and lexicographic order agree.
+        // Which strand is smaller is as good as random, so the smaller is
+        // chosen without a branch: the highest words that differ decide.
+        let mut words = forward;
+        if CANONICAL {
+            let mut smaller = false;
+            for word in 0..T {
+                if reverse[word] != forward[word] {
+                    smaller = reverse[word] < forward[word];
+                }
+            }
+            let chosen = u64::from(smaller).wrapping_neg();
+            for word in 0..T {
+                words[word] ^= (forward[word] ^ reverse[word]) & chosen;
+            }
         }
+        emit(&words)?;
     }
     Ok(())
 }

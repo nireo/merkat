@@ -7,9 +7,9 @@ use std::io::{self, Write};
 
 use crate::database::Summary;
 use crate::histogram::{Histogram, Tallies, Tally};
-use crate::sink::{push_mixed_rows, push_row, push_wide_row, write_ordered};
+use crate::sink::{push_mixed_rows, push_row, write_ordered};
 use crate::table::PackedCounts;
-use crate::table_wide::HighKey;
+use crate::table_wide::{HighKey, PackedCountsWide};
 use crate::{Counter, Counts, DNA_BASES, StrandMode, decode_packed, dispatch_wide};
 
 /// Prefetch distance for batched queries.
@@ -287,6 +287,7 @@ impl<H: HighKey> Ord for OrderedWide<H> {
     }
 }
 
+#[inline]
 fn push_top_k<K: Ord>(
     heap: &mut BinaryHeap<WorstFirst<K>>,
     n: usize,
@@ -327,6 +328,22 @@ fn decode_wide<H: HighKey>(hi: H, lo: u64, k: usize) -> Vec<u8> {
     let mut dna = vec![0; k];
     hi.decode_into(lo, &mut dna);
     dna
+}
+
+/// The `n` most abundant of the wide k-mers of `counts`. The loop is a function
+/// of its own for each width of key: as nine arms of one function it is a
+/// third slower.
+fn top_wide<H: HighKey>(counts: &PackedCountsWide<H>, k: usize, n: usize) -> Vec<(Vec<u8>, u64)> {
+    let mut heap = BinaryHeap::new();
+    for (partition, table) in counts.tables().iter().enumerate() {
+        for (l_rem, h, count) in table.iter() {
+            push_top_k(&mut heap, n, count, || {
+                let (hi, lo) = counts.key(partition, l_rem, h);
+                OrderedWide(hi, lo)
+            });
+        }
+    }
+    best_first(heap, |OrderedWide(hi, lo)| decode_wide(hi, lo, k))
 }
 
 impl Counter {
@@ -514,18 +531,7 @@ impl Counter {
                 }
                 best_first(heap, |key| decode_packed(key, k))
             }
-            Counts::Wide(counts) => dispatch_wide!(counts, c => {
-                let mut heap = BinaryHeap::new();
-                for (partition, table) in c.tables().iter().enumerate() {
-                    for (l_rem, h, count) in table.iter() {
-                        push_top_k(&mut heap, n, count, || {
-                            let (hi, lo) = c.key(partition, l_rem, h);
-                            OrderedWide(hi, lo)
-                        });
-                    }
-                }
-                best_first(heap, |OrderedWide(hi, lo)| decode_wide(hi, lo, k))
-            }),
+            Counts::Wide(counts) => dispatch_wide!(counts, c => top_wide(c, k, n)),
             Counts::Bytes(counts) => {
                 let mut heap = BinaryHeap::new();
                 for (key, &count) in counts.maps.iter().flatten() {
@@ -627,17 +633,7 @@ impl Counter {
                         push_mixed_rows(keys, found, k, counts.mixer(), output)?;
                     }
                 }
-                Counts::Wide(counts) => dispatch_wide!(counts, c => {
-                    for partition in piece {
-                        for (l_rem, h, count) in c.tables()[partition].iter() {
-                            tally.add(count, 1);
-                            if filter.matches(count) {
-                                let (hi, lo) = c.key(partition, l_rem, h);
-                                push_wide_row(hi, lo, k, count, output)?;
-                            }
-                        }
-                    }
-                }),
+                Counts::Wide(counts) => counts.push_rows(piece, k, filter, &mut tally, output)?,
                 Counts::Bytes(counts) => {
                     for (key, &count) in counts.maps[piece].iter().flatten() {
                         tally.add(count, 1);
