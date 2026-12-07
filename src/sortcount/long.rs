@@ -21,7 +21,7 @@
 use std::io;
 
 use super::{
-    COPY, GROUP_UPDATES, LARGE_BUCKET, MAX_GROUPS, MAX_PARTS, MIN_GROUPS, MIN_PART, ODD_BITS,
+    BinCounter, COPY, GROUP_UPDATES, LARGE_BUCKET, MAX_GROUPS, MAX_PARTS, MIN_GROUPS, MIN_PART, ODD_BITS,
     PART_RECORDS, RECORD_SLACK, UPDATES_PER_BUCKET, grow,
 };
 use crate::histogram::Tally;
@@ -270,8 +270,10 @@ impl<const W: usize> Default for GroupScratch<W> {
     }
 }
 
-impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
-    pub(crate) fn new(k: usize, canonical: bool) -> Self {
+impl<const N: usize, const W: usize, const R: usize> BinCounter for LongUpdates<N, W, R> {
+    type Merger = LongMerger<N, W, R>;
+
+    fn new(k: usize, canonical: bool) -> Self {
         assert!(R >= (MAX_RUN + k - 1).div_ceil(32));
         Self {
             shape: Shape::new(k),
@@ -291,13 +293,17 @@ impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
         }
     }
 
-    pub(crate) fn shape(&self) -> Shape<N, W> {
-        self.shape
+    /// Bytes to reserve for a bin of `updates` updates at most.
+    fn needed(updates: u64) -> u64 {
+        // The updates with room to spare, and the arrays for one group.
+        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
+        let word = W as u64;
+        updates.saturating_mul(9 * word) + group * (32 * word + 24) + (64 << 10)
     }
 
     /// Make room for about `updates` updates, spread evenly over as many
     /// groups as keep each in the cache. Drops any updates held.
-    pub(crate) fn reserve(&mut self, updates: u64) -> Result<(), Error> {
+    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
         let updates = usize::try_from(updates).map_err(|_| Error::ReserveFailed)?;
         let groups = (updates / GROUP_UPDATES)
             .next_power_of_two()
@@ -316,28 +322,37 @@ impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
     }
 
     /// Count only the keys whose values are `pass` modulo `passes`.
-    pub(crate) fn set_pass(&mut self, pass: u64, passes: u64) {
+    fn set_pass(&mut self, pass: u64, passes: u64) {
         (self.pass, self.passes) = (pass, passes);
     }
 
-    /// Which keys are counted: the pass, and how many there are.
-    pub(crate) fn pass(&self) -> (u64, u64) {
-        (self.pass, self.passes)
-    }
-
-    /// The bits of values that those drained one time may differ in, and
-    /// those drained at other times do not.
-    pub(crate) fn group_bits(&self) -> u32 {
-        64 - self.group_bits
+    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
+    /// once.
+    #[inline]
+    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        let k = self.shape.k;
+        for_each_record::<R>(block, k, |kmers, words| self.add(words, kmers, 1))
     }
 
     /// Updates added since the last [`Self::reserve`].
-    pub(crate) fn added(&self) -> u64 {
+    fn added(&self) -> u64 {
         self.added
     }
 
+    /// Bytes allocated for updates and scratch.
+    fn bytes(&self) -> u64 {
+        let scratch = &self.scratch;
+        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
+        let updates = self.arena.len()
+            + overflow
+            + scratch.joined.capacity()
+            + scratch.sorted.capacity()
+            + scratch.keys.capacity();
+        (8 * W * updates + 8 * scratch.counts.capacity() + 4 * scratch.buckets.capacity()) as u64
+    }
+
     /// Drop all updates.
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         for (index, group) in self.groups.iter_mut().enumerate() {
             *group = Group {
                 next: index * self.room,
@@ -354,31 +369,46 @@ impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
         self.added = 0;
     }
 
-    /// Bytes allocated for updates and scratch.
-    pub(crate) fn bytes(&self) -> u64 {
-        let scratch = &self.scratch;
-        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
-        let updates = self.arena.len()
-            + overflow
-            + scratch.joined.capacity()
-            + scratch.sorted.capacity()
-            + scratch.keys.capacity();
-        (8 * W * updates + 8 * scratch.counts.capacity() + 4 * scratch.buckets.capacity()) as u64
+    fn merger(bytes: u64, k: usize) -> Self::Merger {
+        LongMerger::new(bytes, k)
     }
 
-    /// Bytes to reserve for a bin of `updates` updates at most.
-    pub(crate) fn needed(updates: u64) -> u64 {
-        // The updates with room to spare, and the arrays for one group.
-        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
-        let word = W as u64;
-        updates.saturating_mul(9 * word) + group * (32 * word + 24) + (64 << 10)
+    fn merger_needed(records: u64) -> u64 {
+        Self::Merger::needed(records)
     }
 
-    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
-    /// once.
-    pub(crate) fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        let k = self.shape.k;
-        for_each_record::<R>(block, k, |kmers, words| self.add(words, kmers, 1))
+    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error> {
+        merger.reserve(records)
+    }
+
+    #[inline]
+    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()> {
+        merger.add_block(block, self)
+    }
+
+    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error> {
+        merger.finish(self)
+    }
+
+    fn merging_was_useful(merger: &Self::Merger) -> bool {
+        merger.was_useful()
+    }
+}
+
+impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
+    pub(crate) fn shape(&self) -> Shape<N, W> {
+        self.shape
+    }
+
+    /// Which keys are counted: the pass, and how many there are.
+    pub(crate) fn pass(&self) -> (u64, u64) {
+        (self.pass, self.passes)
+    }
+
+    /// The bits of values that those drained one time may differ in, and
+    /// those drained at other times do not.
+    pub(crate) fn group_bits(&self) -> u32 {
+        64 - self.group_bits
     }
 
     /// Add the `kmers` k-mers of a record, with `copies` occurrences each.

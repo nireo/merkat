@@ -22,7 +22,7 @@ mod long;
 
 use std::io;
 
-pub(crate) use long::{LongMerger, LongUpdates, Shape};
+pub(crate) use long::{LongUpdates, Shape};
 
 use crate::histogram::Tally;
 use crate::superkmer::{MAX_RUN, record_bytes};
@@ -154,8 +154,10 @@ struct GroupScratch {
     counts: Vec<u64>,
 }
 
-impl Updates {
-    pub(crate) fn new(k: usize, canonical: bool) -> Self {
+impl BinCounter for Updates {
+    type Merger = Merger;
+
+    fn new(k: usize, canonical: bool) -> Self {
         Self {
             k,
             canonical,
@@ -175,13 +177,16 @@ impl Updates {
         }
     }
 
-    pub(crate) fn mixer(&self) -> Mixer {
-        self.mixer
+    /// Bytes to reserve for a bin of `updates` updates at most.
+    fn needed(updates: u64) -> u64 {
+        // The updates with room to spare, and the arrays for one group.
+        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
+        updates.saturating_mul(9) + group * 40 + (64 << 10)
     }
 
     /// Make room for about `updates` updates, spread evenly over as many
     /// groups as keep each in the cache. Drops any updates held.
-    pub(crate) fn reserve(&mut self, updates: u64) -> Result<(), Error> {
+    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
         let bits = key_bits(self.k);
         let updates = usize::try_from(updates).map_err(|_| Error::ReserveFailed)?;
         let groups = (updates / GROUP_UPDATES)
@@ -205,28 +210,37 @@ impl Updates {
     }
 
     /// Count only the keys that are `pass` modulo `passes`.
-    pub(crate) fn set_pass(&mut self, pass: u64, passes: u64) {
+    fn set_pass(&mut self, pass: u64, passes: u64) {
         (self.pass, self.passes) = (pass, passes);
     }
 
-    /// Which keys are counted: the pass, and how many there are.
-    pub(crate) fn pass(&self) -> (u64, u64) {
-        (self.pass, self.passes)
-    }
-
-    /// The bits of keys that those drained one time may differ in, and those
-    /// drained at other times do not.
-    pub(crate) fn group_bits(&self) -> u32 {
-        self.low_bits
+    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
+    /// once.
+    #[inline]
+    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        for_each_record(block, self.k, |kmers, words| self.add(words, kmers, 1))
     }
 
     /// Updates added since the last [`Updates::reserve`].
-    pub(crate) fn added(&self) -> u64 {
+    fn added(&self) -> u64 {
         self.added
     }
 
+    /// Bytes allocated for updates and scratch.
+    fn bytes(&self) -> u64 {
+        let scratch = &self.scratch;
+        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
+        let words = self.arena.len()
+            + overflow
+            + scratch.joined.capacity()
+            + scratch.sorted.capacity()
+            + scratch.keys.capacity()
+            + scratch.counts.capacity();
+        (8 * words + 4 * scratch.buckets.capacity()) as u64
+    }
+
     /// Drop all updates.
-    pub(crate) fn clear(&mut self) {
+    fn clear(&mut self) {
         for (index, group) in self.groups.iter_mut().enumerate() {
             *group = Group {
                 next: index * self.room,
@@ -243,30 +257,46 @@ impl Updates {
         self.added = 0;
     }
 
-    /// Bytes allocated for updates and scratch.
-    pub(crate) fn bytes(&self) -> u64 {
-        let scratch = &self.scratch;
-        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
-        let words = self.arena.len()
-            + overflow
-            + scratch.joined.capacity()
-            + scratch.sorted.capacity()
-            + scratch.keys.capacity()
-            + scratch.counts.capacity();
-        (8 * words + 4 * scratch.buckets.capacity()) as u64
+    fn merger(bytes: u64, _k: usize) -> Self::Merger {
+        Merger::new(bytes)
     }
 
-    /// Bytes to reserve for a bin of `updates` updates at most.
-    pub(crate) fn needed(updates: u64) -> u64 {
-        // The updates with room to spare, and the arrays for one group.
-        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
-        updates.saturating_mul(9) + group * 40 + (64 << 10)
+    fn merger_needed(records: u64) -> u64 {
+        Self::Merger::needed(records)
     }
 
-    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
-    /// once.
-    pub(crate) fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        for_each_record(block, self.k, |kmers, words| self.add(words, kmers, 1))
+    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error> {
+        merger.reserve(records)
+    }
+
+    #[inline]
+    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()> {
+        merger.add_block(block, self)
+    }
+
+    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error> {
+        merger.finish(self)
+    }
+
+    fn merging_was_useful(merger: &Self::Merger) -> bool {
+        merger.was_useful()
+    }
+}
+
+impl Updates {
+    pub(crate) fn mixer(&self) -> Mixer {
+        self.mixer
+    }
+
+    /// Which keys are counted: the pass, and how many there are.
+    pub(crate) fn pass(&self) -> (u64, u64) {
+        (self.pass, self.passes)
+    }
+
+    /// The bits of keys that those drained one time may differ in, and those
+    /// drained at other times do not.
+    pub(crate) fn group_bits(&self) -> u32 {
+        self.low_bits
     }
 
     /// Add the `kmers` k-mers of a record, with `copies` occurrences each.
@@ -460,104 +490,6 @@ pub(crate) trait BinCounter: Send + Sized {
     fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()>;
     fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error>;
     fn merging_was_useful(merger: &Self::Merger) -> bool;
-}
-
-impl BinCounter for Updates {
-    type Merger = Merger;
-
-    fn new(k: usize, canonical: bool) -> Self {
-        Updates::new(k, canonical)
-    }
-    fn needed(updates: u64) -> u64 {
-        Updates::needed(updates)
-    }
-    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
-        Updates::reserve(self, updates)
-    }
-    fn set_pass(&mut self, pass: u64, passes: u64) {
-        Updates::set_pass(self, pass, passes);
-    }
-    #[inline]
-    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        Updates::add_block(self, block)
-    }
-    fn added(&self) -> u64 {
-        Updates::added(self)
-    }
-    fn bytes(&self) -> u64 {
-        Updates::bytes(self)
-    }
-    fn clear(&mut self) {
-        Updates::clear(self);
-    }
-    fn merger(bytes: u64, _k: usize) -> Merger {
-        Merger::new(bytes)
-    }
-    fn merger_needed(records: u64) -> u64 {
-        Merger::needed(records)
-    }
-    fn reserve_merger(merger: &mut Merger, records: u64) -> Result<(), Error> {
-        merger.reserve(records)
-    }
-    #[inline]
-    fn merge_block(&mut self, merger: &mut Merger, block: &[u8]) -> io::Result<()> {
-        merger.add_block(block, self)
-    }
-    fn finish_merging(&mut self, merger: &mut Merger) -> Result<(), Error> {
-        merger.finish(self)
-    }
-    fn merging_was_useful(merger: &Merger) -> bool {
-        merger.was_useful()
-    }
-}
-
-impl<const N: usize, const W: usize, const R: usize> BinCounter for LongUpdates<N, W, R> {
-    type Merger = LongMerger<N, W, R>;
-
-    fn new(k: usize, canonical: bool) -> Self {
-        LongUpdates::new(k, canonical)
-    }
-    fn needed(updates: u64) -> u64 {
-        LongUpdates::<N, W, R>::needed(updates)
-    }
-    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
-        LongUpdates::reserve(self, updates)
-    }
-    fn set_pass(&mut self, pass: u64, passes: u64) {
-        LongUpdates::set_pass(self, pass, passes);
-    }
-    #[inline]
-    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        LongUpdates::add_block(self, block)
-    }
-    fn added(&self) -> u64 {
-        LongUpdates::added(self)
-    }
-    fn bytes(&self) -> u64 {
-        LongUpdates::bytes(self)
-    }
-    fn clear(&mut self) {
-        LongUpdates::clear(self);
-    }
-    fn merger(bytes: u64, k: usize) -> Self::Merger {
-        LongMerger::new(bytes, k)
-    }
-    fn merger_needed(records: u64) -> u64 {
-        LongMerger::<N, W, R>::needed(records)
-    }
-    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error> {
-        merger.reserve(records)
-    }
-    #[inline]
-    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()> {
-        merger.add_block(block, self)
-    }
-    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error> {
-        merger.finish(self)
-    }
-    fn merging_was_useful(merger: &Self::Merger) -> bool {
-        merger.was_useful()
-    }
 }
 
 fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
