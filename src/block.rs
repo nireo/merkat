@@ -1188,13 +1188,7 @@ fn select(word: u64, number: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn random(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
+    use crate::random;
 
     /// A block of these records, its length, and slack.
     fn check(

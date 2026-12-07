@@ -684,9 +684,7 @@ mod tests {
         for k in 1..=32 {
             let mask = u64::MAX >> (64 - 2 * k);
             for _ in 0..128 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 let key = state & mask;
                 let dna = decode_packed(key, k);
                 let rc_dna = revcomp_bytes(&dna);
@@ -701,9 +699,7 @@ mod tests {
         let mut state = 99_u64;
         let record: Vec<u8> = (0..600)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 b"ACGTacgt"[(state % 8) as usize]
             })
             .collect();

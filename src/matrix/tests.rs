@@ -231,10 +231,7 @@ fn keys_that_share_values_are_rows_of_their_own() {
     // values lose bits to the indices.
     let mut state = 9_u64;
     let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
+        crate::random(&mut state)
     };
     let cases = [(Keys::Packed, 0), (Keys::Wide, 2), (Keys::Whole, 3)];
     // More samples than there are lanes for, too.

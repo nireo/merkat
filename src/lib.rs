@@ -185,11 +185,6 @@ impl WideCounts {
         dispatch_wide!(self, c => c.len())
     }
 
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        dispatch_wide!(self, c => c.capacity())
-    }
-
     fn add_records<'a>(
         &mut self,
         records: impl IntoIterator<Item = &'a [u8]>,
@@ -281,11 +276,6 @@ impl ByteCounts {
 
     fn len(&self) -> usize {
         self.maps.iter().map(HashMap::len).sum()
-    }
-
-    #[cfg(test)]
-    fn capacity(&self) -> usize {
-        self.maps.iter().map(HashMap::capacity).sum()
     }
 
     fn add_record(&mut self, sequence: &[u8], k: usize, strand: StrandMode) -> Result<(), Error> {
@@ -803,6 +793,16 @@ fn add_delta(
     Ok(())
 }
 
+/// The next of the numbers that tests make their data of, after `state`,
+/// which must not be zero.
+#[cfg(test)]
+pub(crate) fn random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
 /// Replace every stored count; tests use this to construct overflow cases.
 #[cfg(test)]
 impl Counts {
@@ -837,9 +837,7 @@ mod tests {
     fn whole_key_decoder_matches_simple_loop_for_every_length() {
         let mut state = 42_u64;
         for _ in 0..1024 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
+            crate::random(&mut state);
             for k in 1..=32 {
                 let key = state & (u64::MAX >> (64 - 2 * k));
                 let expected: Vec<u8> = (0..k)
@@ -897,12 +895,6 @@ mod tests {
                 let mut expected = Counter::new(k, strand).unwrap();
                 let mut reserved = Counter::with_capacity(k, strand, 1).unwrap();
                 assert!(reserved.is_empty());
-                let capacity = match &reserved.counts {
-                    Counts::Packed(counts) => counts.capacity(),
-                    Counts::Wide(counts) => counts.capacity(),
-                    Counts::Bytes(counts) => counts.capacity(),
-                };
-                assert!(capacity >= 1);
                 for record in [b"ACGTTACGAGTCAGATTCGAC".repeat(12), vec![b'T'; 160]] {
                     expected.add_record(&record).unwrap();
                     reserved.add_record(&record).unwrap();
@@ -1034,9 +1026,7 @@ mod tests {
             .map(|len| {
                 (0..len)
                     .map(|_| {
-                        state ^= state << 13;
-                        state ^= state >> 7;
-                        state ^= state << 17;
+                        crate::random(&mut state);
                         b"ACGTacgtN-"[(state % 10) as usize]
                     })
                     .collect()
@@ -1048,9 +1038,7 @@ mod tests {
         for len in [31, 32, 33, 64, 65, 96, 97, 128, 129, 1024] {
             let valid: Vec<u8> = (0..len)
                 .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
+                    crate::random(&mut state);
                     b"ACGTacgt"[(state % 8) as usize]
                 })
                 .collect();

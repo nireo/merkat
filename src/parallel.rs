@@ -679,9 +679,7 @@ mod tests {
         let mut state = 43_u64;
         let genome: Vec<u8> = (0..4096)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 b"ACGT"[(state & 3) as usize]
             })
             .collect();
@@ -855,9 +853,7 @@ mod tests {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
         let genome: Vec<u8> = (0..150_000)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 b"ACGT"[(state >> 33 & 3) as usize]
             })
             .collect();
@@ -887,9 +883,7 @@ mod tests {
         let mut state = 42_u64;
         let random: Vec<u8> = (0..4096)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 b"ACGT"[(state & 3) as usize]
             })
             .collect();

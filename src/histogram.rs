@@ -218,9 +218,7 @@ mod tests {
         let mut state = 5_u64;
         let counts: Vec<u64> = (0..5_000)
             .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 match state % 100 {
                     0..60 => 1,
                     60..98 => 2 + (state >> 20) % 70,

@@ -92,10 +92,7 @@ fn bad_expressions_say_what_and_where() {
 fn records(n: usize, size: usize, seed: u64) -> Records {
     let mut state = seed | 1;
     let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
+        crate::random(&mut state)
     };
     let mut keys = BTreeMap::new();
     while keys.len() < n {

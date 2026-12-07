@@ -783,16 +783,10 @@ impl Drop for ParallelDecoder {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::random;
     use flate2::Compression;
     use flate2::write::{DeflateEncoder, GzEncoder};
     use std::io::{Seek, SeekFrom, Write};
-
-    fn random(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
 
     /// Something like reads: headers that repeat, bases, and qualities.
     fn fastq(bytes: usize, mut state: u64) -> Vec<u8> {

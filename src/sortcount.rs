@@ -853,16 +853,10 @@ impl Merger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random;
     use crate::StrandMode;
     use crate::superkmer::{Cutter, RECORD_ROOM, Scratch};
     use std::collections::BTreeMap;
-
-    fn random(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
 
     #[test]
     fn sorting_matches_the_standard_sort() {

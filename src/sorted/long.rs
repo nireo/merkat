@@ -321,10 +321,7 @@ mod tests {
     fn records(width: usize, first_bits: u32, n: usize, seed: u64) -> Vec<Vec<u64>> {
         let mut state = seed;
         let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
+            crate::random(&mut state)
         };
         let mask = u64::MAX >> (64 - first_bits);
         let mut all: Vec<Vec<u64>> = (0..n)

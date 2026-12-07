@@ -684,12 +684,6 @@ impl CompactTable {
         self.len
     }
 
-    /// Distinct keys this table can hold before growing.
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.grow_at
-    }
-
     #[inline(always)]
     fn home(&self, remainder: u64) -> usize {
         let aligned = remainder << self.layout.count_bits;
@@ -1213,11 +1207,6 @@ impl PackedCounts {
         self.tables.iter().map(CompactTable::len).sum()
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.tables.iter().map(CompactTable::capacity).sum()
-    }
-
     /// Partition index and stored remainder of `key`.
     #[inline(always)]
     pub(crate) fn route(&self, key: u64) -> (usize, u64) {
@@ -1435,9 +1424,7 @@ mod tests {
             let mixer = Mixer::new(bits, state);
             let mask = u64::MAX >> (64 - bits);
             for _ in 0..2000 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 let key = state & mask;
                 let mixed = mixer.mix(key);
                 assert!(mixed <= mask);
@@ -1459,10 +1446,7 @@ mod tests {
     fn bucket_masks_match_a_scalar_search() {
         let mut state = 11_u64;
         let mut random = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
+            crate::random(&mut state)
         };
         // All bits of one slot's part of a mask.
         let slot_mask = u64::MAX >> (64 - MASK_BITS);
@@ -1519,9 +1503,7 @@ mod tests {
             let mask = u64::MAX >> (64 - key_bits(k));
             let mut state = 99_u64;
             for step in 0..60_000_u64 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 let key = state & mask & if step % 3 == 0 { 0xff } else { u64::MAX };
                 // Occasionally exceed the small-count field (bounded so that
                 // 60 such updates cannot overflow u64 for k = 1).
@@ -1564,9 +1546,7 @@ mod tests {
             let mut expected = HashMap::new();
             let mut state = 3_u64;
             for step in 0..keys {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
+                crate::random(&mut state);
                 let key = state & (u64::MAX >> (64 - key_bits(k)));
                 // Below, at and beyond what a slot holds.
                 let count = match step % 100 {
@@ -1606,10 +1586,7 @@ mod tests {
     fn sorted_partitions_ascend_through_growth_wrapping_and_large_counts() {
         let mut state = 5_u64;
         let mut random = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
+            crate::random(&mut state)
         };
         let mut slots = Vec::new();
         for (k, partition_bits, keys) in [

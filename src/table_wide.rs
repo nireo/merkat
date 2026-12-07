@@ -422,11 +422,6 @@ impl<H: HighKey> CompactTableWide<H> {
         self.len
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.grow_at
-    }
-
     #[inline(always)]
     fn home(&self, l_key: u64) -> usize {
         ((u128::from(l_key) * self.buckets.len() as u128) >> 64) as usize
@@ -911,11 +906,6 @@ impl<H: HighKey> PackedCountsWide<H> {
         self.tables.iter().map(CompactTableWide::len).sum()
     }
 
-    #[cfg(test)]
-    pub(crate) fn capacity(&self) -> usize {
-        self.tables.iter().map(CompactTableWide::capacity).sum()
-    }
-
     #[inline(always)]
     pub(crate) fn route(&self, hi: H, lo: u64) -> (usize, u64) {
         let l = mix_lo(hi, lo);
@@ -1039,31 +1029,25 @@ impl<H: HighKey> Drop for OrderedAdderWide<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn next_rand(state: &mut u64) -> u64 {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        *state
-    }
+    use crate::random;
 
     #[test]
     fn mixing_is_invertible_for_every_wide_type() {
         let mut state = 7_u64;
         for _ in 0..2000 {
-            let lo = next_rand(&mut state);
-            let h16 = next_rand(&mut state) as u16;
+            let lo = random(&mut state);
+            let h16 = random(&mut state) as u16;
             assert_eq!(unmix_lo(h16, mix_lo(h16, lo)), lo);
-            let h32 = next_rand(&mut state) as u32;
+            let h32 = random(&mut state) as u32;
             assert_eq!(unmix_lo(h32, mix_lo(h32, lo)), lo);
-            let h64 = next_rand(&mut state);
+            let h64 = random(&mut state);
             assert_eq!(unmix_lo(h64, mix_lo(h64, lo)), lo);
-            let h128 = [next_rand(&mut state), next_rand(&mut state)];
+            let h128 = [random(&mut state), random(&mut state)];
             assert_eq!(unmix_lo(h128, mix_lo(h128, lo)), lo);
             let h192 = [
-                next_rand(&mut state),
-                next_rand(&mut state),
-                next_rand(&mut state),
+                random(&mut state),
+                random(&mut state),
+                random(&mut state),
             ];
             assert_eq!(unmix_lo(h192, mix_lo(h192, lo)), lo);
         }
@@ -1095,11 +1079,11 @@ mod tests {
         let marker = counts.layout().count_marker();
         let mut expected = HashMap::new();
         for step in 0..40_000_u64 {
-            let hi = (next_rand(&mut state) & 0xffff) as u16;
+            let hi = (random(&mut state) & 0xffff) as u16;
             let lo = if step % 3 == 0 {
-                next_rand(&mut state) & 0xff
+                random(&mut state) & 0xff
             } else {
-                next_rand(&mut state)
+                random(&mut state)
             };
             let delta = if step % 1000 == 0 {
                 marker + 1 + step

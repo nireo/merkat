@@ -80,9 +80,7 @@ pub(crate) fn reverse_complement(kmer: &[u8]) -> Vec<u8> {
 pub(crate) fn random_sequence(length: usize, mut state: u64) -> Vec<u8> {
     (0..length)
         .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
+            crate::random(&mut state);
             b"ACGT"[(state & 3) as usize]
         })
         .collect()

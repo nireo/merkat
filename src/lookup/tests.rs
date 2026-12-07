@@ -378,9 +378,7 @@ fn keys_with_too_many_bits_are_not_found() {
 fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
     let mut random = 91_u64;
     let mut next = || {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
+        crate::random(&mut random);
         random as usize
     };
     for k in [9, 31, 40, 130] {
