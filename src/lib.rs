@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::{BuildHasher, Hash};
+use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -290,7 +290,7 @@ impl ByteCounts {
 
     fn add_record(&mut self, sequence: &[u8], k: usize, strand: StrandMode) -> Result<(), Error> {
         visit_bytes(sequence, k, strand, |key| {
-            add_byte_delta(self.map_mut(key), key, 1)
+            add_delta(self.map_mut(key), key, 1)
         })
     }
 
@@ -788,33 +788,19 @@ fn visit_bytes(
     Ok(())
 }
 
-fn add_delta<K: Eq + Hash, S: BuildHasher>(
-    map: &mut HashMap<K, u64, S>,
-    key: K,
+/// Add `delta` to the count of `key`, which is copied only if it is new.
+fn add_delta(
+    map: &mut ByteMap,
+    key: impl AsRef<[u8]> + Into<Vec<u8>>,
     delta: u64,
 ) -> Result<(), Error> {
-    if let Some(count) = map.get_mut(&key) {
+    if let Some(count) = map.get_mut(key.as_ref()) {
         *count = count.checked_add(delta).ok_or(Error::CountOverflow)?;
     } else {
         map.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
-        map.insert(key, delta);
+        map.insert(key.into(), delta);
     }
     Ok(())
-}
-
-fn add_byte_delta<S: BuildHasher>(
-    map: &mut HashMap<Vec<u8>, u64, S>,
-    key: &[u8],
-    delta: u64,
-) -> Result<(), Error> {
-    if let Some(count) = map.get_mut(key) {
-        *count = count.checked_add(delta).ok_or(Error::CountOverflow)?;
-        Ok(())
-    } else {
-        map.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
-        map.insert(key.to_vec(), delta);
-        Ok(())
-    }
 }
 
 /// Replace every stored count; tests use this to construct overflow cases.
