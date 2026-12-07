@@ -196,28 +196,15 @@ impl WideCounts {
         k: usize,
         strand: StrandMode,
     ) -> Result<(), Error> {
-        macro_rules! add_wide {
-            ($counts:expr, $visit:expr, $cast:expr) => {{
-                let mut adder = $counts.adder();
-                for record in records {
-                    if record.len() >= k {
-                        $visit(record, k, strand, |hi, lo| adder.push($cast(hi), lo))?;
-                    }
+        dispatch_wide!(self, c, WORDS => {
+            let mut adder = c.adder();
+            for record in records {
+                if record.len() >= k {
+                    visit_words::<WORDS, _>(record, k, strand, |hi, lo| adder.push(hi, lo))?;
                 }
-                adder.finish()
-            }};
-        }
-        match self {
-            Self::W80(c) => add_wide!(c, visit_packed128, |hi| hi as u16),
-            Self::W96(c) => add_wide!(c, visit_packed128, |hi| hi as u32),
-            Self::W128(c) => add_wide!(c, visit_packed128, |hi| hi),
-            Self::W192(c) => add_wide!(c, visit_packed192, |hi| hi),
-            Self::W256(c) => add_wide!(c, visit_packed256, |hi| hi),
-            Self::W320(c) => add_wide!(c, visit_words::<5, _>, |hi| hi),
-            Self::W384(c) => add_wide!(c, visit_words::<6, _>, |hi| hi),
-            Self::W448(c) => add_wide!(c, visit_words::<7, _>, |hi| hi),
-            Self::W512(c) => add_wide!(c, visit_words::<8, _>, |hi| hi),
-        }
+            }
+            adder.finish()
+        })
     }
 
     fn merge(&mut self, other: &Self) -> Result<(), Error> {
@@ -686,176 +673,8 @@ fn visit_packed_record<const CANONICAL: bool>(
     Ok(())
 }
 
-fn visit_packed128(
-    sequence: &[u8],
-    k: usize,
-    strand: StrandMode,
-    emit: impl FnMut(u64, u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    match strand {
-        StrandMode::Forward => visit_packed128_record::<false>(sequence, k, emit),
-        StrandMode::Canonical => visit_packed128_record::<true>(sequence, k, emit),
-    }
-}
-
-fn visit_packed128_record<const CANONICAL: bool>(
-    sequence: &[u8],
-    k: usize,
-    mut emit: impl FnMut(u64, u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    // k is in 33..=64, so `lo` holds all 64 low bits and `hi` holds 2..=64 high bits.
-    // `hi_shift = 2*(k-1) - 64` is always in 0..=62, avoiding variable 128-bit shifts.
-    let hi_mask = u64::MAX >> (128 - 2 * k);
-    let hi_shift = 2 * (k - 1) - 64;
-    let (mut f_hi, mut f_lo) = (0_u64, 0_u64);
-    let (mut r_hi, mut r_lo) = (0_u64, 0_u64);
-    let mut valid_run = 0;
-
-    for &byte in sequence {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            f_hi = 0;
-            f_lo = 0;
-            r_hi = 0;
-            r_lo = 0;
-            valid_run = 0;
-            continue;
-        }
-        let base = u64::from(base);
-        f_hi = ((f_hi << 2) | (f_lo >> 62)) & hi_mask;
-        f_lo = (f_lo << 2) | base;
-        if CANONICAL {
-            r_lo = (r_lo >> 2) | (r_hi << 62);
-            r_hi = (r_hi >> 2) | ((base ^ 3) << hi_shift);
-        }
-        valid_run = (valid_run + 1).min(k);
-        if valid_run < k {
-            continue;
-        }
-
-        // A=0, C=1, G=2, T=3 makes numeric and lexicographic order agree.
-        let (hi, lo) = if CANONICAL && (r_hi, r_lo) < (f_hi, f_lo) {
-            (r_hi, r_lo)
-        } else {
-            (f_hi, f_lo)
-        };
-        emit(hi, lo)?;
-    }
-    Ok(())
-}
-
-fn visit_packed192(
-    sequence: &[u8],
-    k: usize,
-    strand: StrandMode,
-    emit: impl FnMut([u64; 2], u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    match strand {
-        StrandMode::Forward => visit_packed192_record::<false>(sequence, k, emit),
-        StrandMode::Canonical => visit_packed192_record::<true>(sequence, k, emit),
-    }
-}
-
-fn visit_packed192_record<const CANONICAL: bool>(
-    sequence: &[u8],
-    k: usize,
-    mut emit: impl FnMut([u64; 2], u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    // k is in 65..=96: w0 (64b), w1 (64b), w2 (2..=64b).
-    let top_mask = u64::MAX >> (192 - 2 * k);
-    let top_shift = 2 * (k - 1) - 128;
-    let (mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64);
-    let (mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64);
-    let mut valid_run = 0;
-
-    for &byte in sequence {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            (f2, f1, f0) = (0, 0, 0);
-            (r2, r1, r0) = (0, 0, 0);
-            valid_run = 0;
-            continue;
-        }
-        let base = u64::from(base);
-        f2 = ((f2 << 2) | (f1 >> 62)) & top_mask;
-        f1 = (f1 << 2) | (f0 >> 62);
-        f0 = (f0 << 2) | base;
-        if CANONICAL {
-            r0 = (r0 >> 2) | (r1 << 62);
-            r1 = (r1 >> 2) | (r2 << 62);
-            r2 = (r2 >> 2) | ((base ^ 3) << top_shift);
-        }
-        valid_run = (valid_run + 1).min(k);
-        if valid_run < k {
-            continue;
-        }
-        if CANONICAL && (r2, r1, r0) < (f2, f1, f0) {
-            emit([r1, r2], r0)?;
-        } else {
-            emit([f1, f2], f0)?;
-        }
-    }
-    Ok(())
-}
-
-fn visit_packed256(
-    sequence: &[u8],
-    k: usize,
-    strand: StrandMode,
-    emit: impl FnMut([u64; 3], u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    match strand {
-        StrandMode::Forward => visit_packed256_record::<false>(sequence, k, emit),
-        StrandMode::Canonical => visit_packed256_record::<true>(sequence, k, emit),
-    }
-}
-
-fn visit_packed256_record<const CANONICAL: bool>(
-    sequence: &[u8],
-    k: usize,
-    mut emit: impl FnMut([u64; 3], u64) -> Result<(), Error>,
-) -> Result<(), Error> {
-    // k is in 97..=128: w0..w2 (64b each), w3 (2..=64b).
-    let top_mask = u64::MAX >> (256 - 2 * k);
-    let top_shift = 2 * (k - 1) - 192;
-    let (mut f3, mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64, 0_u64);
-    let (mut r3, mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64, 0_u64);
-    let mut valid_run = 0;
-
-    for &byte in sequence {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            (f3, f2, f1, f0) = (0, 0, 0, 0);
-            (r3, r2, r1, r0) = (0, 0, 0, 0);
-            valid_run = 0;
-            continue;
-        }
-        let base = u64::from(base);
-        f3 = ((f3 << 2) | (f2 >> 62)) & top_mask;
-        f2 = (f2 << 2) | (f1 >> 62);
-        f1 = (f1 << 2) | (f0 >> 62);
-        f0 = (f0 << 2) | base;
-        if CANONICAL {
-            r0 = (r0 >> 2) | (r1 << 62);
-            r1 = (r1 >> 2) | (r2 << 62);
-            r2 = (r2 >> 2) | (r3 << 62);
-            r3 = (r3 >> 2) | ((base ^ 3) << top_shift);
-        }
-        valid_run = (valid_run + 1).min(k);
-        if valid_run < k {
-            continue;
-        }
-        if CANONICAL && (r3, r2, r1, r0) < (f3, f2, f1, f0) {
-            emit([r1, r2, r3], r0)?;
-        } else {
-            emit([f1, f2, f3], f0)?;
-        }
-    }
-    Ok(())
-}
-
 /// Call `emit` with the k-mers of a record of `32 (T - 1) + 1` to `32 T`
-/// bases, for 129 to 256, as the high part of their words and the lowest.
+/// bases, 33 to 256, as the high part of their words and the lowest.
 fn visit_words<const T: usize, H: HighKey>(
     sequence: &[u8],
     k: usize,

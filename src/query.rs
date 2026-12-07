@@ -10,7 +10,7 @@ use crate::histogram::{Histogram, Tallies, Tally};
 use crate::sink::{push_mixed_rows, push_row, push_wide_row, write_ordered};
 use crate::table::PackedCounts;
 use crate::table_wide::{HighKey, PackedCountsWide};
-use crate::{Counter, Counts, DNA_BASES, StrandMode, WideCounts, decode_packed, dispatch_wide};
+use crate::{Counter, Counts, DNA_BASES, StrandMode, decode_packed, dispatch_wide};
 
 /// Prefetch distance for batched queries.
 const QUERY_AHEAD: usize = 16;
@@ -114,60 +114,8 @@ fn pack_kmer64(kmer: &[u8], strand: StrandMode) -> Option<u64> {
     Some(canonical64(forward, kmer.len(), strand))
 }
 
-pub(crate) fn pack_kmer128(kmer: &[u8], strand: StrandMode) -> Option<(u64, u64)> {
-    let hi_shift = 2 * (kmer.len() - 1) - 64;
-    let (mut f_hi, mut f_lo) = (0_u64, 0_u64);
-    let (mut r_hi, mut r_lo) = (0_u64, 0_u64);
-    let canonical = strand == StrandMode::Canonical;
-    for &byte in kmer {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            return None;
-        }
-        let base = u64::from(base);
-        f_hi = (f_hi << 2) | (f_lo >> 62);
-        f_lo = (f_lo << 2) | base;
-        if canonical {
-            r_lo = (r_lo >> 2) | (r_hi << 62);
-            r_hi = (r_hi >> 2) | ((base ^ 3) << hi_shift);
-        }
-    }
-    if canonical && (r_hi, r_lo) < (f_hi, f_lo) {
-        Some((r_hi, r_lo))
-    } else {
-        Some((f_hi, f_lo))
-    }
-}
-
-pub(crate) fn pack_kmer192(kmer: &[u8], strand: StrandMode) -> Option<([u64; 2], u64)> {
-    let top_shift = 2 * (kmer.len() - 1) - 128;
-    let (mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64);
-    let (mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64);
-    let canonical = strand == StrandMode::Canonical;
-    for &byte in kmer {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            return None;
-        }
-        let base = u64::from(base);
-        f2 = (f2 << 2) | (f1 >> 62);
-        f1 = (f1 << 2) | (f0 >> 62);
-        f0 = (f0 << 2) | base;
-        if canonical {
-            r0 = (r0 >> 2) | (r1 << 62);
-            r1 = (r1 >> 2) | (r2 << 62);
-            r2 = (r2 >> 2) | ((base ^ 3) << top_shift);
-        }
-    }
-    if canonical && (r2, r1, r0) < (f2, f1, f0) {
-        Some(([r1, r2], r0))
-    } else {
-        Some(([f1, f2], f0))
-    }
-}
-
 /// The high part and lowest word of `kmer`, of `32 (T - 1) + 1` to `32 T`
-/// bases (129 to 256), canonical if `strand` says.
+/// bases (33 to 256), canonical if `strand` says.
 pub(crate) fn pack_words<const T: usize, H: HighKey>(
     kmer: &[u8],
     strand: StrandMode,
@@ -196,35 +144,6 @@ pub(crate) fn pack_words<const T: usize, H: HighKey>(
         Some(H::of_words(&reverse))
     } else {
         Some(H::of_words(&forward))
-    }
-}
-
-pub(crate) fn pack_kmer256(kmer: &[u8], strand: StrandMode) -> Option<([u64; 3], u64)> {
-    let top_shift = 2 * (kmer.len() - 1) - 192;
-    let (mut f3, mut f2, mut f1, mut f0) = (0_u64, 0_u64, 0_u64, 0_u64);
-    let (mut r3, mut r2, mut r1, mut r0) = (0_u64, 0_u64, 0_u64, 0_u64);
-    let canonical = strand == StrandMode::Canonical;
-    for &byte in kmer {
-        let base = DNA_BASES[byte as usize];
-        if base == u8::MAX {
-            return None;
-        }
-        let base = u64::from(base);
-        f3 = (f3 << 2) | (f2 >> 62);
-        f2 = (f2 << 2) | (f1 >> 62);
-        f1 = (f1 << 2) | (f0 >> 62);
-        f0 = (f0 << 2) | base;
-        if canonical {
-            r0 = (r0 >> 2) | (r1 << 62);
-            r1 = (r1 >> 2) | (r2 << 62);
-            r2 = (r2 >> 2) | (r3 << 62);
-            r3 = (r3 >> 2) | ((base ^ 3) << top_shift);
-        }
-    }
-    if canonical && (r3, r2, r1, r0) < (f3, f2, f1, f0) {
-        Some(([r1, r2, r3], r0))
-    } else {
-        Some(([f1, f2, f3], f0))
     }
 }
 
@@ -472,29 +391,9 @@ impl Counter {
                 };
                 counts.get(key)
             }
-            Counts::Wide(counts) => match counts {
-                WideCounts::W80(c) => pack_kmer128(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi as u16, lo)),
-                WideCounts::W96(c) => pack_kmer128(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi as u32, lo)),
-                WideCounts::W128(c) => {
-                    pack_kmer128(kmer, self.strand).map_or(0, |(hi, lo)| c.get(hi, lo))
-                }
-                WideCounts::W192(c) => {
-                    pack_kmer192(kmer, self.strand).map_or(0, |(hi, lo)| c.get(hi, lo))
-                }
-                WideCounts::W256(c) => {
-                    pack_kmer256(kmer, self.strand).map_or(0, |(hi, lo)| c.get(hi, lo))
-                }
-                WideCounts::W320(c) => pack_words::<5, _>(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi, lo)),
-                WideCounts::W384(c) => pack_words::<6, _>(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi, lo)),
-                WideCounts::W448(c) => pack_words::<7, _>(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi, lo)),
-                WideCounts::W512(c) => pack_words::<8, _>(kmer, self.strand)
-                    .map_or(0, |(hi, lo)| c.get(hi, lo)),
-            },
+            Counts::Wide(counts) => dispatch_wide!(counts, c, WORDS => {
+                pack_words::<WORDS, _>(kmer, self.strand).map_or(0, |(hi, lo)| c.get(hi, lo))
+            }),
             Counts::Bytes(counts) => {
                 let mut fwd = Vec::with_capacity(self.k);
                 let mut rev = if self.strand == StrandMode::Canonical {
@@ -518,37 +417,9 @@ impl Counter {
     pub fn get_many<'a>(&self, kmers: impl IntoIterator<Item = &'a [u8]>) -> Vec<u64> {
         match &self.counts {
             Counts::Packed(counts) => get_many_packed(counts, self.k, self.strand, kmers),
-            Counts::Wide(counts) => match counts {
-                WideCounts::W80(c) => get_many_wide(
-                    c,
-                    self.k,
-                    self.strand,
-                    |kmer, strand| pack_kmer128(kmer, strand).map(|(hi, lo)| (hi as u16, lo)),
-                    kmers,
-                ),
-                WideCounts::W96(c) => get_many_wide(
-                    c,
-                    self.k,
-                    self.strand,
-                    |kmer, strand| pack_kmer128(kmer, strand).map(|(hi, lo)| (hi as u32, lo)),
-                    kmers,
-                ),
-                WideCounts::W128(c) => get_many_wide(c, self.k, self.strand, pack_kmer128, kmers),
-                WideCounts::W192(c) => get_many_wide(c, self.k, self.strand, pack_kmer192, kmers),
-                WideCounts::W256(c) => get_many_wide(c, self.k, self.strand, pack_kmer256, kmers),
-                WideCounts::W320(c) => {
-                    get_many_wide(c, self.k, self.strand, pack_words::<5, _>, kmers)
-                }
-                WideCounts::W384(c) => {
-                    get_many_wide(c, self.k, self.strand, pack_words::<6, _>, kmers)
-                }
-                WideCounts::W448(c) => {
-                    get_many_wide(c, self.k, self.strand, pack_words::<7, _>, kmers)
-                }
-                WideCounts::W512(c) => {
-                    get_many_wide(c, self.k, self.strand, pack_words::<8, _>, kmers)
-                }
-            },
+            Counts::Wide(counts) => dispatch_wide!(counts, c, WORDS => {
+                get_many_wide(c, self.k, self.strand, pack_words::<WORDS, _>, kmers)
+            }),
             Counts::Bytes(counts) => {
                 let iter = kmers.into_iter();
                 let mut out = Vec::with_capacity(iter.size_hint().0);

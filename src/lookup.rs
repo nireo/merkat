@@ -26,7 +26,7 @@ use crate::database::{
     Binning, DatabaseHeader, DatabaseReader, Keys, LENGTH_BITS, LONG, PART_HEADER, PartHeader,
     Positioned, Summary, Tail, damaged, hash_whole, pack_bases,
 };
-use crate::query::{normalize_bytes, pack_kmer128, pack_kmer192, pack_kmer256, revcomp64};
+use crate::query::{normalize_bytes, pack_words, revcomp64};
 use crate::superkmer::{Cutter, Minimizers, Scratch, bin_of};
 use crate::table::{Mixer, prefetch_read};
 use crate::table_wide::{HighKey, mix_lo};
@@ -1107,17 +1107,11 @@ fn long_value(
     let strand = database.header.strand;
     let start = extra.len();
     let value = match kmer.len() {
-        ..=40 => {
-            let (hi, lo) = pack_kmer128(kmer, strand)?;
-            seek((hi as u16, lo), size, extra)
-        }
-        41..=48 => {
-            let (hi, lo) = pack_kmer128(kmer, strand)?;
-            seek((hi as u32, lo), size, extra)
-        }
-        49..=64 => seek(pack_kmer128(kmer, strand)?, size, extra),
-        65..=96 => seek(pack_kmer192(kmer, strand)?, size, extra),
-        97..=128 => seek(pack_kmer256(kmer, strand)?, size, extra),
+        ..=40 => seek(pack_words::<2, u16>(kmer, strand)?, size, extra),
+        41..=48 => seek(pack_words::<2, u32>(kmer, strand)?, size, extra),
+        49..=64 => seek(pack_words::<2, u64>(kmer, strand)?, size, extra),
+        65..=96 => seek(pack_words::<3, [u64; 2]>(kmer, strand)?, size, extra),
+        97..=128 => seek(pack_words::<4, [u64; 3]>(kmer, strand)?, size, extra),
         _ => {
             pack_bases(normalize_bytes(kmer, strand, forward, reverse)?, extra);
             hash_whole(&extra[start..])
