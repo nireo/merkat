@@ -1250,16 +1250,6 @@ impl PackedCounts {
         self.tables[partition].insert_new(remainder, count)
     }
 
-    /// Iterate over one partition's `(key, count)` pairs.
-    pub(crate) fn partition_entries(
-        &self,
-        partition: usize,
-    ) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.tables[partition]
-            .iter()
-            .map(move |(remainder, count)| (self.key(partition, remainder), count))
-    }
-
     /// One partition's `(mixed key, count)` pairs in ascending order of the
     /// mixed key, which is also the order of partitions. `slots` is scratch
     /// space.
@@ -1313,7 +1303,7 @@ impl PackedCounts {
 
     /// Iterate over every `(key, count)` pair.
     pub(crate) fn entries(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        (0..self.tables.len()).flat_map(|partition| self.partition_entries(partition))
+        self.filtered_entries(|_| true)
     }
 
     /// Iterate over `(key, count)` pairs whose count satisfies `predicate`,

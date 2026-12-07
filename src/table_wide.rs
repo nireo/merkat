@@ -953,17 +953,8 @@ impl<H: HighKey> PackedCountsWide<H> {
         self.tables[partition].insert_new(l_rem, hi, count)
     }
 
-    pub(crate) fn partition_entries(
-        &self,
-        partition: usize,
-    ) -> impl Iterator<Item = ((H, u64), u64)> + '_ {
-        self.tables[partition]
-            .iter()
-            .map(move |(l_rem, h, count)| (self.key(partition, l_rem, h), count))
-    }
-
     pub(crate) fn entries(&self) -> impl Iterator<Item = ((H, u64), u64)> + '_ {
-        (0..self.tables.len()).flat_map(|partition| self.partition_entries(partition))
+        self.filtered_entries(|_| true)
     }
 
     pub(crate) fn filtered_entries(

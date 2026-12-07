@@ -9,7 +9,7 @@ use crate::database::Summary;
 use crate::histogram::{Histogram, Tallies, Tally};
 use crate::sink::{push_mixed_rows, push_row, push_wide_row, write_ordered};
 use crate::table::PackedCounts;
-use crate::table_wide::{HighKey, PackedCountsWide};
+use crate::table_wide::HighKey;
 use crate::{Counter, Counts, DNA_BASES, StrandMode, decode_packed, dispatch_wide};
 
 /// Prefetch distance for batched queries.
@@ -173,84 +173,39 @@ pub(crate) fn normalize_bytes<'a>(
     Some(fwd.as_slice())
 }
 
-fn get_many_packed<'a>(
-    counts: &PackedCounts,
-    k: usize,
-    strand: StrandMode,
-    kmers: impl IntoIterator<Item = &'a [u8]>,
+/// The count of each of `routed` in order, which `get` reads where it was
+/// routed to, and 0 of those that were not. They are routed a batch at a
+/// time, and `prefetch` asks for what is read [`QUERY_AHEAD`] later.
+fn get_routed<R: Copy>(
+    mut routed: impl Iterator<Item = Option<R>>,
+    prefetch: impl Fn(R),
+    get: impl Fn(R) -> u64,
 ) -> Vec<u64> {
-    let tables = counts.tables();
-    let mut iter = kmers.into_iter();
-    let mut out = Vec::with_capacity(iter.size_hint().0);
-    let mut routed = [None; QUERY_CHUNK];
+    let mut out = Vec::with_capacity(routed.size_hint().0);
+    let mut batch = Vec::with_capacity(QUERY_CHUNK);
     loop {
-        let mut len = 0;
-        while len < QUERY_CHUNK {
-            let Some(kmer) = iter.next() else { break };
-            routed[len] = if kmer.len() == k {
-                pack_kmer64(kmer, strand).map(|key| counts.route(key))
-            } else {
-                None
-            };
-            len += 1;
+        batch.clear();
+        batch.extend(routed.by_ref().take(QUERY_CHUNK));
+        if batch.is_empty() {
+            return out;
         }
-        if len == 0 {
-            break;
-        }
-        for i in 0..len {
-            if let Some(Some((partition, remainder))) = routed.get(i + QUERY_AHEAD).copied() {
-                tables[partition].prefetch(remainder);
+        for (index, &entry) in batch.iter().enumerate() {
+            if let Some(&Some(ahead)) = batch.get(index + QUERY_AHEAD) {
+                prefetch(ahead);
             }
-            let count = match routed[i] {
-                Some((partition, remainder)) => tables[partition].get(remainder),
-                None => 0,
-            };
-            out.push(count);
+            out.push(entry.map_or(0, &get));
         }
     }
-    out
 }
 
-fn get_many_wide<'a, H: HighKey>(
-    counts: &PackedCountsWide<H>,
-    k: usize,
-    strand: StrandMode,
-    pack: impl Fn(&[u8], StrandMode) -> Option<(H, u64)>,
-    kmers: impl IntoIterator<Item = &'a [u8]>,
-) -> Vec<u64> {
+/// The count of each packed key in order, and 0 where there is none.
+fn get_packed_keys(counts: &PackedCounts, keys: impl Iterator<Item = Option<u64>>) -> Vec<u64> {
     let tables = counts.tables();
-    let mut iter = kmers.into_iter();
-    let mut out = Vec::with_capacity(iter.size_hint().0);
-    let mut routed: Vec<Option<(usize, u64, H)>> = Vec::with_capacity(QUERY_CHUNK);
-    loop {
-        routed.clear();
-        for _ in 0..QUERY_CHUNK {
-            let Some(kmer) = iter.next() else { break };
-            let entry = if kmer.len() == k {
-                pack(kmer, strand).map(|(hi, lo)| {
-                    let (partition, l_rem) = counts.route(hi, lo);
-                    (partition, l_rem, hi)
-                })
-            } else {
-                None
-            };
-            routed.push(entry);
-        }
-        if routed.is_empty() {
-            break;
-        }
-        for i in 0..routed.len() {
-            if let Some(Some((partition, l_rem, _))) = routed.get(i + QUERY_AHEAD).copied() {
-                tables[partition].prefetch(l_rem);
-            }
-            let count = match routed[i] {
-                Some((partition, l_rem, hi)) => tables[partition].get(l_rem, hi),
-                None => 0,
-            };
-            out.push(count);
-        }
-    }
-    out
+    get_routed(
+        keys.map(|key| key.map(|key| counts.route(key))),
+        |(partition, remainder)| tables[partition].prefetch(remainder),
+        |(partition, remainder)| tables[partition].get(remainder),
+    )
 }
 
 /// Fold each of `tables` into a `T` with `visit`, a run of them on every
@@ -415,31 +370,32 @@ impl Counter {
     /// For `k <= 128`, queries are routed in batches and software-prefetched
     /// ahead of probing to hide memory latency on large tables.
     pub fn get_many<'a>(&self, kmers: impl IntoIterator<Item = &'a [u8]>) -> Vec<u64> {
+        let (k, strand) = (self.k, self.strand);
+        let kmers = kmers.into_iter();
+        let whole = |kmer: &'a [u8]| (kmer.len() == k).then_some(kmer);
         match &self.counts {
-            Counts::Packed(counts) => get_many_packed(counts, self.k, self.strand, kmers),
+            Counts::Packed(counts) => {
+                get_packed_keys(counts, kmers.map(|kmer| pack_kmer64(whole(kmer)?, strand)))
+            }
             Counts::Wide(counts) => dispatch_wide!(counts, c, WORDS => {
-                get_many_wide(c, self.k, self.strand, pack_words::<WORDS, _>, kmers)
+                let tables = c.tables();
+                get_routed(
+                    kmers.map(|kmer| {
+                        let (hi, lo) = pack_words::<WORDS, _>(whole(kmer)?, strand)?;
+                        let (partition, l_rem) = c.route(hi, lo);
+                        Some((partition, l_rem, hi))
+                    }),
+                    |(partition, l_rem, _)| tables[partition].prefetch(l_rem),
+                    |(partition, l_rem, hi)| tables[partition].get(l_rem, hi),
+                )
             }),
             Counts::Bytes(counts) => {
-                let iter = kmers.into_iter();
-                let mut out = Vec::with_capacity(iter.size_hint().0);
-                let mut fwd = Vec::with_capacity(self.k);
-                let mut rev = if self.strand == StrandMode::Canonical {
-                    Vec::with_capacity(self.k)
-                } else {
-                    Vec::new()
+                let (mut fwd, mut rev) = (Vec::new(), Vec::new());
+                let mut count = |kmer| {
+                    let key = normalize_bytes(whole(kmer)?, strand, &mut fwd, &mut rev)?;
+                    counts.map(key).get(key).copied()
                 };
-                for kmer in iter {
-                    let count = if kmer.len() == self.k {
-                        normalize_bytes(kmer, self.strand, &mut fwd, &mut rev)
-                            .and_then(|key| counts.map(key).get(key).copied())
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    out.push(count);
-                }
-                out
+                kmers.map(|kmer| count(kmer).unwrap_or(0)).collect()
             }
         }
     }
@@ -468,30 +424,11 @@ impl Counter {
         let Counts::Packed(counts) = &self.counts else {
             return None;
         };
-        let tables = counts.tables();
         let high_shift = 2 * self.k - 1;
-        let mut out = Vec::with_capacity(keys.len());
-        let mut routed = [None; QUERY_CHUNK];
-        for chunk in keys.chunks(QUERY_CHUNK) {
-            for (slot, &key) in routed.iter_mut().zip(chunk) {
-                *slot = if key >> 1 >> high_shift == 0 {
-                    Some(counts.route(canonical64(key, self.k, self.strand)))
-                } else {
-                    None
-                };
-            }
-            for i in 0..chunk.len() {
-                if let Some(Some((partition, remainder))) = routed.get(i + QUERY_AHEAD).copied() {
-                    tables[partition].prefetch(remainder);
-                }
-                let count = match routed[i] {
-                    Some((partition, remainder)) => tables[partition].get(remainder),
-                    None => 0,
-                };
-                out.push(count);
-            }
-        }
-        Some(out)
+        let keys = keys.iter().map(|&key| {
+            (key >> 1 >> high_shift == 0).then(|| canonical64(key, self.k, self.strand))
+        });
+        Some(get_packed_keys(counts, keys))
     }
 
     /// Fold every count into a `T` with `visit`, on several threads when this
