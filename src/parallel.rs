@@ -5,14 +5,13 @@
 //! per k-mer.
 
 use crossbeam_channel as channel;
-use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::disk::{BinBuffers, Bins};
-use crate::{ByteCounts, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
+use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
 
 const BATCH_BASES: usize = 1024 * 1024;
 const INITIAL_BATCH_BASES: usize = 64 * 1024;
@@ -46,8 +45,6 @@ impl Batch {
 // Keep unrelated partition locks off the same cache line.
 #[repr(align(128))]
 struct Shard<T>(Mutex<T>);
-
-type ByteMap = HashMap<Vec<u8>, u64, foldhash::fast::RandomState>;
 
 struct ByteShared {
     shards: Vec<Shard<ByteMap>>,

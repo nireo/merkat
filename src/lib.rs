@@ -35,7 +35,6 @@ pub use disk::bypass_cache;
 pub use disk::{DiskCounter, DiskCounts};
 pub use dump::Dump;
 pub use histogram::Histogram;
-use histogram::Tally;
 pub use input::InputStats;
 pub use lookup::{CountsAlong, Database};
 pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
@@ -45,7 +44,6 @@ pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};
 pub use query::CountFilter;
 pub use reads::{Action, Filter, Limit, Profile, ReadsSummary};
 pub use setops::SetOperation;
-use sink::{Output, push_mixed_rows, push_row, push_wide_row, write_ordered};
 use table::PackedCounts;
 use table_wide::{HighKey, PackedCountsWide};
 
@@ -129,18 +127,22 @@ pub(crate) enum WideCounts {
     W512(PackedCountsWide<[u64; 7]>),
 }
 
+/// Run `$body` on the tables of whichever width `$value` holds, as `$var`.
+/// `$words`, if it is named, is how many 64-bit words their keys have.
 macro_rules! dispatch_wide {
     ($value:expr, $var:ident => $body:expr) => {
+        $crate::dispatch_wide!($value, $var, _WORDS => $body)
+    };
+    ($value:expr, $var:ident, $words:ident => $body:expr) => {
+        $crate::dispatch_wide!(@each $value, $var, $words, $body,
+            W80 2, W96 2, W128 2, W192 3, W256 4, W320 5, W384 6, W448 7, W512 8)
+    };
+    (@each $value:expr, $var:ident, $words:ident, $body:expr, $($width:ident $count:literal),*) => {
         match $value {
-            $crate::WideCounts::W80($var) => $body,
-            $crate::WideCounts::W96($var) => $body,
-            $crate::WideCounts::W128($var) => $body,
-            $crate::WideCounts::W192($var) => $body,
-            $crate::WideCounts::W256($var) => $body,
-            $crate::WideCounts::W320($var) => $body,
-            $crate::WideCounts::W384($var) => $body,
-            $crate::WideCounts::W448($var) => $body,
-            $crate::WideCounts::W512($var) => $body,
+            $($crate::WideCounts::$width($var) => {
+                const $words: usize = $count;
+                $body
+            })*
         }
     };
 }
@@ -156,52 +158,21 @@ impl WideCounts {
         capacity: usize,
         load: table::Load,
     ) -> Result<Self, Error> {
+        macro_rules! tables {
+            ($width:ident) => {
+                Self::$width(PackedCountsWide::with_capacity(partition_bits, capacity, load)?)
+            };
+        }
         Ok(match k {
-            33..=40 => Self::W80(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            41..=48 => Self::W96(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            49..=64 => Self::W128(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            65..=96 => Self::W192(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            97..=128 => Self::W256(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            129..=160 => Self::W320(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            161..=192 => Self::W384(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            193..=224 => Self::W448(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
-            225..=MAX_WIDE_K => Self::W512(PackedCountsWide::with_capacity(
-                partition_bits,
-                capacity,
-                load,
-            )?),
+            33..=40 => tables!(W80),
+            41..=48 => tables!(W96),
+            49..=64 => tables!(W128),
+            65..=96 => tables!(W192),
+            97..=128 => tables!(W256),
+            129..=160 => tables!(W320),
+            161..=192 => tables!(W384),
+            193..=224 => tables!(W448),
+            225..=MAX_WIDE_K => tables!(W512),
             _ => unreachable!("wide tables handle 33 <= k <= {MAX_WIDE_K}"),
         })
     }
@@ -272,61 +243,18 @@ impl WideCounts {
             _ => unreachable!("matching k selects matching wide representation"),
         }
     }
-
-    fn write_tsv_range(
-        &self,
-        partitions: std::ops::Range<usize>,
-        k: usize,
-        filter: CountFilter,
-        tally: &mut Tally,
-        output: &mut Output<'_>,
-    ) -> io::Result<()> {
-        fn encode<H: HighKey>(
-            counts: &PackedCountsWide<H>,
-            partitions: std::ops::Range<usize>,
-            k: usize,
-            filter: CountFilter,
-            tally: &mut Tally,
-            output: &mut Output<'_>,
-        ) -> io::Result<()> {
-            for partition in partitions {
-                for (l_rem, h, count) in counts.tables()[partition].iter() {
-                    tally.add(count, 1);
-                    if filter.matches(count) {
-                        let (hi, lo) = counts.key(partition, l_rem, h);
-                        push_wide_row(hi, lo, k, count, output)?;
-                    }
-                }
-            }
-            Ok(())
-        }
-        dispatch_wide!(self, c => encode(c, partitions, k, filter, tally, output))
-    }
-
-    fn decoded_entries(&self, k: usize) -> Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> {
-        fn decode_iter<H: HighKey>(
-            counts: &PackedCountsWide<H>,
-            k: usize,
-        ) -> Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> {
-            Box::new(counts.entries().map(move |((hi, lo), count)| {
-                let mut dna = vec![0; k];
-                hi.decode_into(lo, &mut dna);
-                (dna, count)
-            }))
-        }
-        dispatch_wide!(self, c => decode_iter(c, k))
-    }
-
     #[cfg(test)]
     fn set_counts(&mut self, count: u64) {
         dispatch_wide!(self, c => c.tables_mut().iter_mut().for_each(|t| t.set_counts(count)));
     }
 }
 
+pub(crate) type ByteMap = HashMap<Vec<u8>, u64, foldhash::fast::RandomState>;
+
 /// Byte-string count storage for k > 256, optionally partitioned across multiple
 /// maps (always a power-of-two count) when produced by `ParallelCounter`.
 pub(crate) struct ByteCounts {
-    pub(crate) maps: Vec<HashMap<Vec<u8>, u64, foldhash::fast::RandomState>>,
+    pub(crate) maps: Vec<ByteMap>,
     hash: foldhash::fast::RandomState,
 }
 
@@ -341,29 +269,26 @@ impl ByteCounts {
         })
     }
 
-    pub(crate) fn from_maps(
-        maps: Vec<HashMap<Vec<u8>, u64, foldhash::fast::RandomState>>,
-        hash: foldhash::fast::RandomState,
-    ) -> Self {
+    pub(crate) fn from_maps(maps: Vec<ByteMap>, hash: foldhash::fast::RandomState) -> Self {
         debug_assert!(maps.len().is_power_of_two());
         Self { maps, hash }
     }
 
-    pub(crate) fn map(&self, key: &[u8]) -> &HashMap<Vec<u8>, u64, foldhash::fast::RandomState> {
-        let index = if self.maps.len() == 1 {
+    /// Which map has `key`; one map needs no hash.
+    fn index(&self, key: &[u8]) -> usize {
+        if self.maps.len() == 1 {
             0
         } else {
             self.hash.hash_one(key) as usize & (self.maps.len() - 1)
-        };
-        &self.maps[index]
+        }
     }
 
-    fn map_mut(&mut self, key: &[u8]) -> &mut HashMap<Vec<u8>, u64, foldhash::fast::RandomState> {
-        let index = if self.maps.len() == 1 {
-            0
-        } else {
-            self.hash.hash_one(key) as usize & (self.maps.len() - 1)
-        };
+    pub(crate) fn map(&self, key: &[u8]) -> &ByteMap {
+        &self.maps[self.index(key)]
+    }
+
+    fn map_mut(&mut self, key: &[u8]) -> &mut ByteMap {
+        let index = self.index(key);
         &mut self.maps[index]
     }
 
@@ -383,15 +308,8 @@ impl ByteCounts {
     }
 
     fn merge(&mut self, other: Self) -> Result<(), Error> {
-        for source in other.maps {
-            if self.maps.len() == 1 {
-                merge_counts(&mut self.maps[0], source)?;
-            } else {
-                for (key, delta) in source {
-                    let target = self.map_mut(&key);
-                    add_delta(target, key, delta)?;
-                }
-            }
+        for (key, delta) in other.maps.into_iter().flatten() {
+            add_delta(self.map_mut(&key), key, delta)?;
         }
         Ok(())
     }
@@ -442,23 +360,8 @@ pub struct Counter {
     k: usize,
 }
 
-/// Records of long k-mers that are encoded as one piece of the output.
-const PIECE_RECORDS: usize = 32 * 1024;
-
 /// Bytes an output encoder buffers before handing a chunk to the writer.
 const OUTPUT_CHUNK: usize = 1024 * 1024;
-
-/// One independently encodable piece of a counter's output.
-#[derive(Clone, Copy)]
-enum OutputTable<'a> {
-    /// A partition of compact 64-bit packed tables.
-    Packed(&'a PackedCounts, usize),
-    /// Consecutive partitions of compact wide tables: the first, and how many.
-    Wide(&'a WideCounts, usize, usize),
-    /// One byte-string map for k > 256.
-    Bytes(&'a HashMap<Vec<u8>, u64, foldhash::fast::RandomState>),
-}
-
 impl Counter {
     /// Create an empty counter. Reject k = 0 with `Error::InvalidK`.
     pub fn new(k: usize, strand: StrandMode) -> Result<Self, Error> {
@@ -501,20 +404,7 @@ impl Counter {
     /// Return `Error::CountOverflow` instead of wrapping an overflowing count.
     /// On overflow, earlier windows in this call remain counted.
     pub fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
-        if sequence.len() < self.k {
-            return Ok(());
-        }
-        match &mut self.counts {
-            Counts::Packed(counts) => {
-                let mut adder = counts.adder();
-                visit_packed(sequence, self.k, self.strand, |key| adder.push(key))?;
-                adder.finish()
-            }
-            Counts::Wide(counts) => {
-                counts.add_records(std::iter::once(sequence), self.k, self.strand)
-            }
-            Counts::Bytes(counts) => counts.add_record(sequence, self.k, self.strand),
-        }
+        self.add_records(std::iter::once(sequence))
     }
 
     /// Count several complete records, exactly as calling [`Counter::add_record`]
@@ -585,39 +475,6 @@ impl Counter {
             k,
         }
     }
-
-    /// Encode every table with `encode`, writing the bytes in table order;
-    /// see [`write_ordered`].
-    fn write_tables(
-        &self,
-        writer: &mut dyn Write,
-        encode: impl Fn(OutputTable<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
-    ) -> io::Result<()> {
-        let tables: Vec<OutputTable<'_>> = match &self.counts {
-            Counts::Packed(counts) => (0..counts.tables().len())
-                .map(|table| OutputTable::Packed(counts, table))
-                .collect(),
-            Counts::Wide(counts) => {
-                // Few enough records that a piece is ready by the time it is
-                // written: the pieces that others encode meanwhile have to
-                // wait until then.
-                let len = counts.table_count();
-                let step = (PIECE_RECORDS * len / counts.len().max(1)).clamp(1, len.max(1));
-                (0..len)
-                    .step_by(step)
-                    .map(|first| OutputTable::Wide(counts, first, (len - first).min(step)))
-                    .collect()
-            }
-            Counts::Bytes(counts) => counts.maps.iter().map(OutputTable::Bytes).collect(),
-        };
-        write_ordered(
-            self.output_threads,
-            tables.len(),
-            writer,
-            |index, output| encode(tables[index], output),
-        )
-    }
-
     /// Return the k-mer length of this counter.
     pub fn k(&self) -> usize {
         self.k
@@ -699,38 +556,9 @@ impl Counter {
     /// assert_eq!(counts[b"ACG".as_slice()], 2);
     /// ```
     pub fn counts(&self) -> impl Iterator<Item = (Vec<u8>, u64)> + '_ {
-        let iter: Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> = match &self.counts {
-            Counts::Packed(counts) => Box::new(
-                counts
-                    .entries()
-                    .map(|(key, count)| (decode_packed(key, self.k), count)),
-            ),
-            Counts::Wide(counts) => counts.decoded_entries(self.k),
-            Counts::Bytes(counts) => Box::new(
-                counts
-                    .maps
-                    .iter()
-                    .flat_map(|map| map.iter().map(|(key, &count)| (key.clone(), count))),
-            ),
-        };
-        iter
+        self.counts_filtered(CountFilter::default())
     }
 }
-
-fn merge_counts<K: Eq + std::hash::Hash, S: std::hash::BuildHasher>(
-    target: &mut HashMap<K, u64, S>,
-    source: HashMap<K, u64, S>,
-) -> Result<(), Error> {
-    target
-        .try_reserve(source.len())
-        .map_err(|_| Error::ReserveFailed)?;
-    for (key, delta) in source {
-        let count = target.entry(key).or_insert(0);
-        *count = count.checked_add(delta).ok_or(Error::CountOverflow)?;
-    }
-    Ok(())
-}
-
 /// Decode the k <= 32 bases of a packed key into the first k bytes of the
 /// result; the remaining bytes are unspecified.
 #[inline(always)]

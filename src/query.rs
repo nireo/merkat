@@ -7,17 +7,17 @@ use std::io::{self, Write};
 
 use crate::database::Summary;
 use crate::histogram::{Histogram, Tallies, Tally};
+use crate::sink::{push_mixed_rows, push_row, push_wide_row, write_ordered};
 use crate::table::PackedCounts;
 use crate::table_wide::{HighKey, PackedCountsWide};
-use crate::{
-    Counter, Counts, DNA_BASES, OutputTable, StrandMode, WideCounts, decode_packed, dispatch_wide,
-    push_mixed_rows, push_row,
-};
+use crate::{Counter, Counts, DNA_BASES, StrandMode, WideCounts, decode_packed, dispatch_wide};
 
 /// Prefetch distance for batched queries.
 const QUERY_AHEAD: usize = 16;
 /// Queries encoded and routed per prefetch batch.
 const QUERY_CHUNK: usize = 256;
+/// Records of long k-mers that are encoded as one piece of the output.
+const PIECE_RECORDS: usize = 32 * 1024;
 
 /// Inclusive count bounds used to filter k-mer iteration and export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,34 +334,34 @@ fn get_many_wide<'a, H: HighKey>(
     out
 }
 
-fn parallel_reduce<T: Send>(
+/// Fold each of `tables` into a `T` with `visit`, a run of them on every
+/// thread, and `combine` those of the threads.
+fn fold_tables<C: Sync, T: Default + Send>(
     threads: usize,
-    items: usize,
-    run_slice: impl Fn(usize, usize) -> T + Sync,
+    tables: &[C],
+    visit: impl Fn(&mut T, &C) + Sync,
     mut combine: impl FnMut(&mut T, T),
-) -> Option<T> {
-    if items == 0 {
-        return None;
-    }
-    let workers = threads.min(items).max(1);
-    if workers == 1 {
-        return Some(run_slice(0, items));
+) -> T {
+    let fold = |tables: &[C]| {
+        let mut folded = T::default();
+        tables.iter().for_each(|table| visit(&mut folded, table));
+        folded
+    };
+    let workers = threads.min(tables.len());
+    if workers <= 1 {
+        return fold(tables);
     }
     std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for worker in 0..workers {
-            let start = worker * items / workers;
-            let end = (worker + 1) * items / workers;
-            let run_slice = &run_slice;
-            handles.push(scope.spawn(move || run_slice(start, end)));
-        }
-        let mut total: Option<T> = None;
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let run = &tables[worker * tables.len() / workers..(worker + 1) * tables.len() / workers];
+                let fold = &fold;
+                scope.spawn(move || fold(run))
+            })
+            .collect();
+        let mut total = T::default();
         for handle in handles {
-            let part = handle.join().expect("query worker panicked");
-            match &mut total {
-                Some(acc) => combine(acc, part),
-                None => total = Some(part),
-            }
+            combine(&mut total, handle.join().expect("query worker panicked"));
         }
         total
     })
@@ -436,6 +436,23 @@ fn push_top_k<K: Ord>(
     if count > worst.count || key < worst.key {
         *worst = WorstFirst { count, key };
     }
+}
+
+/// The k-mers of `heap` from the most abundant on, their keys as `decode`
+/// makes them.
+fn best_first<K: Ord>(
+    heap: BinaryHeap<WorstFirst<K>>,
+    decode: impl Fn(K) -> Vec<u8>,
+) -> Vec<(Vec<u8>, u64)> {
+    let sorted = heap.into_sorted_vec().into_iter();
+    sorted.map(|entry| (decode(entry.key), entry.count)).collect()
+}
+
+/// The bases of a wide key of `k` of them.
+fn decode_wide<H: HighKey>(hi: H, lo: u64, k: usize) -> Vec<u8> {
+    let mut dna = vec![0; k];
+    hi.decode_into(lo, &mut dna);
+    dna
 }
 
 impl Counter {
@@ -606,68 +623,45 @@ impl Counter {
         Some(out)
     }
 
+    /// Fold every count into a `T` with `visit`, on several threads when this
+    /// counter was built by [`crate::ParallelCounter`]. Keys are neither
+    /// unmixed nor decoded.
+    fn fold_counts<T: Default + Send>(
+        &self,
+        visit: impl Fn(&mut T, u64) + Sync,
+        combine: impl FnMut(&mut T, T),
+    ) -> T {
+        let threads = self.output_threads;
+        match &self.counts {
+            Counts::Packed(counts) => fold_tables(
+                threads,
+                counts.tables(),
+                |folded, table| table.for_each_count(|count| visit(folded, count)),
+                combine,
+            ),
+            Counts::Wide(counts) => dispatch_wide!(counts, c => fold_tables(
+                threads,
+                c.tables(),
+                |folded, table| table.for_each_count(|count| visit(folded, count)),
+                combine,
+            )),
+            Counts::Bytes(counts) => fold_tables(
+                threads,
+                &counts.maps,
+                |folded, map| map.values().for_each(|&count| visit(folded, count)),
+                combine,
+            ),
+        }
+    }
+
     /// Compute the k-mer count histogram (spectrum): how many distinct k-mers
     /// occurred how many times.
     ///
     /// Scans table counts directly without unmixing or decoding keys, using
     /// multiple threads when this counter was built by [`crate::ParallelCounter`].
     pub fn histogram(&self) -> Histogram {
-        let acc = match &self.counts {
-            Counts::Packed(counts) => {
-                let tables = counts.tables();
-                parallel_reduce(
-                    self.output_threads,
-                    tables.len(),
-                    |start, end| {
-                        let mut acc = Tally::default();
-                        for table in &tables[start..end] {
-                            table.for_each_count(|count| acc.add(count, 1));
-                        }
-                        acc
-                    },
-                    Tally::merge,
-                )
-            }
-            Counts::Wide(counts) => {
-                fn hist_wide<H: HighKey>(
-                    counts: &PackedCountsWide<H>,
-                    threads: usize,
-                ) -> Option<Tally> {
-                    let tables = counts.tables();
-                    parallel_reduce(
-                        threads,
-                        tables.len(),
-                        |start, end| {
-                            let mut acc = Tally::default();
-                            for table in &tables[start..end] {
-                                table.for_each_count(|count| acc.add(count, 1));
-                            }
-                            acc
-                        },
-                        Tally::merge,
-                    )
-                }
-                dispatch_wide!(counts, c => hist_wide(c, self.output_threads))
-            }
-            Counts::Bytes(counts) => {
-                let maps = &counts.maps;
-                parallel_reduce(
-                    self.output_threads,
-                    maps.len(),
-                    |start, end| {
-                        let mut acc = Tally::default();
-                        for map in &maps[start..end] {
-                            for &count in map.values() {
-                                acc.add(count, 1);
-                            }
-                        }
-                        acc
-                    },
-                    Tally::merge,
-                )
-            }
-        };
-        acc.map_or_else(Histogram::default, Tally::finish)
+        self.fold_counts(|tally: &mut Tally, count| tally.add(count, 1), Tally::merge)
+            .finish()
     }
 
     /// The counts there are, and how many k-mers have those that match
@@ -683,70 +677,13 @@ impl Counter {
         if filter.is_all() {
             return self.len();
         }
-        if filter.is_empty() || self.is_empty() {
+        if filter.is_empty() {
             return 0;
         }
-        let total = match &self.counts {
-            Counts::Packed(counts) => {
-                let tables = counts.tables();
-                parallel_reduce(
-                    self.output_threads,
-                    tables.len(),
-                    |start, end| {
-                        let mut matched = 0_usize;
-                        for table in &tables[start..end] {
-                            table.for_each_count(|count| {
-                                matched += usize::from(filter.matches(count));
-                            });
-                        }
-                        matched
-                    },
-                    |acc, part| *acc += part,
-                )
-            }
-            Counts::Wide(counts) => {
-                fn count_wide<H: HighKey>(
-                    counts: &PackedCountsWide<H>,
-                    threads: usize,
-                    filter: CountFilter,
-                ) -> Option<usize> {
-                    let tables = counts.tables();
-                    parallel_reduce(
-                        threads,
-                        tables.len(),
-                        |start, end| {
-                            let mut matched = 0_usize;
-                            for table in &tables[start..end] {
-                                table.for_each_count(|count| {
-                                    matched += usize::from(filter.matches(count));
-                                });
-                            }
-                            matched
-                        },
-                        |acc, part| *acc += part,
-                    )
-                }
-                dispatch_wide!(counts, c => count_wide(c, self.output_threads, filter))
-            }
-            Counts::Bytes(counts) => {
-                let maps = &counts.maps;
-                parallel_reduce(
-                    self.output_threads,
-                    maps.len(),
-                    |start, end| {
-                        let mut matched = 0_usize;
-                        for map in &maps[start..end] {
-                            for &count in map.values() {
-                                matched += usize::from(filter.matches(count));
-                            }
-                        }
-                        matched
-                    },
-                    |acc, part| *acc += part,
-                )
-            }
-        };
-        total.unwrap_or(0)
+        self.fold_counts(
+            |matched: &mut usize, count| *matched += usize::from(filter.matches(count)),
+            |total, matched| *total += matched,
+        )
     }
 
     /// Return up to `n` most abundant k-mers, ordered by count descending with
@@ -755,75 +692,38 @@ impl Counter {
     /// Keys below the current `n`-th largest count are skipped without
     /// unmixing or decoding.
     pub fn top_k(&self, n: usize) -> Vec<(Vec<u8>, u64)> {
-        if n == 0 || self.is_empty() {
+        if n == 0 {
             return Vec::new();
         }
         let k = self.k;
         match &self.counts {
             Counts::Packed(counts) => {
-                let mut heap: BinaryHeap<WorstFirst<u64>> = BinaryHeap::new();
+                let mut heap = BinaryHeap::new();
                 for (partition, table) in counts.tables().iter().enumerate() {
                     for (remainder, count) in table.iter() {
                         push_top_k(&mut heap, n, count, || counts.key(partition, remainder));
                     }
                 }
-                let mut result: Vec<(u64, u64)> = heap
-                    .into_iter()
-                    .map(|entry| (entry.key, entry.count))
-                    .collect();
-                result.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                result
-                    .into_iter()
-                    .map(|(key, count)| (decode_packed(key, k), count))
-                    .collect()
+                best_first(heap, |key| decode_packed(key, k))
             }
-            Counts::Wide(counts) => {
-                fn top_wide<H: HighKey>(
-                    counts: &PackedCountsWide<H>,
-                    k: usize,
-                    n: usize,
-                ) -> Vec<(Vec<u8>, u64)> {
-                    let mut heap: BinaryHeap<WorstFirst<OrderedWide<H>>> = BinaryHeap::new();
-                    for (partition, table) in counts.tables().iter().enumerate() {
-                        for (l_rem, h, count) in table.iter() {
-                            push_top_k(&mut heap, n, count, || {
-                                let (hi, lo) = counts.key(partition, l_rem, h);
-                                OrderedWide(hi, lo)
-                            });
-                        }
+            Counts::Wide(counts) => dispatch_wide!(counts, c => {
+                let mut heap = BinaryHeap::new();
+                for (partition, table) in c.tables().iter().enumerate() {
+                    for (l_rem, h, count) in table.iter() {
+                        push_top_k(&mut heap, n, count, || {
+                            let (hi, lo) = c.key(partition, l_rem, h);
+                            OrderedWide(hi, lo)
+                        });
                     }
-                    let mut result: Vec<(OrderedWide<H>, u64)> = heap
-                        .into_iter()
-                        .map(|entry| (entry.key, entry.count))
-                        .collect();
-                    result.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    result
-                        .into_iter()
-                        .map(|(OrderedWide(hi, lo), count)| {
-                            let mut dna = vec![0; k];
-                            hi.decode_into(lo, &mut dna);
-                            (dna, count)
-                        })
-                        .collect()
                 }
-                dispatch_wide!(counts, c => top_wide(c, k, n))
-            }
+                best_first(heap, |OrderedWide(hi, lo)| decode_wide(hi, lo, k))
+            }),
             Counts::Bytes(counts) => {
-                let mut heap: BinaryHeap<WorstFirst<&[u8]>> = BinaryHeap::new();
-                for map in &counts.maps {
-                    for (key, &count) in map {
-                        push_top_k(&mut heap, n, count, || key.as_slice());
-                    }
+                let mut heap = BinaryHeap::new();
+                for (key, &count) in counts.maps.iter().flatten() {
+                    push_top_k(&mut heap, n, count, || key.as_slice());
                 }
-                let mut result: Vec<(&[u8], u64)> = heap
-                    .into_iter()
-                    .map(|entry| (entry.key, entry.count))
-                    .collect();
-                result.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-                result
-                    .into_iter()
-                    .map(|(key, count)| (key.to_vec(), count))
-                    .collect()
+                best_first(heap, <[u8]>::to_vec)
             }
         }
     }
@@ -836,39 +736,25 @@ impl Counter {
         &self,
         filter: CountFilter,
     ) -> impl Iterator<Item = (Vec<u8>, u64)> + '_ {
-        let iter: Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> = if filter.is_empty() {
-            Box::new(std::iter::empty())
-        } else {
-            match &self.counts {
-                Counts::Packed(counts) => Box::new(
-                    counts
-                        .filtered_entries(move |count| filter.matches(count))
-                        .map(|(key, count)| (decode_packed(key, self.k), count)),
-                ),
-                Counts::Wide(counts) => {
-                    fn decode_filtered<H: HighKey>(
-                        counts: &PackedCountsWide<H>,
-                        k: usize,
-                        filter: CountFilter,
-                    ) -> Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> {
-                        Box::new(
-                            counts
-                                .filtered_entries(move |count| filter.matches(count))
-                                .map(move |((hi, lo), count)| {
-                                    let mut dna = vec![0; k];
-                                    hi.decode_into(lo, &mut dna);
-                                    (dna, count)
-                                }),
-                        )
-                    }
-                    dispatch_wide!(counts, c => decode_filtered(c, self.k, filter))
-                }
-                Counts::Bytes(counts) => Box::new(counts.maps.iter().flat_map(move |map| {
-                    map.iter()
-                        .filter(move |&(_, &count)| filter.matches(count))
-                        .map(|(key, &count)| (key.clone(), count))
-                })),
-            }
+        let matches = move |count| filter.matches(count);
+        let iter: Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> = match &self.counts {
+            Counts::Packed(counts) => Box::new(
+                counts
+                    .filtered_entries(matches)
+                    .map(|(key, count)| (decode_packed(key, self.k), count)),
+            ),
+            Counts::Wide(counts) => dispatch_wide!(counts, c => Box::new(
+                c.filtered_entries(matches)
+                    .map(|((hi, lo), count)| (decode_wide(hi, lo, self.k), count)),
+            )),
+            Counts::Bytes(counts) => Box::new(
+                counts
+                    .maps
+                    .iter()
+                    .flatten()
+                    .filter(move |&(_, &count)| matches(count))
+                    .map(|(key, &count)| (key.clone(), count)),
+            ),
         };
         iter
     }
@@ -906,22 +792,46 @@ impl Counter {
         filter: CountFilter,
         mut writer: impl Write,
     ) -> io::Result<Summary> {
+        let k = self.k;
+        let tables = match &self.counts {
+            Counts::Packed(counts) => counts.tables().len(),
+            Counts::Wide(counts) => counts.table_count(),
+            Counts::Bytes(counts) => counts.maps.len(),
+        };
+        // Tables are encoded apart and written in their order: `step` of
+        // them at a time. The many tables of long k-mers have few enough
+        // records that a piece is ready by the time it is written, as the
+        // pieces that others encode meanwhile have to wait until then.
+        let step = match &self.counts {
+            Counts::Wide(_) => (PIECE_RECORDS * tables / self.len().max(1)).clamp(1, tables),
+            _ => 1,
+        };
         let tallies = Tallies::default();
-        self.write_tables(&mut writer, |table, output| {
+        write_ordered(self.output_threads, tables.div_ceil(step), &mut writer, |piece, output| {
+            let piece = piece * step..((piece + 1) * step).min(tables);
             let mut tally = tallies.take();
-            match table {
-                OutputTable::Packed(counts, partition) => {
+            match &self.counts {
+                Counts::Packed(counts) => {
                     let mut scratch = Default::default();
-                    let (keys, found) =
-                        counts.filtered_partition(partition, filter, &mut tally, &mut scratch);
-                    push_mixed_rows(keys, found, self.k, counts.mixer(), output)?;
+                    for partition in piece {
+                        let (keys, found) =
+                            counts.filtered_partition(partition, filter, &mut tally, &mut scratch);
+                        push_mixed_rows(keys, found, k, counts.mixer(), output)?;
+                    }
                 }
-                OutputTable::Wide(counts, first, tables) => {
-                    let partitions = first..first + tables;
-                    counts.write_tsv_range(partitions, self.k, filter, &mut tally, output)?;
-                }
-                OutputTable::Bytes(counts) => {
-                    for (key, &count) in counts {
+                Counts::Wide(counts) => dispatch_wide!(counts, c => {
+                    for partition in piece {
+                        for (l_rem, h, count) in c.tables()[partition].iter() {
+                            tally.add(count, 1);
+                            if filter.matches(count) {
+                                let (hi, lo) = c.key(partition, l_rem, h);
+                                push_wide_row(hi, lo, k, count, output)?;
+                            }
+                        }
+                    }
+                }),
+                Counts::Bytes(counts) => {
+                    for (key, &count) in counts.maps[piece].iter().flatten() {
                         tally.add(count, 1);
                         if filter.matches(count) {
                             push_row(key, count, output)?;

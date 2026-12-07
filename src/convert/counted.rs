@@ -1,7 +1,6 @@
 //! K-mers counted in memory, converted as a database of them would be, a table
 //! at a time, each let go of once it is read.
 
-use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
 
@@ -33,7 +32,7 @@ enum Tables {
         tables: Slots<CompactTable>,
     },
     Wide(Box<dyn WideTables>),
-    Bytes(Slots<HashMap<Vec<u8>, u64, foldhash::fast::RandomState>>),
+    Bytes(Slots<crate::ByteMap>),
 }
 
 /// Tables of keys of 33 to 256 bases, of any width.
