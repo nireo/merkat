@@ -748,22 +748,6 @@ fn decode_packed_into(mut key: u64, dna: &mut [u8]) {
     }
 }
 
-fn format_count(mut count: u64, buffer: &mut [u8; 22]) -> &[u8] {
-    buffer[21] = b'\n';
-    let mut start = 21;
-    loop {
-        start -= 1;
-        buffer[start] = b'0' + (count % 10) as u8;
-        count /= 10;
-        if count == 0 {
-            break;
-        }
-    }
-    start -= 1;
-    buffer[start] = b'\t';
-    &buffer[start..]
-}
-
 fn visit_bytes(
     sequence: &[u8],
     k: usize,

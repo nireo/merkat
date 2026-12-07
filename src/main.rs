@@ -694,15 +694,15 @@ fn files(path: &Path, kmc: bool) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Write the file at `path` as `write` does, creating it only once something
-/// is written.
-fn write_to(
+/// is written or all of it has been.
+fn write_to<T>(
     path: &Path,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<Summary>,
-) -> io::Result<Summary> {
+    write: impl FnOnce(&mut LazyOutput<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     let mut writer = LazyOutput::new(path);
-    let summary = write(&mut writer)?;
+    let written = write(&mut writer)?;
     writer.flush()?;
-    Ok(summary)
+    Ok(written)
 }
 
 /// Write a KMC database, of which `stem` names the files, as `write` does.
@@ -718,10 +718,9 @@ fn write_kmc(
     Ok(summary)
 }
 
-fn output_writer(output: &Path) -> io::Result<Box<dyn Write>> {
+fn output_writer(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     if is_stdio(output) {
-        let stdout = io::stdout().lock();
-        return Ok(Box::new(BufWriter::with_capacity(BUFFER_SIZE, stdout)));
+        return Ok(Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout())));
     }
     let file = File::create(output).map_err(about(output))?;
     Ok(Box::new(OutputFile::new(file)))
@@ -759,6 +758,15 @@ fn open_database(path: &Path, why: &str) -> io::Result<Database> {
     Database::of_file(file).map_err(about(path))
 }
 
+/// What the merkat database at `path` says of itself.
+fn database_info(path: &Path) -> io::Result<DatabaseInfo> {
+    let info = match open(path)? {
+        Source::File(mut file) => DatabaseInfo::read(&mut file),
+        Source::Stream(reader) => DatabaseInfo::read_through(reader),
+    };
+    info.map_err(about(path))
+}
+
 fn dump(args: DumpArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
     let dump = Dump::new(args.resources.threads)
@@ -767,13 +775,13 @@ fn dump(args: DumpArgs) -> io::Result<()> {
         .sorted(args.sorted)
         .memory(args.resources.memory())
         .directory(args.resources.directory());
-    let mut writer = LazyOutput::new(&args.output);
-    let written = match open(&args.input)? {
-        Source::File(file) => dump.write_file_tsv(&file, &mut writer),
-        Source::Stream(reader) => dump.write_tsv(reader, &mut writer),
-    };
-    written.map_err(about(&args.input))?;
-    writer.flush()
+    write_to(&args.output, |writer| {
+        let written = match open(&args.input)? {
+            Source::File(file) => dump.write_file_tsv(&file, writer),
+            Source::Stream(reader) => dump.write_tsv(reader, writer),
+        };
+        written.map(drop).map_err(about(&args.input))
+    })
 }
 
 fn query(args: QueryArgs) -> io::Result<()> {
@@ -814,9 +822,6 @@ fn query(args: QueryArgs) -> io::Result<()> {
 /// first: those that the outputs must not be.
 fn read_inputs(database: &Path, inputs: Vec<PathBuf>) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let inputs = expand_lists(inputs)?;
-    if inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
-        return Err(io::Error::other("stdin ('-') may only be specified once"));
-    }
     let mut all = vec![database.to_owned()];
     all.extend_from_slice(&inputs);
     Ok((inputs, all))
@@ -838,9 +843,7 @@ fn profile(args: ProfileArgs) -> io::Result<()> {
         .threads(args.lookup.threads)
         .memory(args.lookup.memory)
         .gzip(gzip_level(&args.output));
-    let mut writer = LazySendOutput::new(&args.output);
-    let summary = profile.write_tsv(&inputs, &mut writer)?;
-    writer.flush()?;
+    let summary = write_to(&args.output, |writer| profile.write_tsv(&inputs, writer))?;
     args.lookup.report(&summary, started, false)
 }
 
@@ -888,46 +891,37 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
             max_count: args.max_count,
         })
         .action(action);
-    let mut first = LazySendOutput::new(&args.output);
-    let summary = match &args.paired_output {
-        None => filter.write(&inputs, &mut first)?,
+    let summary = write_to(&args.output, |first| match &args.paired_output {
+        None => filter.write(&inputs, first),
         Some(path) => {
             let pairs: Vec<_> = inputs.chunks(2).map(|pair| (&pair[0], &pair[1])).collect();
-            let mut second = LazySendOutput::new(path);
-            let summary = filter.write_pairs(&pairs, &mut first, &mut second)?;
-            second.flush()?;
-            summary
+            write_to(path, |second| filter.write_pairs(&pairs, first, second))
         }
-    };
-    first.flush()?;
+    })?;
     args.lookup.report(&summary, started, true)
 }
 
-/// As [`LazyOutput`], for a thread of its own.
-struct LazySendOutput<'a> {
+/// An output that is opened when something is written to it: errors found
+/// before that leave what is there untouched.
+struct LazyOutput<'a> {
     path: &'a Path,
     writer: Option<Box<dyn Write + Send>>,
 }
 
-impl<'a> LazySendOutput<'a> {
+impl<'a> LazyOutput<'a> {
     fn new(path: &'a Path) -> Self {
         Self { path, writer: None }
     }
 
     fn open(&mut self) -> io::Result<&mut Box<dyn Write + Send>> {
         if self.writer.is_none() {
-            self.writer = Some(if is_stdio(self.path) {
-                Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout()))
-            } else {
-                let file = File::create(self.path).map_err(about(self.path))?;
-                Box::new(OutputFile::new(file))
-            });
+            self.writer = Some(output_writer(self.path)?);
         }
         Ok(self.writer.as_mut().expect("it has just been opened"))
     }
 }
 
-impl Write for LazySendOutput<'_> {
+impl Write for LazyOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.open()?.write(bytes)
     }
@@ -941,45 +935,11 @@ impl Write for LazySendOutput<'_> {
     }
 }
 
-/// An output that is opened when something is written to it: errors found
-/// before that leave what is there untouched.
-struct LazyOutput<'a> {
-    path: &'a Path,
-    writer: Option<Box<dyn Write>>,
-}
-
-impl<'a> LazyOutput<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self { path, writer: None }
-    }
-
-    fn open(&mut self) -> io::Result<&mut Box<dyn Write>> {
-        if self.writer.is_none() {
-            self.writer = Some(output_writer(self.path)?);
-        }
-        Ok(self.writer.as_mut().expect("it has just been opened"))
-    }
-}
-
-impl Write for LazyOutput<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.open()?.write(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.open()?.flush()
-    }
-}
-
 fn histogram(args: HistogramArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
-    let info = match open(&args.input)? {
-        Source::File(mut file) => DatabaseInfo::read(&mut file),
-        Source::Stream(reader) => DatabaseInfo::read_through(reader),
-    };
     let Summary {
         filter, histogram, ..
-    } = info.map_err(about(&args.input))?.summary;
+    } = database_info(&args.input)?.summary;
     let rows = CountFilter {
         min_count: args.min_count,
         max_count: args.max_count,
@@ -1000,11 +960,7 @@ fn info(args: InfoArgs) -> io::Result<()> {
     };
     let mut lines: Vec<(&str, String)> = Vec::new();
     if format == Format::Merkat {
-        let info = match open(path)? {
-            Source::File(mut file) => DatabaseInfo::read(&mut file),
-            Source::Stream(reader) => DatabaseInfo::read_through(reader),
-        };
-        let DatabaseInfo { header, summary } = info.map_err(about(path))?;
+        let DatabaseInfo { header, summary } = database_info(path)?;
         let kept = summary.histogram.filtered(summary.filter);
         let unique = kept.rows().first().filter(|&&(count, _)| count == 1);
         let limit = summary.filter.max_count.map_or("-".to_owned(), |most| most.to_string());
@@ -1083,12 +1039,7 @@ fn ops(args: OpsArgs) -> io::Result<()> {
         operation = operation.input(name, database)?;
     }
     let summary = match &args.output {
-        Some(output) => {
-            let mut writer = LazyOutput::new(output);
-            let summary = operation.write_binary(&mut writer)?;
-            writer.flush()?;
-            summary
-        }
+        Some(output) => write_to(output, |writer| operation.write_binary(writer))?,
         None => operation.summary()?,
     };
     if let Some(path) = &args.histogram {
@@ -1167,11 +1118,7 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
         matrix = matrix.sample(name, database)?;
     }
     match format {
-        MatrixFormat::Tsv => {
-            let mut writer = LazyOutput::new(&args.output);
-            matrix.write_tsv(&mut writer)?;
-            writer.flush()
-        }
+        MatrixFormat::Tsv => write_to(&args.output, |writer| matrix.write_tsv(writer)).map(drop),
         MatrixFormat::Npy => {
             // Written from start to end, then the header again, which has
             // the number of rows.
@@ -1253,7 +1200,8 @@ fn write_histogram(
     writer.flush()
 }
 
-/// The inputs, with those of the lists among them.
+/// The inputs, with those of the lists among them; stdin may be one of them
+/// only once.
 fn expand_lists(inputs: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for input in inputs {
@@ -1274,14 +1222,14 @@ fn expand_lists(inputs: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
             }
         }
     }
+    if files.iter().filter(|path| is_stdio(path)).count() > 1 {
+        return Err(io::Error::other("stdin ('-') may only be specified once"));
+    }
     Ok(files)
 }
 
 fn count(mut args: CountArgs) -> io::Result<()> {
     args.inputs = expand_lists(std::mem::take(&mut args.inputs))?;
-    if args.inputs.iter().filter(|path| is_stdio(path)).count() > 1 {
-        return Err(io::Error::other("stdin ('-') may only be specified once"));
-    }
     if args.sorted && args.format != OutputFormat::Tsv {
         return Err(io::Error::other(match args.format {
             OutputFormat::Kmc => "KMC databases are sorted: leave out --sorted",
@@ -1410,16 +1358,11 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
         (Some(output), OutputFormat::Kmc) => {
             write_kmc(output, |prefixes, suffixes| bins.write_kmc(prefixes, suffixes))?
         }
-        (Some(output), format) => {
-            let mut writer = output_writer(output)?;
-            let summary = match format {
-                OutputFormat::Tsv => bins.write_tsv(&mut writer)?,
-                OutputFormat::Binary => bins.write_binary(&mut writer)?,
-                _ => bins.write_kff(&mut writer)?,
-            };
-            writer.flush()?;
-            summary
-        }
+        (Some(output), format) => write_to(output, |writer| match format {
+            OutputFormat::Tsv => bins.write_tsv(writer),
+            OutputFormat::Binary => bins.write_binary(writer),
+            _ => bins.write_kff(writer),
+        })?,
     };
     let counting = started.elapsed() - splitting;
     Ok(Counted {
@@ -1452,17 +1395,12 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
             let convert = convert(counter);
             write_kmc(output, |prefixes, suffixes| convert.write_kmc(prefixes, suffixes))?
         }
-        Some(output) => {
-            let mut writer = output_writer(output)?;
-            let summary = match (args.format, args.sorted) {
-                (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, &mut writer)?,
-                (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, &mut writer)?,
-                (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, &mut writer)?,
-                _ => convert(counter).write_kff(&mut writer)?,
-            };
-            writer.flush()?;
-            summary
-        }
+        Some(output) => write_to(output, |writer| match (args.format, args.sorted) {
+            (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, writer),
+            (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, writer),
+            (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, writer),
+            _ => convert(counter).write_kff(writer),
+        })?,
     };
     Ok(Counted {
         input,

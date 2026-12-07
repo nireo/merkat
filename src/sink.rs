@@ -103,11 +103,28 @@ unsafe fn push_suffix(at: *mut u8, count: u64) -> usize {
     }
 }
 
+/// `\tCOUNT\n` at the end of `buffer`.
+fn format_count(mut count: u64, buffer: &mut [u8; MAX_SUFFIX]) -> &[u8] {
+    buffer[21] = b'\n';
+    let mut start = 21;
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (count % 10) as u8;
+        count /= 10;
+        if count == 0 {
+            break;
+        }
+    }
+    start -= 1;
+    buffer[start] = b'\t';
+    &buffer[start..]
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn push_long_suffix(at: *mut u8, count: u64) -> usize {
     let mut suffix = [0; MAX_SUFFIX];
-    let suffix = crate::format_count(count, &mut suffix);
+    let suffix = format_count(count, &mut suffix);
     // SAFETY: guaranteed by the caller.
     unsafe { std::ptr::copy_nonoverlapping(suffix.as_ptr(), at, suffix.len()) };
     suffix.len()
