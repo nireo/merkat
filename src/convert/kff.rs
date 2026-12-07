@@ -481,9 +481,7 @@ pub(super) fn write(convert: &Convert, writer: &mut dyn Write) -> io::Result<Sum
             false => merge_records(records, width),
         };
         let records = &records[..kept * width];
-        let mut tally = tallies.take();
-        records.chunks_exact(width).for_each(|record| tally.add(record[n], 1));
-        tallies.put(tally);
+        tallies.with(|tally| records.chunks_exact(width).for_each(|record| tally.add(record[n], 1)));
         sections.push(records, output.buffer());
         output.added()
     })?;

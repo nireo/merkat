@@ -279,10 +279,7 @@ impl Convert {
         }
         let tallies = Tallies::default();
         sorter.write(self.threads, writer, |entries, output| {
-            let mut tally = tallies.take();
-            let result = encode(&mut Kept::new(entries, &mut tally, self.filter), output);
-            tallies.put(tally);
-            result
+            tallies.with(|tally| encode(&mut Kept::new(entries, tally, self.filter), output))
         })?;
         Ok(Summary::of(tallies.finish(), self.filter))
     }
@@ -316,11 +313,9 @@ impl Convert {
         }
         let tallies = Tallies::default();
         sorter.write(self.threads, writer, |bucket, records, output| {
-            let mut tally = tallies.take();
-            for record in records.chunks_exact(width) {
-                tally.add(record[width - 1], 1);
-            }
-            tallies.put(tally);
+            tallies.with(|tally| {
+                records.chunks_exact(width).for_each(|record| tally.add(record[width - 1], 1));
+            });
             let kept = keep_records(records, width, self.filter);
             encode(bucket, &records[..kept * width], output)
         })?;

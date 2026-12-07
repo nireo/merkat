@@ -609,9 +609,9 @@ impl Counter {
                 },
             ),
             Counts::Wide(counts) if header.keys() == Keys::Whole => {
-                let mut tally = tallies.take();
-                let keys = dispatch_wide!(counts, c => hashed_wide_keys(c, self.k, filter, &mut tally));
-                tallies.put(tally);
+                let keys = tallies.with(|tally| {
+                    dispatch_wide!(counts, c => hashed_wide_keys(c, self.k, filter, tally))
+                });
                 self.write_bins(header, 1, &mut writer, &tallies, |bin, sections, _, output| {
                     write_whole(&keys, bin, &header, sections, output)
                 })
@@ -623,9 +623,7 @@ impl Counter {
                 })
             }),
             Counts::Bytes(counts) => {
-                let mut tally = tallies.take();
-                let keys = hashed_keys(counts, filter, &mut tally);
-                tallies.put(tally);
+                let keys = tallies.with(|tally| hashed_keys(counts, filter, tally));
                 self.write_bins(header, 1, &mut writer, &tallies, |bin, sections, _, output| {
                     write_whole(&keys, bin, &header, sections, output)
                 })
@@ -654,9 +652,7 @@ impl Counter {
                 ..Group::of_bin(&header, bin as u32)
             };
             let mut sections = SectionWriter::new(group, None);
-            let mut tally = tallies.take();
-            encode(Bin { bin, bins }, &mut sections, &mut tally, output)?;
-            tallies.put(tally);
+            tallies.with(|tally| encode(Bin { bin, bins }, &mut sections, tally, output))?;
             sections.finish(output).map(drop)
         })
     }

@@ -192,6 +192,14 @@ impl Tallies {
         self.lock().push(tally);
     }
 
+    /// Take a tally for `work` to add to, and put it back.
+    pub(crate) fn with<T>(&self, work: impl FnOnce(&mut Tally) -> T) -> T {
+        let mut tally = self.take();
+        let result = work(&mut tally);
+        self.put(tally);
+        result
+    }
+
     /// All of them together.
     pub(crate) fn finish(&self) -> Histogram {
         let mut all = Tally::default();

@@ -7,12 +7,12 @@ use std::sync::Mutex;
 
 use super::DiskCounts;
 use crate::convert::{KffFile, KmcWriter, Sections};
-use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWriter, Summary};
+use crate::database::{DatabaseWriter, SectionWriter, Summary};
 use crate::histogram::{Histogram, Tallies};
 use crate::sink::{Output, push_word_rows, push_words_row};
 use crate::sortcount::{LongUpdates, Shape};
 use crate::sorted::{self, LongBatch, LongSorter};
-use crate::superkmer::{BINS, MAX_K};
+use crate::superkmer::MAX_K;
 use crate::table::Load;
 use crate::table_wide::{HighKey, LayoutWide, PackedCountsWide, WideSlots, mix_lo};
 use crate::{CountFilter, Error, PACKED_PARTITION_BITS, WideCounts};
@@ -76,13 +76,12 @@ fn count<const N: usize, const W: usize, const R: usize, S>(
     let (filter, tallies) = (counts.filter, Tallies::default());
     counts.count::<LongUpdates<N, W, R>>(writer, reserved, |_, updates, output| {
         let shape = updates.shape();
-        let mut tally = tallies.take();
         let mut state = start();
-        let drained = updates.drain(filter, Some(&mut tally), |keys, counts| {
-            visit(&mut state, shape, keys, counts, output)
-        });
-        tallies.put(tally);
-        drained?;
+        tallies.with(|tally| {
+            updates.drain(filter, Some(tally), |keys, counts| {
+                visit(&mut state, shape, keys, counts, output)
+            })
+        })?;
         end(state, output)
     })?;
     Ok(tallies.finish())
@@ -93,10 +92,7 @@ fn histogram_of<const N: usize, const W: usize, const R: usize>(
 ) -> io::Result<Histogram> {
     let tallies = Tallies::default();
     counts.count::<LongUpdates<N, W, R>>(&mut io::sink(), 0, |_, updates, _| {
-        let mut tally = tallies.take();
-        updates.tally(&mut tally)?;
-        tallies.put(tally);
-        Ok(())
+        tallies.with(|tally| updates.tally(tally))
     })?;
     Ok(tallies.finish())
 }
@@ -125,26 +121,11 @@ fn binary<const N: usize, const W: usize, const R: usize>(
     counts: DiskCounts,
     writer: &mut dyn Write,
 ) -> io::Result<Summary> {
-    let filter = counts.filter;
-    let header = DatabaseHeader {
-        k: counts.k,
-        strand: counts.strand,
-        binning: Binning::Minimizer,
-        bins: BINS as u32,
-    };
+    let (filter, header) = (counts.filter, counts.database_header());
     let mut writer = DatabaseWriter::new(writer, header)?;
     let tallies = Tallies::default();
     counts.count::<LongUpdates<N, W, R>>(&mut writer, 0, |bin, updates, output| {
-        let (pass, passes) = updates.pass();
-        let parts = u16::try_from(pass).ok().zip(u16::try_from(passes).ok());
-        let (pass, passes) =
-            parts.ok_or_else(|| io::Error::other("too little memory for a database"))?;
-        let group = Group {
-            pass,
-            passes,
-            added_bits: updates.group_bits(),
-            ..Group::of_bin(&header, bin as u32)
-        };
+        let group = super::pass_group(&header, bin, updates.pass(), updates.group_bits())?;
         let shape = updates.shape();
         let (mut values, mut extra) = (Vec::new(), Vec::new());
         let mut add = |sections: &mut SectionWriter, keys: &[[u64; W]], counts: &[u64]| {

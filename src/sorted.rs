@@ -811,11 +811,9 @@ impl Counter {
                 })?;
             }
             Counts::Bytes(counts) => {
-                let mut tally = tallies.take();
                 let mut entries: Vec<(Vec<u8>, u64)> =
                     counts.maps.into_iter().flatten().collect();
-                entries.iter().for_each(|&(_, count)| tally.add(count, 1));
-                tallies.put(tally);
+                tallies.with(|tally| entries.iter().for_each(|&(_, count)| tally.add(count, 1)));
                 entries.retain(|&(_, count)| filter.matches(count));
                 entries.sort_unstable();
                 write_ordered(1, 1, writer, |_, output| {

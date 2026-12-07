@@ -987,10 +987,7 @@ impl DiskCounts {
         }
         let tallies = Tallies::default();
         self.count::<Updates>(&mut io::sink(), 0, |_, updates, _| {
-            let mut tally = tallies.take();
-            updates.tally(&mut tally)?;
-            tallies.put(tally);
-            Ok(())
+            tallies.with(|tally| updates.tally(tally))
         })?;
         Ok(tallies.finish())
     }
@@ -1008,12 +1005,11 @@ impl DiskCounts {
         let tallies = Tallies::default();
         self.count::<Updates>(&mut writer, 0, |_, updates, output| {
             let mixer = updates.mixer();
-            let mut tally = tallies.take();
-            updates.drain(filter, Some(&mut tally), |keys, counts| {
-                push_mixed_rows(keys, counts, k, mixer, output)
-            })?;
-            tallies.put(tally);
-            Ok(())
+            tallies.with(|tally| {
+                updates.drain(filter, Some(tally), |keys, counts| {
+                    push_mixed_rows(keys, counts, k, mixer, output)
+                })
+            })
         })?;
         Ok(Summary::of(tallies.finish(), filter))
     }
@@ -1031,26 +1027,11 @@ impl DiskCounts {
         if self.k > 32 {
             return long::write_binary(self, &mut writer);
         }
-        let filter = self.filter;
-        let header = DatabaseHeader {
-            k: self.k,
-            strand: self.strand,
-            binning: Binning::Minimizer,
-            bins: BINS as u32,
-        };
+        let (filter, header) = (self.filter, self.database_header());
         let mut writer = DatabaseWriter::new(&mut writer, header)?;
         let tallies = Tallies::default();
         self.count::<Updates>(&mut writer, 0, |bin, updates, output| {
-            let (pass, passes) = updates.pass();
-            let parts = u16::try_from(pass).ok().zip(u16::try_from(passes).ok());
-            let (pass, passes) =
-                parts.ok_or_else(|| io::Error::other("too little memory for a database"))?;
-            let group = Group {
-                pass,
-                passes,
-                added_bits: updates.group_bits(),
-                ..Group::of_bin(&header, bin as u32)
-            };
+            let group = pass_group(&header, bin, updates.pass(), updates.group_bits())?;
             let mut tally = tallies.take();
             if filter.is_all() {
                 // Encoding the counts comes by what there is to tally.
@@ -1073,6 +1054,16 @@ impl DiskCounts {
         let summary = Summary::of(tallies.finish(), filter);
         writer.finish(&summary)?;
         Ok(summary)
+    }
+
+    /// The header of a database of what is counted, a bin after another.
+    fn database_header(&self) -> DatabaseHeader {
+        DatabaseHeader {
+            k: self.k,
+            strand: self.strand,
+            binning: Binning::Minimizer,
+            bins: BINS as u32,
+        }
     }
 
     /// Count every bin and write a KMC database, of the first version, to its
@@ -1117,19 +1108,18 @@ impl DiskCounts {
         };
         self.count::<Updates>(&mut file, 0, |_, updates, output| {
             let mixer = updates.mixer();
-            let mut tally = tallies.take();
             let mut records = Vec::with_capacity(2 * SECTION);
-            let drained = updates.drain(filter, Some(&mut tally), |keys, counts| {
-                for (&key, &count) in keys.iter().zip(counts) {
-                    records.extend_from_slice(&[mixer.unmix(key), count]);
-                    if records.len() == 2 * SECTION {
-                        section(&mut records, output)?;
+            tallies.with(|tally| {
+                updates.drain(filter, Some(tally), |keys, counts| {
+                    for (&key, &count) in keys.iter().zip(counts) {
+                        records.extend_from_slice(&[mixer.unmix(key), count]);
+                        if records.len() == 2 * SECTION {
+                            section(&mut records, output)?;
+                        }
                     }
-                }
-                Ok(())
-            });
-            tallies.put(tally);
-            drained?;
+                    Ok(())
+                })
+            })?;
             match records.is_empty() {
                 true => Ok(()),
                 false => section(&mut records, output),
@@ -1173,14 +1163,14 @@ impl DiskCounts {
         let tallies = Tallies::default();
         self.count::<Updates>(writer, reserved, |_, updates, _| {
             let mixer = updates.mixer();
-            let mut tally = tallies.take();
             let mut batch = sorted::Batch::default();
-            updates.drain(self.filter, Some(&mut tally), |keys, counts| {
-                keys.iter()
-                    .zip(counts)
-                    .try_for_each(|(&key, &count)| sorter.push(&mut batch, mixer.unmix(key), count))
+            tallies.with(|tally| {
+                updates.drain(self.filter, Some(tally), |keys, counts| {
+                    keys.iter()
+                        .zip(counts)
+                        .try_for_each(|(&key, &count)| sorter.push(&mut batch, mixer.unmix(key), count))
+                })
             })?;
-            tallies.put(tally);
             sorter.flush(&mut batch)
         })?;
         sorter.write(self.threads, writer, encode)?;
@@ -1542,6 +1532,25 @@ impl DiskCounts {
             }
         }
     }
+}
+
+/// The group of the sections of a bin of a database that one of `passes`
+/// passes counts, of keys that differ in `added_bits` bits.
+fn pass_group(
+    header: &DatabaseHeader,
+    bin: usize,
+    (pass, passes): (u64, u64),
+    added_bits: u32,
+) -> io::Result<Group> {
+    let parts = u16::try_from(pass).ok().zip(u16::try_from(passes).ok());
+    let (pass, passes) =
+        parts.ok_or_else(|| io::Error::other("too little memory for a database"))?;
+    Ok(Group {
+        pass,
+        passes,
+        added_bits,
+        ..Group::of_bin(header, bin as u32)
+    })
 }
 
 /// Output of the bin at some position in the order, the end of it, or an
