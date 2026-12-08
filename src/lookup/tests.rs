@@ -198,17 +198,17 @@ fn counts_along_a_sequence_are_those_of_its_kmers() {
 
 #[test]
 fn counts_along_many_sequences_are_those_along_each() {
-    // Enough k-mers for several threads, which take sequences apart.
-    let genome = random_sequence(150_000, 41);
+    // Enough k-mers for eight threads, which take sequences apart.
+    let genome = random_sequence(15_000, 41);
     let mut sequences: Vec<Vec<u8>> = Vec::new();
     let mut at = 0;
-    for (index, length) in [0, 1, 30, 31, 32, 33, 150, 7_000, 64, 90_000, 5, 40_000]
+    for (index, length) in [0, 1, 30, 31, 32, 33, 150, 700, 64, 5_000, 5, 3_000]
         .into_iter()
         .cycle()
         .take(60)
         .enumerate()
     {
-        let mut sequence = genome[at % 100_000..][..length.min(50_000)].to_vec();
+        let mut sequence = genome[at % 10_000..][..length].to_vec();
         if index % 4 == 1 && sequence.len() > 40 {
             sequence[index % 40] = b'N';
         }
@@ -222,7 +222,11 @@ fn counts_along_many_sequences_are_those_along_each() {
         for strand in [StrandMode::Canonical, StrandMode::Forward] {
             let mut counter = Counter::new(k, strand).unwrap();
             counter.add_record(&genome).unwrap();
-            counter.add_record(&genome[20_000..60_000]).unwrap();
+            counter.add_record(&genome[2_000..6_000]).unwrap();
+            let expected: Vec<Vec<u64>> = sequences
+                .iter()
+                .map(|sequence| sequence.windows(k).map(|kmer| counter.get(kmer)).collect())
+                .collect();
             let mut bytes = Vec::new();
             counter.write_binary(&mut bytes).unwrap();
             let mut databases = vec![opened(&bytes).unwrap()];
@@ -230,7 +234,7 @@ fn counts_along_many_sequences_are_those_along_each() {
                 let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
                 let mut input = disk.input();
                 input.add_record(&genome).unwrap();
-                input.add_record(&genome[20_000..60_000]).unwrap();
+                input.add_record(&genome[2_000..6_000]).unwrap();
                 input.finish().unwrap();
                 let mut bytes = Vec::new();
                 disk.finish().unwrap().write_binary(&mut bytes).unwrap();
@@ -244,9 +248,7 @@ fn counts_along_many_sequences_are_those_along_each() {
                         .counts_along_many(sequences.iter().map(Vec::as_slice))
                         .unwrap();
                     assert_eq!(many.len(), sequences.len());
-                    for (index, sequence) in sequences.iter().enumerate() {
-                        let expected: Vec<_> =
-                            sequence.windows(k).map(|kmer| counter.get(kmer)).collect();
+                    for (index, expected) in expected.iter().enumerate() {
                         let found = many.get(index).unwrap();
                         assert!(found == expected, "k={k}, threads={threads}, {index}");
                     }

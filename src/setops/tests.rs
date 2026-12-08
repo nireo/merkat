@@ -246,9 +246,9 @@ fn contents(database: &Database) -> Model {
 }
 
 /// What a node makes of the models of the inputs.
-fn evaluate(node: &Node, inputs: &[Model]) -> Model {
+fn evaluate(node: &Node, inputs: &[impl std::borrow::Borrow<Model>]) -> Model {
     let (op, rule, operands) = match node {
-        Node::Input(index) => return inputs[*index].clone(),
+        Node::Input(index) => return inputs[*index].borrow().clone(),
         Node::Apply(op, rule, operands) => (*op, *rule, operands),
     };
     let ordered = |model: Model| model.into_iter().collect::<BTreeMap<_, _>>();
@@ -277,22 +277,40 @@ const EXPRESSIONS: [&str; 15] = [
     "c - (a +[left] b) + a * a",
 ];
 
-/// The result of an expression on databases with these bytes, which is
-/// checked: what it holds, that it is valid, and that its k-mers are found.
-fn check(expression: &str, databases: &[Vec<u8>], threads: usize) -> Vec<u8> {
-    let inputs: Vec<Database> = databases.iter().map(|bytes| opened(bytes).unwrap()).collect();
+/// Databases with these bytes, 'a' and so on, and what each holds.
+fn inputs(databases: &[Vec<u8>]) -> Vec<(Database, Model)> {
+    let opened = databases.iter().map(|bytes| opened(bytes).unwrap());
+    let modelled = opened.map(|database| {
+        let model = contents(&database);
+        (database, model)
+    });
+    modelled.collect()
+}
+
+/// An expression on those databases, with the bytes and the summary of the
+/// database that it writes.
+fn written<'a>(
+    expression: &str,
+    inputs: &'a [(Database, Model)],
+    threads: usize,
+) -> (SetOperation<'a>, Vec<u8>, Summary) {
     let mut operation = SetOperation::parse(expression).unwrap().threads(threads);
-    let names = operation.names().to_vec();
-    for name in &names {
-        let index = (name.as_bytes()[0] - b'a') as usize;
-        operation = operation.input(name, &inputs[index]).unwrap();
+    for name in operation.names().to_vec() {
+        let (database, _) = &inputs[(name.as_bytes()[0] - b'a') as usize];
+        operation = operation.input(&name, database).unwrap();
     }
     let mut bytes = Vec::new();
     let summary = operation.write_binary(&mut bytes).unwrap();
-    let models: Vec<Model> = names
-        .iter()
-        .map(|name| contents(&inputs[(name.as_bytes()[0] - b'a') as usize]))
-        .collect();
+    (operation, bytes, summary)
+}
+
+/// The result of an expression on those databases, which is checked: what it
+/// holds, that it is valid, and that its k-mers are found.
+fn check(expression: &str, inputs: &[(Database, Model)], threads: usize) -> Vec<u8> {
+    let (operation, bytes, summary) = written(expression, inputs, threads);
+    let models = operation.names().iter();
+    let models: Vec<&Model> =
+        models.map(|name| &inputs[(name.as_bytes()[0] - b'a') as usize].1).collect();
     let want = evaluate(&operation.root, &models);
     let result = opened(&bytes).unwrap();
     result.verify().unwrap();
@@ -321,9 +339,10 @@ fn results_agree_with_a_model_for_every_k() {
             let samples: Vec<Vec<Vec<u8>>> = (0..3).map(|seed| sample(seed, 6_000)).collect();
             let by_values: Vec<Vec<u8>> =
                 samples.iter().map(|reads| database_of(reads, k, strand, None)).collect();
+            let values = inputs(&by_values);
             for expression in EXPRESSIONS {
-                let bytes = check(expression, &by_values, 3);
-                assert_eq!(bytes, check(expression, &by_values, 1), "{expression}");
+                let bytes = check(expression, &values, 3);
+                assert_eq!(bytes, written(expression, &values, 1).1, "{expression}");
             }
             // By minimizers, of which some bins were counted in passes, and
             // the two kinds together.
@@ -337,13 +356,14 @@ fn results_agree_with_a_model_for_every_k() {
                 let bins = 0..database.header().bins;
                 assert!(bins.map(|bin| database.passes(bin)).max() > Some(1));
             }
-            let mixed = vec![
+            let mixed = inputs(&[
                 by_minimizers[0].clone(),
                 by_values[1].clone(),
                 by_minimizers[2].clone(),
-            ];
+            ]);
+            let minimizers = inputs(&by_minimizers);
             for expression in EXPRESSIONS {
-                check(expression, &by_minimizers, 2);
+                check(expression, &minimizers, 2);
                 check(expression, &mixed, 2);
             }
         }
@@ -359,7 +379,7 @@ fn inputs_with_more_bins_and_fewer_are_merged() {
         assert!(opened(&large).unwrap().header().bins > 4);
         assert_eq!(opened(&small).unwrap().header().bins, 1);
         let third = database_of(&sample(3, 60_000), k, StrandMode::Canonical, Some(1 << 30));
-        let databases = vec![large, small, third];
+        let databases = inputs(&[large, small, third]);
         for expression in ["a + b", "b * a", "a - b", "b ~ a", "(a + c) * b", "c + a"] {
             check(expression, &databases, 4);
         }
@@ -477,7 +497,7 @@ fn inputs_must_be_named_and_alike() {
     let unknown = SetOperation::parse("a").unwrap().input("b", &a).err().unwrap();
     assert_eq!(unknown.to_string(), "the expression has no 'b'");
     // One input alone is copied.
-    let copied = check("a", &[canonical], 2);
+    let copied = check("a", &inputs(&[canonical]), 2);
     assert_eq!(contents(&opened(&copied).unwrap()), contents(&a));
 }
 

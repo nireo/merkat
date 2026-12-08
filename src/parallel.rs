@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use crate::disk::{BinBuffers, Bins};
 use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
 
-const BATCH_BASES: usize = 1024 * 1024;
-const INITIAL_BATCH_BASES: usize = 64 * 1024;
+/// Bases of a batch, once there have been a few: the first ones are smaller.
+/// Tests have smaller batches, so that many take less input.
+const BATCH_BASES: usize = if cfg!(test) { 64 * 1024 } else { 1024 * 1024 };
+const INITIAL_BATCH_BASES: usize = BATCH_BASES / 16;
 const BYTE_UPDATE_BYTES: usize = 256 * 1024;
 /// What a thread that decompresses has in memory, with the chunks that wait
 /// for it or for the reader (see `crate::pargz`).
@@ -730,7 +732,7 @@ mod tests {
                     scope.spawn(|| {
                         // The first record is implicit; empty fragments preserve it.
                         let mut offset = 0;
-                        for size in [1, 17, 65_536, BATCH_BASES + 31].into_iter().cycle() {
+                        for size in [1, 17, INITIAL_BATCH_BASES, BATCH_BASES + 31].into_iter().cycle() {
                             let end = (offset + size).min(long.len());
                             first.add_sequence(&long[offset..end]).unwrap();
                             first.add_sequence(b"").unwrap();

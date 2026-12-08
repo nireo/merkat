@@ -36,11 +36,12 @@ use crate::{DNA_BASES, StrandMode};
 const AHEAD: usize = 32;
 /// Bytes read at a time where everything is.
 const READ_BUFFER: usize = 1 << 20;
-/// Lookups that a thread is worth starting for.
-const THREAD_LOOKUPS: usize = 16 * 1024;
+/// Lookups that a thread is worth starting for. Tests have fewer, here and
+/// below, so that they need not look up as much to be on many threads.
+const THREAD_LOOKUPS: usize = if cfg!(test) { 1024 } else { 16 * 1024 };
 /// K-mers along sequences that a thread is worth starting for, to find their
 /// keys.
-const THREAD_KMERS: usize = 64 * 1024;
+const THREAD_KMERS: usize = if cfg!(test) { 4 * 1024 } else { 64 * 1024 };
 /// The bin of a k-mer along a sequence that has other bases than A, C, G and
 /// T: one that no database has.
 const NO_BIN: u16 = u16::MAX;
