@@ -8,7 +8,7 @@ use super::{
 };
 use crate::block::{Block, MAX_RECORDS, SLACK};
 use crate::sink::{Output, push_row};
-use crate::table::Mixer;
+use crate::table::{Mixer, PackedCounts};
 use crate::table_wide::{HighKey, PackedCountsWide, unmix_lo};
 use crate::{Counter, Counts, StrandMode, decode_packed32, dispatch_wide};
 
@@ -406,6 +406,60 @@ fn decode_wide(value: u64, extra: &[u8], bases: &mut [u8]) {
     }
 }
 
+/// Insert the entries that are left of a database into `tables`: `key` is the
+/// table of the entry just read and its key there, and `insert` puts entries
+/// into a table, unless the table has one of them.
+///
+/// The entries of a table come one after the other where the database is in
+/// the order of its values, which is that of the tables. They are held until
+/// all are read, so that `insert` can make room for all of them first.
+fn load<R: Read, T, K>(
+    reader: &mut DatabaseReader<R>,
+    tables: &mut T,
+    key: impl Fn(&DatabaseReader<R>, &T) -> (usize, K),
+    insert: impl Fn(&mut T, usize, &[(K, u64)]) -> Result<bool, crate::Error>,
+) -> io::Result<()> {
+    let (mut table, mut held) = (0, Vec::new());
+    loop {
+        let count = reader.next_entry()?.map(|(_, count)| count);
+        let next = count.map(|count| (key(reader, tables), count));
+        if next.as_ref().is_none_or(|((to, _), _)| *to != table) {
+            if !insert(tables, table, &held).map_err(io::Error::other)? {
+                return Err(invalid("duplicate key in database"));
+            }
+            held.clear();
+        }
+        let Some(((to, key), count)) = next else {
+            return Ok(());
+        };
+        table = to;
+        held.push((key, count));
+    }
+}
+
+/// The table of the current entry of a database of k from 33 to 256, and its
+/// key there.
+fn wide_key<R: Read, H: HighKey>(
+    reader: &DatabaseReader<R>,
+    tables: &PackedCountsWide<H>,
+) -> (usize, (u64, H)) {
+    let (hi, lo) = if reader.sections.header.keys() == Keys::Whole {
+        // The bytes of the key are those of its words, the lowest first.
+        let mut words = [0; 8];
+        for (word, bytes) in words.iter_mut().zip(reader.extra().chunks(8)) {
+            let mut le = [0; 8];
+            le[..bytes.len()].copy_from_slice(bytes);
+            *word = u64::from_le_bytes(le);
+        }
+        H::of_words(&words)
+    } else {
+        let hi = H::from_extra(reader.extra());
+        (hi, unmix_lo(hi, reader.values[reader.position]))
+    };
+    let (table, l_rem) = tables.route(hi, lo);
+    (table, (l_rem, hi))
+}
+
 impl Counter {
     /// Load a database into RAM, validating records and rejecting duplicate keys.
     /// The declared entry count is never used for an upfront table allocation.
@@ -422,46 +476,22 @@ impl Counter {
         let mut reader = DatabaseReader::with_sections(sections);
         let header = reader.header();
         let mut counter = Self::new(header.k, header.strand).map_err(io::Error::other)?;
-        while let Some((key, count)) = reader.next_entry()? {
-            let inserted = match &mut counter.counts {
-                Counts::Packed(counts) => counts.insert_new(reader.packed_key(), count),
-                Counts::Wide(counts) if header.keys() == Keys::Whole => {
-                    fn insert_whole<H: HighKey>(
-                        counts: &mut PackedCountsWide<H>,
-                        key: &[u8],
-                        count: u64,
-                    ) -> Result<bool, crate::Error> {
-                        // The bytes of the key are those of its words, the
-                        // lowest first.
-                        let mut words = [0; 8];
-                        for (word, bytes) in words.iter_mut().zip(key.chunks(8)) {
-                            let mut le = [0; 8];
-                            le[..bytes.len()].copy_from_slice(bytes);
-                            *word = u64::from_le_bytes(le);
-                        }
-                        let (hi, lo) = H::of_words(&words);
-                        counts.insert_new(hi, lo, count)
+        match &mut counter.counts {
+            Counts::Packed(counts) => {
+                let key = |reader: &DatabaseReader<R>, counts: &PackedCounts| {
+                    counts.route(reader.packed_key())
+                };
+                load(&mut reader, counts, key, PackedCounts::insert_table)?;
+            }
+            Counts::Wide(counts) => {
+                dispatch_wide!(counts, c => load(&mut reader, c, wide_key, PackedCountsWide::insert_table))?;
+            }
+            Counts::Bytes(counts) => {
+                while let Some((key, count)) = reader.next_entry()? {
+                    if !counts.insert_new(key, count).map_err(io::Error::other)? {
+                        return Err(invalid("duplicate key in database"));
                     }
-                    let key = reader.extra();
-                    dispatch_wide!(counts, c => insert_whole(c, key, count))
                 }
-                Counts::Wide(counts) => {
-                    fn insert_wide<H: HighKey>(
-                        counts: &mut PackedCountsWide<H>,
-                        value: u64,
-                        extra: &[u8],
-                        count: u64,
-                    ) -> Result<bool, crate::Error> {
-                        let hi = H::from_extra(extra);
-                        counts.insert_new(hi, unmix_lo(hi, value), count)
-                    }
-                    let (value, extra) = (reader.values[reader.position], reader.extra());
-                    dispatch_wide!(counts, c => insert_wide(c, value, extra, count))
-                }
-                Counts::Bytes(counts) => counts.insert_new(key, count),
-            };
-            if !inserted.map_err(io::Error::other)? {
-                return Err(invalid("duplicate key in database"));
             }
         }
         counter.output_threads = threads;

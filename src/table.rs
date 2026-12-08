@@ -1233,10 +1233,39 @@ impl PackedCounts {
         self.tables[partition].add(remainder, delta, Overflow::Reject)
     }
 
-    /// Insert `key` unless present; returns whether it was inserted.
-    pub(crate) fn insert_new(&mut self, key: u64, count: u64) -> Result<bool, Error> {
-        let (partition, remainder) = self.route(key);
-        self.tables[partition].insert_new(remainder, count)
+    /// Insert keys that a table does not have, given as their remainders
+    /// there: whether it had none of them.
+    ///
+    /// A table that holds no more than it is given is first made large
+    /// enough for all of them. Keys in ascending order, as a database in the
+    /// order of its values has them, are slow to insert into a table that
+    /// grows meanwhile: while it is small they all belong at its start, and
+    /// each is put after all the others.
+    ///
+    /// A table that holds more grows as it does otherwise, rather than for
+    /// every few keys. Those are all over it, as in a database in the order
+    /// of minimizers, so where each goes is fetched ahead.
+    pub(crate) fn insert_table(
+        &mut self,
+        partition: usize,
+        entries: &[(u64, u64)],
+    ) -> Result<bool, Error> {
+        let table = &mut self.tables[partition];
+        let scattered = entries.len() < table.len();
+        if !scattered {
+            table.try_reserve(entries.len())?;
+        }
+        for batch in entries.chunks(32) {
+            if scattered {
+                batch.iter().for_each(|&(remainder, _)| table.prefetch(remainder));
+            }
+            for &(remainder, count) in batch {
+                if !table.insert_new(remainder, count)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// One partition's `(mixed key, count)` pairs in ascending order of the
@@ -1659,7 +1688,8 @@ mod tests {
         let mut entries = counts.entries().collect::<Vec<_>>();
         entries.sort_unstable();
         assert_eq!(entries, [(5, u64::MAX), (9, 1)]);
-        assert!(!counts.insert_new(5, 1).unwrap());
-        assert!(counts.insert_new(6, 1).unwrap());
+        let ((held, five), (new, six)) = (counts.route(5), counts.route(6));
+        assert!(!counts.insert_table(held, &[(five, 1)]).unwrap());
+        assert!(counts.insert_table(new, &[(six, 1)]).unwrap());
     }
 }

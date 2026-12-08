@@ -938,9 +938,31 @@ impl<H: HighKey> PackedCountsWide<H> {
         self.tables[partition].add(l_rem, hi, delta, Overflow::Reject)
     }
 
-    pub(crate) fn insert_new(&mut self, hi: H, lo: u64, count: u64) -> Result<bool, Error> {
-        let (partition, l_rem) = self.route(hi, lo);
-        self.tables[partition].insert_new(l_rem, hi, count)
+    /// Insert keys that a table does not have, given as they are stored
+    /// there: whether it had none of them. Room is made for all of them
+    /// first, unless the table holds more than them: then where they go is
+    /// fetched ahead. See [`crate::table::PackedCounts::insert_table`].
+    pub(crate) fn insert_table(
+        &mut self,
+        partition: usize,
+        entries: &[((u64, H), u64)],
+    ) -> Result<bool, Error> {
+        let table = &mut self.tables[partition];
+        let scattered = entries.len() < table.len();
+        if !scattered {
+            table.try_reserve(entries.len())?;
+        }
+        for batch in entries.chunks(32) {
+            if scattered {
+                batch.iter().for_each(|&((l_rem, _), _)| table.prefetch(l_rem));
+            }
+            for &((l_rem, hi), count) in batch {
+                if !table.insert_new(l_rem, hi, count)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn entries(&self) -> impl Iterator<Item = ((H, u64), u64)> + '_ {
