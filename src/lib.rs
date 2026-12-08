@@ -756,22 +756,19 @@ fn visit_words_record<const T: usize, const CANONICAL: bool>(
             continue;
         }
         // A=0, C=1, G=2, T=3 makes numeric and lexicographic order agree.
-        // Which strand is smaller is as good as random, so the smaller is
+        // Which strand is smaller is as good as random, so it is found and
         // chosen without a branch: the highest words that differ decide.
-        let mut words = forward;
+        let mut smaller = false;
         if CANONICAL {
-            let mut smaller = false;
             for word in 0..T {
-                if reverse[word] != forward[word] {
-                    smaller = reverse[word] < forward[word];
-                }
-            }
-            let chosen = u64::from(smaller).wrapping_neg();
-            for word in 0..T {
-                words[word] ^= (forward[word] ^ reverse[word]) & chosen;
+                smaller = std::hint::select_unpredictable(
+                    reverse[word] == forward[word],
+                    smaller,
+                    reverse[word] < forward[word],
+                );
             }
         }
-        emit(&words)?;
+        emit(std::hint::select_unpredictable(smaller, &reverse, &forward))?;
     }
     Ok(())
 }
