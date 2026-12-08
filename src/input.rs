@@ -440,13 +440,14 @@ fn count_small_file(file: &mut File, counting: &mut Stream<'_, '_>) -> io::Resul
     result
 }
 
-fn count_reader<R: Read + Send + 'static>(
+/// Whether a stream is gzip, and the stream. Its bytes say that rather than
+/// the extension of a name, including for stdin.
+fn sniff_gzip<R: Read + Send + 'static>(
     mut reader: R,
-    counting: &mut Stream<'_, '_>,
-) -> io::Result<()> {
-    // Inspect bytes rather than extensions, including for stdin. Loop to
-    // handle readers which return only one byte per read. Reading the magic
-    // directly (not through a second buffer) avoids copying all input twice.
+) -> io::Result<(bool, impl Read + Send + 'static)> {
+    // Loop to handle readers which return only one byte per read. Reading
+    // the magic directly (not through a second buffer) avoids copying all
+    // input twice.
     let mut magic = [0; 2];
     let mut size = 0;
     while size < magic.len() {
@@ -457,8 +458,16 @@ fn count_reader<R: Read + Send + 'static>(
             Err(error) => return Err(error),
         }
     }
-    let reader = io::Cursor::new(magic).take(size as u64).chain(reader);
-    if size == 2 && magic == [0x1f, 0x8b] {
+    let gzip = size == 2 && magic == [0x1f, 0x8b];
+    Ok((gzip, io::Cursor::new(magic).take(size as u64).chain(reader)))
+}
+
+fn count_reader<R: Read + Send + 'static>(
+    reader: R,
+    counting: &mut Stream<'_, '_>,
+) -> io::Result<()> {
+    let (gzip, reader) = sniff_gzip(reader)?;
+    if gzip {
         // The decoder buffers its own input.
         decompress_concurrently(gzip::GzDecoder::new(reader), |decoded| {
             count(decoded, counting)
@@ -570,19 +579,9 @@ pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRea
 }
 
 /// The decoded bytes of a stream, as [`decoded`] has them.
-fn decoded_stream<R: Read + Send + 'static>(mut reader: R) -> io::Result<Box<dyn BufRead + Send>> {
-    let mut magic = [0; 2];
-    let mut size = 0;
-    while size < magic.len() {
-        match reader.read(&mut magic[size..]) {
-            Ok(0) => break,
-            Ok(n) => size += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let reader = io::Cursor::new(magic).take(size as u64).chain(reader);
-    if size < 2 || magic != [0x1f, 0x8b] {
+fn decoded_stream<R: Read + Send + 'static>(reader: R) -> io::Result<Box<dyn BufRead + Send>> {
+    let (gzip, reader) = sniff_gzip(reader)?;
+    if !gzip {
         return Ok(Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)));
     }
     let (sender, receiver) = crossbeam_channel::bounded(4);

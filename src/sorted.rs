@@ -427,6 +427,17 @@ impl Sorter {
                 };
                 let taken = std::mem::take(&mut *self.buckets[bucket].lock().map_err(poisoned)?);
                 let len = taken.records as usize;
+                let sort = |words: &mut [u64], scratch: &mut [u64]| {
+                    let large = self.fill_and_sort(taken, words, scratch)?;
+                    let entries = Sorted {
+                        words: words.iter(),
+                        large: large.iter(),
+                        base: (bucket as u64) << self.low_bits,
+                        count_bits: self.count_bits,
+                        marker: self.marker(),
+                    };
+                    encode(entries, output)
+                };
                 if self.spill.is_some() {
                     // Back disk-sort buffers with `Buckets` so large buckets
                     // are unmapped as soon as they finish, before `_admitted`
@@ -437,15 +448,7 @@ impl Sorter {
                     } else {
                         Buckets::new()
                     };
-                    let large = self.fill_and_sort(taken, &mut words, &mut scratch)?;
-                    let entries = Sorted {
-                        words: words.iter(),
-                        large: large.iter(),
-                        base: (bucket as u64) << self.low_bits,
-                        count_bits: self.count_bits,
-                        marker: self.marker(),
-                    };
-                    encode(entries, output)
+                    sort(&mut words, &mut scratch)
                 } else {
                     let (mut words, mut scratch) = self
                         .spare
@@ -457,15 +460,7 @@ impl Sorter {
                     if len >= RADIX_VALUES {
                         scratch.resize(len, 0);
                     }
-                    let large = self.fill_and_sort(taken, &mut words, &mut scratch)?;
-                    let entries = Sorted {
-                        words: words.iter(),
-                        large: large.iter(),
-                        base: (bucket as u64) << self.low_bits,
-                        count_bits: self.count_bits,
-                        marker: self.marker(),
-                    };
-                    let result = encode(entries, output);
+                    let result = sort(&mut words, &mut scratch);
                     self.spare.lock().map_err(poisoned)?.push((words, scratch));
                     result
                 }
