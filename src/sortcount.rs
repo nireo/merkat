@@ -155,7 +155,7 @@ struct GroupScratch {
 }
 
 impl BinCounter for Updates {
-    type Merger = Merger;
+    type Record = Entry;
 
     fn new(k: usize, canonical: bool) -> Self {
         Self {
@@ -257,29 +257,21 @@ impl BinCounter for Updates {
         self.added = 0;
     }
 
-    fn merger(bytes: u64, _k: usize) -> Self::Merger {
-        Merger::new(bytes)
-    }
-
-    fn merger_needed(records: u64) -> u64 {
-        Self::Merger::needed(records)
-    }
-
-    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error> {
-        merger.reserve(records)
-    }
-
     #[inline]
-    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()> {
-        merger.add_block(block, self)
+    fn merge_block(&mut self, merger: &mut Merger<Entry>, block: &[u8]) -> io::Result<()> {
+        let k = self.k;
+        for_each_record(block, k, |kmers, words| {
+            let mask = &BASES[kmers + k - 1];
+            let entry = Entry {
+                words: [words[0] & mask[0], words[1] & mask[1], words[2] & mask[2]],
+                copies: COPY | (kmers - 1) as u64,
+            };
+            merger.add(entry, |entry| self.add_merged(entry))
+        })
     }
 
-    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error> {
-        merger.finish(self)
-    }
-
-    fn merging_was_useful(merger: &Self::Merger) -> bool {
-        merger.was_useful()
+    fn finish_merging(&mut self, merger: &mut Merger<Entry>) -> Result<(), Error> {
+        merger.finish(|entry| self.add_merged(entry))
     }
 }
 
@@ -309,6 +301,13 @@ impl Updates {
         } else {
             self.expand::<false, false>(words, kmers, copies)
         }
+    }
+
+    /// Add the k-mers of a merged record.
+    #[inline(always)]
+    fn add_merged(&mut self, entry: &Entry) -> Result<(), Error> {
+        let kmers = (entry.copies & (COPY - 1)) as usize + 1;
+        self.add(entry.words, kmers, entry.copies >> 8)
     }
 
     #[cold]
@@ -470,7 +469,8 @@ impl Updates {
 /// What counts the k-mers of a bin, a pass at a time: [`Updates`] for
 /// k <= 32 and [`LongUpdates`] for longer k, each with its merger of records.
 pub(crate) trait BinCounter: Send + Sized {
-    type Merger: Send;
+    /// A record of its k-mers as a [`Merger`] holds it.
+    type Record: Record;
 
     fn new(k: usize, canonical: bool) -> Self;
     /// Bytes to reserve for a bin of `updates` updates at most.
@@ -482,14 +482,11 @@ pub(crate) trait BinCounter: Send + Sized {
     fn bytes(&self) -> u64;
     fn clear(&mut self);
 
-    /// A merger of records of k-mers of `k` bases within about `bytes`.
-    fn merger(bytes: u64, k: usize) -> Self::Merger;
-    /// Bytes a merger takes for a bin of `records` records.
-    fn merger_needed(records: u64) -> u64;
-    fn reserve_merger(merger: &mut Self::Merger, records: u64) -> Result<(), Error>;
-    fn merge_block(&mut self, merger: &mut Self::Merger, block: &[u8]) -> io::Result<()>;
-    fn finish_merging(&mut self, merger: &mut Self::Merger) -> Result<(), Error>;
-    fn merging_was_useful(merger: &Self::Merger) -> bool;
+    /// Add every record of `block` (see [`RECORD_SLACK`]) to `merger`, and
+    /// the k-mers of those that it has no more room for.
+    fn merge_block(&mut self, merger: &mut Merger<Self::Record>, block: &[u8]) -> io::Result<()>;
+    /// Add the k-mers of all the records that `merger` still holds.
+    fn finish_merging(&mut self, merger: &mut Merger<Self::Record>) -> Result<(), Error>;
 }
 
 fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
@@ -650,19 +647,28 @@ fn insertion_sort(values: &mut [u64]) {
     }
 }
 
-/// A distinct record of a part, or one not yet merged with those before it.
+/// A distinct record of a part of a [`Merger`], or one not yet merged with
+/// those before it: its bases, followed by zeros, and its number of copies
+/// above eight bits for its k-mers less one.
+pub(crate) trait Record: Copy + Send {
+    fn hash(&self) -> u64;
+    /// Whether these are the same record, of however many copies.
+    fn same_record(&self, other: &Self) -> bool;
+    /// Add the copies of `other`, the same record.
+    fn add_copies(&mut self, other: &Self);
+}
+
+/// A [`Record`] of k-mers of at most 32 bases.
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
-struct Entry {
-    /// The bases, followed by zeros.
+pub(crate) struct Entry {
     words: Words,
-    /// The number of copies, above eight bits for the k-mers less one.
     copies: u64,
 }
 
 const COPY: u64 = 1 << 8;
 
-impl Entry {
+impl Record for Entry {
     #[inline(always)]
     fn hash(&self) -> u64 {
         // Folded products of the words, each mixed with a constant.
@@ -681,6 +687,11 @@ impl Entry {
             | (self.words[2] ^ other.words[2]);
         words | ((self.copies ^ other.copies) & (COPY - 1)) == 0
     }
+
+    #[inline(always)]
+    fn add_copies(&mut self, other: &Self) {
+        self.copies += other.copies & !(COPY - 1);
+    }
 }
 
 /// Merges equal records before their k-mers are expanded.
@@ -690,9 +701,9 @@ impl Entry {
 /// one, with the number of copies. A part that stays nearly full is expanded
 /// and starts again empty; copies on either side of that are merely counted
 /// separately.
-pub(crate) struct Merger {
+pub(crate) struct Merger<E> {
     /// Parts of `room` entries each, of which `lengths` are in use.
-    entries: Buckets<Entry>,
+    entries: Buckets<E>,
     room: usize,
     lengths: Vec<u32>,
     part_shift: u32,
@@ -705,7 +716,7 @@ pub(crate) struct Merger {
     distinct: u64,
 }
 
-impl Merger {
+impl<E: Record> Merger<E> {
     /// A merger that takes about `bytes` bytes at most.
     pub(crate) fn new(bytes: u64) -> Self {
         Self {
@@ -714,8 +725,7 @@ impl Merger {
             lengths: Vec::new(),
             part_shift: 0,
             table: Vec::new(),
-            limit: usize::try_from(bytes / std::mem::size_of::<Entry>() as u64)
-                .unwrap_or(usize::MAX),
+            limit: usize::try_from(bytes / std::mem::size_of::<E>() as u64).unwrap_or(usize::MAX),
             added: 0,
             distinct: 0,
         }
@@ -723,8 +733,7 @@ impl Merger {
 
     /// Bytes taken by a bin of `records` records, if there are that many.
     pub(crate) fn needed(records: u64) -> u64 {
-        let entry = std::mem::size_of::<Entry>() as u64;
-        (records + records / 4 + 16 * MAX_PARTS as u64) * entry
+        (records + records / 4 + 16 * MAX_PARTS as u64) * std::mem::size_of::<E>() as u64
     }
 
     /// Prepare for a bin of `records` records.
@@ -750,43 +759,43 @@ impl Merger {
         Ok(())
     }
 
-    /// Add every record of `block` (see [`RECORD_SLACK`]), expanding what
-    /// there is no more room for into `updates`.
-    pub(crate) fn add_block(&mut self, block: &[u8], updates: &mut Updates) -> io::Result<()> {
-        let k = updates.k;
-        for_each_record(block, k, |kmers, words| {
-            let mask = &BASES[kmers + k - 1];
-            let entry = Entry {
-                words: [words[0] & mask[0], words[1] & mask[1], words[2] & mask[2]],
-                copies: COPY | (kmers - 1) as u64,
-            };
-            // With one part the shift is by 64, and the product zero.
-            let part = entry.hash().checked_shr(self.part_shift).unwrap_or(0) as usize;
-            self.added += 1;
-            // SAFETY: there are `2^(64 - part_shift)` parts, each of `room`
-            // entries, and `lengths` holds no more than that.
-            unsafe {
-                let length = self.lengths.get_unchecked_mut(part);
-                *self
-                    .entries
-                    .get_unchecked_mut(part * self.room + *length as usize) = entry;
-                *length += 1;
-                if (*length as usize) < self.room {
-                    return Ok(());
-                }
+    /// Add a record, and give `expand` those that there is no more room for.
+    #[inline(always)]
+    pub(crate) fn add(
+        &mut self,
+        entry: E,
+        expand: impl FnMut(&E) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // With one part the shift is by 64, and the product zero.
+        let part = entry.hash().checked_shr(self.part_shift).unwrap_or(0) as usize;
+        self.added += 1;
+        // SAFETY: there are `2^(64 - part_shift)` parts, each of `room`
+        // entries, and `lengths` holds no more than that.
+        unsafe {
+            let length = self.lengths.get_unchecked_mut(part);
+            *self
+                .entries
+                .get_unchecked_mut(part * self.room + *length as usize) = entry;
+            *length += 1;
+            if (*length as usize) < self.room {
+                return Ok(());
             }
-            self.full(part, updates)
-        })
+        }
+        self.full(part, expand)
     }
 
     /// Merge a part that is full, and expand it if that made little room.
     #[cold]
     #[inline(never)]
-    fn full(&mut self, part: usize, updates: &mut Updates) -> Result<(), Error> {
+    fn full(
+        &mut self,
+        part: usize,
+        expand: impl FnMut(&E) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let distinct = self.merge(part);
         self.lengths[part] = distinct as u32;
         if distinct > self.room / 4 * 3 {
-            self.expand(part, updates)?;
+            self.expand(part, expand)?;
         }
         Ok(())
     }
@@ -813,7 +822,7 @@ impl Merger {
                 }
                 let other = &mut entries[at - 1];
                 if other.same_record(&entry) {
-                    other.copies += entry.copies & !(COPY - 1);
+                    other.add_copies(&entry);
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -822,23 +831,26 @@ impl Merger {
         distinct
     }
 
-    /// Expand the records of a part, merged, and empty it.
-    fn expand(&mut self, part: usize, updates: &mut Updates) -> Result<(), Error> {
+    /// Give `expand` the records of a part, merged, and empty it.
+    fn expand(
+        &mut self,
+        part: usize,
+        expand: impl FnMut(&E) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let start = part * self.room;
         let length = std::mem::take(&mut self.lengths[part]) as usize;
         self.distinct += length as u64;
-        for entry in &self.entries[start..start + length] {
-            let kmers = (entry.copies & (COPY - 1)) as usize + 1;
-            updates.add(entry.words, kmers, entry.copies >> 8)?;
-        }
-        Ok(())
+        self.entries[start..start + length].iter().try_for_each(expand)
     }
 
-    /// Expand all the records still held.
-    pub(crate) fn finish(&mut self, updates: &mut Updates) -> Result<(), Error> {
+    /// Give `expand` all the records still held.
+    pub(crate) fn finish(
+        &mut self,
+        mut expand: impl FnMut(&E) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for part in 0..self.lengths.len() {
             self.lengths[part] = self.merge(part) as u32;
-            self.expand(part, updates)?;
+            self.expand(part, &mut expand)?;
         }
         Ok(())
     }
@@ -972,8 +984,8 @@ mod tests {
                             updates.set_pass(pass, passes);
                             if merge {
                                 merger.reserve(records).unwrap();
-                                merger.add_block(&block, &mut updates).unwrap();
-                                merger.finish(&mut updates).unwrap();
+                                updates.merge_block(&mut merger, &block).unwrap();
+                                updates.finish_merging(&mut merger).unwrap();
                                 assert!(bytes == 0 || merger.was_useful());
                             } else {
                                 updates.add_block(&block).unwrap();

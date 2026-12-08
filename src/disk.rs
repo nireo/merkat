@@ -55,7 +55,7 @@ use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWri
 use crate::histogram::{Histogram, Tallies};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::sink::{Output, push_mixed_rows};
-use crate::sortcount::{BinCounter, RECORD_SLACK, Updates};
+use crate::sortcount::{BinCounter, Merger, RECORD_SLACK, Updates};
 use crate::sorted::{self, Sorter};
 use crate::superkmer::{
     BINS, Cutter, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
@@ -1316,7 +1316,7 @@ impl DiskCounts {
             .max()
             .unwrap_or(0);
         let merger_bytes =
-            (self.memory / 8 / self.threads as u64).min(U::merger_needed(largest).max(1));
+            (self.memory / 8 / self.threads as u64).min(Merger::<U::Record>::needed(largest).max(1));
         let repeats_bytes = merger_bytes * self.threads as u64;
         // Bounded output channel plus one in-flight buffer per worker.
         let output_bytes = (3 * self.threads * crate::OUTPUT_CHUNK) as u64;
@@ -1429,7 +1429,7 @@ impl DiskCounts {
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let canonical = self.strand == StrandMode::Canonical;
-        let mut merger = U::merger(merger_bytes, self.k);
+        let mut merger = Merger::<U::Record>::new(merger_bytes);
         // Bins this thread still counts without merging; see below.
         let mut unmerged = 0;
         // Updates per k-mer of the last bin counted with merging, in 256ths.
@@ -1494,7 +1494,7 @@ impl DiskCounts {
                 updates.reserve(expected).map_err(io::Error::other)?;
                 updates.set_pass(pass, passes);
                 if merging {
-                    U::reserve_merger(&mut merger, bin.records).map_err(io::Error::other)?;
+                    merger.reserve(bin.records).map_err(io::Error::other)?;
                 }
                 let mut read = |block: &[u8]| {
                     if merging {
@@ -1527,7 +1527,7 @@ impl DiskCounts {
             // it until one is tried again.
             if !merging {
                 unmerged -= 1;
-            } else if !U::merging_was_useful(&merger) {
+            } else if !merger.was_useful() {
                 unmerged = UNMERGED;
             }
         }
