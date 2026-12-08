@@ -324,10 +324,22 @@ fn best_first<K: Ord>(
 }
 
 /// The bases of a wide key of `k` of them.
+#[inline(always)]
 fn decode_wide<H: HighKey>(hi: H, lo: u64, k: usize) -> Vec<u8> {
     let mut dna = vec![0; k];
     hi.decode_into(lo, &mut dna);
     dna
+}
+
+/// The wide k-mers of `counts` whose counts `filter` lets through, as their
+/// bases.
+fn decoded_wide<H: HighKey>(
+    counts: &PackedCountsWide<H>,
+    k: usize,
+    filter: CountFilter,
+) -> Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> {
+    let entries = counts.filtered_entries(move |count| filter.matches(count));
+    Box::new(entries.map(move |((hi, lo), count)| (decode_wide(hi, lo, k), count)))
 }
 
 /// The `n` most abundant of the wide k-mers of `counts`. The loop is a function
@@ -550,17 +562,14 @@ impl Counter {
         &self,
         filter: CountFilter,
     ) -> impl Iterator<Item = (Vec<u8>, u64)> + '_ {
-        let matches = move |count| filter.matches(count);
+        let (k, matches) = (self.k, move |count| filter.matches(count));
         let iter: Box<dyn Iterator<Item = (Vec<u8>, u64)> + '_> = match &self.counts {
             Counts::Packed(counts) => Box::new(
                 counts
                     .filtered_entries(matches)
-                    .map(|(key, count)| (decode_packed(key, self.k), count)),
+                    .map(move |(key, count)| (decode_packed(key, k), count)),
             ),
-            Counts::Wide(counts) => dispatch_wide!(counts, c => Box::new(
-                c.filtered_entries(matches)
-                    .map(|((hi, lo), count)| (decode_wide(hi, lo, self.k), count)),
-            )),
+            Counts::Wide(counts) => dispatch_wide!(counts, c => decoded_wide(c, k, filter)),
             Counts::Bytes(counts) => Box::new(
                 counts
                     .maps
