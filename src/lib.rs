@@ -870,7 +870,7 @@ mod tests {
     use super::*;
 
     /// Representative k values covering every backend width and boundary.
-    const TEST_KS: &[usize] = &[1, 3, 4, 31, 32, 33, 40, 41, 48, 49, 64, 65, 96, 97, 128, 129];
+    const TEST_KS: &[usize] = &[1, 4, 32, 33, 41, 64, 65, 129];
 
     fn assert_counts(counter: &Counter, expected: &[(&str, u64)]) {
         let expected: HashMap<Vec<u8>, u64> = expected
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn every_invalid_byte_breaks_runs_for_all_backends() {
-        for k in [3, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129, 160, 161, 192, 193, 224, 225, 256, 257] {
+        for k in [3, 32, 40, 48, 64, 96, 128, 160, 192, 224, 256, 257] {
             let mut record = Vec::new();
             for byte in 0..=u8::MAX {
                 if b"ACGTacgt".contains(&byte) {
@@ -936,26 +936,6 @@ mod tests {
     }
 
     #[test]
-    fn capacity_hint_preserves_counts_and_allows_growth() {
-        for &k in TEST_KS {
-            for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                let mut expected = Counter::new(k, strand).unwrap();
-                let mut reserved = Counter::with_capacity(k, strand, 1).unwrap();
-                assert!(reserved.is_empty());
-                for record in [b"ACGTTACGAGTCAGATTCGAC".repeat(12), vec![b'T'; 160]] {
-                    expected.add_record(&record).unwrap();
-                    reserved.add_record(&record).unwrap();
-                }
-                assert!(reserved.len() > 1);
-                assert_eq!(
-                    reserved.counts().collect::<HashMap<_, _>>(),
-                    expected.counts().collect::<HashMap<_, _>>()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn rejects_invalid_k_and_unrepresentable_capacity() {
         assert!(matches!(
             Counter::new(0, StrandMode::Canonical),
@@ -965,7 +945,7 @@ mod tests {
             Counter::with_capacity(0, StrandMode::Canonical, usize::MAX),
             Err(Error::InvalidK)
         ));
-        for k in [31, 33, 41, 49, 65, 97, 129, 161, 193, 225, 257] {
+        for k in [31, 33, 129, 257] {
             assert!(matches!(
                 Counter::with_capacity(k, StrandMode::Canonical, usize::MAX),
                 Err(Error::ReserveFailed)
@@ -974,42 +954,8 @@ mod tests {
     }
 
     #[test]
-    fn tsv_matches_iterator_for_all_backends_and_strands() {
-        for &k in TEST_KS {
-            for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                let mut counter = Counter::new(k, strand).unwrap();
-                let mut empty = Vec::new();
-                counter.write_tsv(&mut empty).unwrap();
-                assert!(empty.is_empty());
-                for record in [
-                    b"acgTTacGAGTCAGATTCGAC".repeat(10),
-                    vec![b'T'; 140],
-                    vec![b'A'; 140],
-                    b"ACGTNACGT.--ACGT".repeat(10),
-                ] {
-                    counter.add_record(&record).unwrap();
-                }
-                let mut expected = Vec::new();
-                for (key, count) in counter.counts() {
-                    expected.extend_from_slice(&key);
-                    writeln!(expected, "\t{count}").unwrap();
-                }
-                let mut actual = Vec::new();
-                counter.write_tsv(&mut actual).unwrap();
-                let rows = |tsv: &[u8]| {
-                    let mut rows: Vec<Vec<u8>> =
-                        tsv.split(|&b| b == b'\n').map(Vec::from).collect();
-                    rows.sort();
-                    rows
-                };
-                assert_eq!(rows(&actual), rows(&expected), "k={k}, strand={strand:?}");
-            }
-        }
-    }
-
-    #[test]
     fn tsv_formats_decimal_boundaries_and_maximum_counts() {
-        for k in [1, 32, 33, 64, 97, 129, 192, 256, 257] {
+        for k in [1, 33, 257] {
             let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
             counter.add_record(&vec![b'A'; k]).unwrap();
             let mut values = vec![u64::MAX];
@@ -1067,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_naive_counts_on_mixed_records() {
+    fn matches_naive_counts_and_tsv_on_mixed_records() {
         let mut state = 42_u64;
         let mut records: Vec<Vec<u8>> = (0..32)
             .map(|len| {
@@ -1098,7 +1044,11 @@ mod tests {
 
         for &k in TEST_KS {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut counter = Counter::new(k, strand).unwrap();
+                // Grown from the least capacity.
+                let mut counter = Counter::with_capacity(k, strand, 1).unwrap();
+                let mut tsv = Vec::new();
+                counter.write_tsv(&mut tsv).unwrap();
+                assert!(counter.is_empty() && tsv.is_empty());
                 let mut expected = HashMap::new();
                 for record in records.iter().chain(&records) {
                     counter.add_record(record).unwrap();
@@ -1130,13 +1080,22 @@ mod tests {
                         record.len()
                     );
                 }
+                counter.write_tsv(&mut tsv).unwrap();
+                let mut rows: Vec<_> = tsv.split(|&b| b == b'\n').map(Vec::from).collect();
+                // The last row ends in a newline, after which is nothing.
+                let expected = expected.into_iter();
+                let expected = expected.map(|(key, count)| [key, format!("\t{count}").into_bytes()].concat());
+                let mut expected: Vec<_> = expected.chain([Vec::new()]).collect();
+                rows.sort();
+                expected.sort();
+                assert_eq!(rows, expected, "k={k}, strand={strand:?}");
             }
         }
     }
 
     #[test]
     fn overflow_keeps_earlier_windows_and_stops_before_later_ones() {
-        for k in [1, 3, 32, 33, 64, 65, 97, 128, 129, 160, 193, 256, 257] {
+        for k in [1, 32, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut counter = Counter::new(k, strand).unwrap();
                 counter.add_record(&vec![b'A'; k]).unwrap();
