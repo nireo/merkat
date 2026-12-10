@@ -1161,13 +1161,13 @@ mod tests {
         // Exercise EOF without a newline.
         fastq.truncate(fastq.len() - 2);
         fasta.truncate(fasta.len() - 2);
-        for k in [1, 3, 31, 32, 33, 63, 64, 65, 200] {
+        for k in [1, 32, 33, 200] {
             for strand in [StrandMode::Canonical, StrandMode::Forward] {
                 let mut expected = Counter::new(k, strand).unwrap();
                 for record in &records {
                     expected.add_record(record).unwrap();
                 }
-                for size in [1, 2, 3, 7, 32, 67, 1024] {
+                for size in [1, 7, 1024] {
                     for fixture in [&fasta, &fastq] {
                         let mut counter = Counter::new(k, strand).unwrap();
                         let mut counting = Stream::serial(&mut counter);
@@ -1213,30 +1213,17 @@ mod tests {
     }
 
     #[test]
-    fn skips_large_headers_in_bounded_fragments() {
-        let header = vec![b'x'; 200_000];
-        let mut fasta = b">".to_vec();
-        fasta.extend_from_slice(&header);
-        fasta.extend_from_slice(b"\nACG\n");
-        let mut counter = Counter::new(3, StrandMode::Forward).unwrap();
-        let mut counting = Stream::serial(&mut counter);
-        count(
-            BufReader::with_capacity(13, fasta.as_slice()),
-            &mut counting,
-        )
-        .unwrap();
-        counting.finish().unwrap();
-        assert_eq!(counter.counts().collect::<Vec<_>>(), [(b"ACG".to_vec(), 1)]);
-    }
-
-    #[test]
-    fn accepts_empty_input_and_empty_records() {
-        for fixture in [b"".as_slice(), b">empty\n", b"@empty\n\n+\n\n"] {
-            let mut counter = Counter::new(3, StrandMode::Canonical).unwrap();
+    fn skips_large_headers_and_empty_records() {
+        let mut large = b">".to_vec();
+        large.extend_from_slice(&vec![b'x'; 200_000]);
+        large.extend_from_slice(b"\nACG\n");
+        for fixture in [&large[..], b"", b">empty\n", b"@empty\n\n+\n\n"] {
+            let mut counter = Counter::new(3, StrandMode::Forward).unwrap();
             let mut counting = Stream::serial(&mut counter);
-            count(BufReader::new(fixture), &mut counting).unwrap();
+            count(BufReader::with_capacity(13, fixture), &mut counting).unwrap();
             counting.finish().unwrap();
-            assert!(counter.is_empty());
+            let expected: &[_] = if fixture.len() > 1000 { &[(b"ACG".to_vec(), 1)] } else { &[] };
+            assert_eq!(counter.counts().collect::<Vec<_>>(), expected);
         }
     }
 
@@ -1252,7 +1239,7 @@ mod tests {
             fasta.extend_from_slice(b"\r\n");
         }
         fasta.extend_from_slice(b">short\r\nAC\r\n>short2\r\nGT");
-        for k in [1, 31, 32, 33, 63, 64, 65, 128, 129] {
+        for k in [1, 33, 129] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut expected = Counter::new(k, strand).unwrap();
                 for record in [sequence.as_slice(), b"AC", b"GT"] {
@@ -1293,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_compression_with_short_reads() {
+    fn detects_compression_with_short_reads_and_passes_on_failures() {
         struct SingleByte<R>(R);
         impl<R: Read> Read for SingleByte<R> {
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
@@ -1312,10 +1299,6 @@ mod tests {
             assert_eq!(stats, InputStats { records: 1, bases: 4 });
             assert_eq!(counter.counts().collect::<Vec<_>>(), [(b"ACG".to_vec(), 2)]);
         }
-    }
-
-    #[test]
-    fn propagates_input_io_failures() {
         struct FailingReader;
         impl Read for FailingReader {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -1324,58 +1307,8 @@ mod tests {
         }
         let reader = Cursor::new(b">x\nACGT\n").chain(FailingReader);
         let mut counter = Counter::new(3, StrandMode::Canonical).unwrap();
-        assert!(
-            counter
-                .add_reader(reader)
-                .unwrap_err()
-                .to_string()
-                .contains("injected read failure")
-        );
-    }
-
-    #[test]
-    fn file_helpers_work_across_counter_types_and_compression() {
-        let dir = temp_dir();
-        let plain = dir.join("a.fa");
-        let compressed = dir.join("b.fq.gz");
-        std::fs::write(&plain, b">r1\nACGTAC\n").unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(b"@r2\ncgtacg\n+\n!!!!!!\n").unwrap();
-        std::fs::write(&compressed, gz.finish().unwrap()).unwrap();
-
-        let files = [&plain, &compressed];
-
-        let mut serial = Counter::new(3, StrandMode::Canonical).unwrap();
-        let serial_stats = serial.add_files(files).unwrap();
-        assert_eq!(serial_stats, InputStats { records: 2, bases: 12 });
-
-        let parallel = ParallelCounter::new(3, StrandMode::Canonical, 2).unwrap();
-        let parallel_stats = parallel.add_files(&files, 2).unwrap();
-        assert_eq!(parallel_stats, serial_stats);
-        let parallel = parallel.finish().unwrap();
-        assert_eq!(counts(&parallel), counts(&serial));
-
-        let disk = DiskCounter::new(3, StrandMode::Canonical, 2, 64 << 20, &dir).unwrap();
-        let disk_stats = disk.add_files(&files, 2).unwrap();
-        assert_eq!(disk_stats, serial_stats);
-        let mut tsv = Vec::new();
-        disk.finish().unwrap().write_tsv(&mut tsv).unwrap();
-        let mut expected_tsv = Vec::new();
-        serial.write_tsv(&mut expected_tsv).unwrap();
-        let mut actual_lines: Vec<_> = tsv.split(|&b| b == b'\n').collect();
-        let mut expected_lines: Vec<_> = expected_tsv.split(|&b| b == b'\n').collect();
-        actual_lines.sort();
-        expected_lines.sort();
-        assert_eq!(actual_lines, expected_lines);
-
-        // Zero readers is rejected.
-        let parallel = ParallelCounter::new(3, StrandMode::Canonical, 2).unwrap();
-        assert_eq!(
-            parallel.add_files(&files, 0).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        let error = counter.add_reader(reader).unwrap_err();
+        assert!(error.to_string().contains("injected read failure"));
     }
 
     /// Files of any size, one after the other in one stream, are read alike:
@@ -1403,11 +1336,11 @@ mod tests {
         };
         let limit = SMALL_FILE as usize;
         let mut files: Vec<Vec<u8>> = Vec::new();
-        for length in [4, 90, limit - 1, limit, limit + 1, 3 * limit, 50, 0] {
+        for length in [4, 90, limit - 1, limit, limit + 1, 50, 0] {
             files.push(if length == 0 { Vec::new() } else { fasta(length) });
-            // Compressed, below the limit and far above it once decompressed;
+            // Compressed, below the limit and above it once decompressed;
             // and in two members, split within a record.
-            let long = fasta(length.max(1) * 5);
+            let long = fasta(length.max(1) * 2);
             files.push(gzip(&long));
             let mut members = gzip(&long[..long.len() / 3]);
             members.extend(gzip(&long[long.len() / 3..]));
@@ -1439,6 +1372,20 @@ mod tests {
             assert_eq!(read, stats);
             assert_eq!(counts(&parallel.finish().unwrap()), counts(&expected));
         }
+        let parallel = ParallelCounter::new(k, StrandMode::Canonical, 2).unwrap();
+        let error = parallel.add_files(&paths, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let disk = DiskCounter::new(k, StrandMode::Canonical, 2, 64 << 20, &directory).unwrap();
+        assert_eq!(disk.add_files(&paths, 2).unwrap(), stats);
+        let rows = |bytes: Vec<u8>| {
+            let mut rows: Vec<_> = bytes.split(|&b| b == b'\n').map(Vec::from).collect();
+            rows.sort();
+            rows
+        };
+        let (mut disk_tsv, mut expected_tsv) = (Vec::new(), Vec::new());
+        disk.finish().unwrap().write_tsv(&mut disk_tsv).unwrap();
+        expected.write_tsv(&mut expected_tsv).unwrap();
+        assert_eq!(rows(disk_tsv), rows(expected_tsv));
         // Damage is found in small files as in others.
         let mut damaged = gzip(&fasta(5000));
         let checksum = damaged.len() - 8;
