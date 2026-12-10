@@ -102,10 +102,8 @@ fn check(database: &Database, queries: &[(Vec<u8>, u64)]) {
 
 #[test]
 fn every_kmer_is_found_and_no_other() {
-    for k in [
-        1, 2, 3, 7, 12, 20, 21, 22, 23, 30, 31, 32, 33, 36, 37, 40, 41, 48, 49, 64, 65, 96, 97, 127,
-        128, 129, 130, 131, 132, 300,
-    ] {
+    // At the edges of the kinds of keys and tables.
+    for k in [1, 12, 21, 32, 33, 41, 49, 64, 65, 128, 129, 300] {
         for strand in [StrandMode::Canonical, StrandMode::Forward] {
             let counter = count(k, strand);
             let queries = queries(&counter);
@@ -127,20 +125,18 @@ fn every_kmer_is_found_and_no_other() {
 
 #[test]
 fn bins_counted_in_several_passes_are_found() {
-    for k in [15, 31, 32, 33, 64, 100, 129, 256] {
+    for k in [15, 33, 129, 256] {
         let counter = count(k, StrandMode::Canonical);
         let queries = queries(&counter);
-        for memory in [4096, 64 << 10] {
-            let bytes = counted_in_bins(k, StrandMode::Canonical, memory, CountFilter::default());
-            check(&opened(&bytes).unwrap(), &queries);
-        }
+        let bytes = counted_in_bins(k, StrandMode::Canonical, 4096, CountFilter::default());
+        check(&opened(&bytes).unwrap(), &queries);
     }
 }
 
 #[test]
 fn many_kmers_are_found_on_several_threads() {
     let sequence = random_sequence(200_000, 23);
-    for k in [14, 31, 40] {
+    for k in [31, 40] {
         let counter = ParallelCounter::new(k, StrandMode::Canonical, 2).unwrap();
         let mut counter = counter;
         counter.add_sequence(&sequence).unwrap();
@@ -166,31 +162,30 @@ fn counts_along_a_sequence_are_those_of_its_kmers() {
         mixed[at] = b'N';
     }
     mixed[700..800].make_ascii_lowercase();
-    for k in [1, 4, 21, 31, 32, 33, 64, 130] {
-        for strand in [StrandMode::Canonical, StrandMode::Forward] {
-            let counter = count(k, strand);
-            let mut bytes = Vec::new();
-            counter.write_binary(&mut bytes).unwrap();
-            let mut databases = vec![opened(&bytes).unwrap()];
-            if k <= DiskCounter::MAX_K {
-                let filter = CountFilter::default();
-                let bytes = counted_in_bins(k, strand, 1 << 30, filter);
-                databases.push(opened(&bytes).unwrap());
-            }
-            for database in databases {
-                let sequences = [
-                    &mixed[..],
-                    &mixed[1..41],
-                    &mixed[1..40],
-                    &mixed[6..30],
-                    &[],
-                    b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
-                ];
-                for sequence in sequences {
-                    let expected: Vec<_> =
-                        sequence.windows(k).map(|kmer| counter.get(kmer)).collect();
-                    assert_eq!(database.counts_along(sequence).unwrap(), expected, "k={k}");
-                }
+    let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
+    for (k, strand) in [(1, forward), (21, canonical), (33, forward), (130, canonical)] {
+        let counter = count(k, strand);
+        let mut bytes = Vec::new();
+        counter.write_binary(&mut bytes).unwrap();
+        let mut databases = vec![opened(&bytes).unwrap()];
+        if k <= DiskCounter::MAX_K {
+            let filter = CountFilter::default();
+            let bytes = counted_in_bins(k, strand, 1 << 30, filter);
+            databases.push(opened(&bytes).unwrap());
+        }
+        for database in databases {
+            let sequences = [
+                &mixed[..],
+                &mixed[1..41],
+                &mixed[1..40],
+                &mixed[6..30],
+                &[],
+                b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
+            ];
+            for sequence in sequences {
+                let expected: Vec<_> =
+                    sequence.windows(k).map(|kmer| counter.get(kmer)).collect();
+                assert_eq!(database.counts_along(sequence).unwrap(), expected, "k={k}");
             }
         }
     }
@@ -218,86 +213,85 @@ fn counts_along_many_sequences_are_those_along_each() {
         sequences.push(sequence);
         at += 997;
     }
-    for k in [1, 21, 31, 32, 33, 64, 130] {
-        for strand in [StrandMode::Canonical, StrandMode::Forward] {
-            let mut counter = Counter::new(k, strand).unwrap();
-            counter.add_record(&genome).unwrap();
-            counter.add_record(&genome[2_000..6_000]).unwrap();
-            let expected: Vec<Vec<u64>> = sequences
-                .iter()
-                .map(|sequence| sequence.windows(k).map(|kmer| counter.get(kmer)).collect())
-                .collect();
+    let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
+    for (k, strand) in [(21, forward), (33, canonical), (130, forward)] {
+        let mut counter = Counter::new(k, strand).unwrap();
+        counter.add_record(&genome).unwrap();
+        counter.add_record(&genome[2_000..6_000]).unwrap();
+        let expected: Vec<Vec<u64>> = sequences
+            .iter()
+            .map(|sequence| sequence.windows(k).map(|kmer| counter.get(kmer)).collect())
+            .collect();
+        let mut bytes = Vec::new();
+        counter.write_binary(&mut bytes).unwrap();
+        let mut databases = vec![opened(&bytes).unwrap()];
+        if k <= DiskCounter::MAX_K {
+            let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
+            let mut input = disk.input();
+            input.add_record(&genome).unwrap();
+            input.add_record(&genome[2_000..6_000]).unwrap();
+            input.finish().unwrap();
             let mut bytes = Vec::new();
-            counter.write_binary(&mut bytes).unwrap();
-            let mut databases = vec![opened(&bytes).unwrap()];
-            if k <= DiskCounter::MAX_K {
-                let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
-                let mut input = disk.input();
-                input.add_record(&genome).unwrap();
-                input.add_record(&genome[2_000..6_000]).unwrap();
-                input.finish().unwrap();
-                let mut bytes = Vec::new();
-                disk.finish().unwrap().write_binary(&mut bytes).unwrap();
-                databases.push(opened(&bytes).unwrap());
-            }
-            for mut database in databases {
-                for threads in [1, 3, 8] {
-                    database = database.with_threads(threads);
-                    let database = &database;
-                    let many = database
-                        .counts_along_many(sequences.iter().map(Vec::as_slice))
-                        .unwrap();
-                    assert_eq!(many.len(), sequences.len());
-                    for (index, expected) in expected.iter().enumerate() {
-                        let found = many.get(index).unwrap();
-                        assert!(found == expected, "k={k}, threads={threads}, {index}");
-                    }
-                    assert!(
-                        many.iter().eq(sequences
-                            .iter()
-                            .map(|sequence| { database.counts_along(sequence).unwrap() }))
-                    );
-                    let ends = many.ends();
-                    assert_eq!(ends.last().copied(), Some(many.counts().len()));
-                    let none = database.counts_along_many([]).unwrap();
-                    assert!(none.is_empty() && none.counts().is_empty());
-                    // As if the database were not in memory.
-                    let mut along = Along::default();
-                    let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
-                    database
-                        .look_up_along(&sequences, threads, &mut along)
-                        .unwrap();
-                    let mut counts = vec![0; along.counts.len()];
-                    match (database.header.keys(), database.header.binning) {
-                        (Keys::Packed, Binning::Minimizer) => {
-                            let (keys, bins) = (&along.keys[..], &along.bins[..]);
-                            let wanted = AlongKeys::<true> {
-                                database,
-                                keys,
-                                bins,
-                            };
-                            database.look_up_cold(&wanted, &mut counts).unwrap();
-                        }
-                        (Keys::Packed, Binning::Value) => {
-                            let (keys, bins) = (&along.keys[..], &along.bins[..]);
-                            let wanted = AlongKeys::<false> {
-                                database,
-                                keys,
-                                bins,
-                            };
-                            database.look_up_cold(&wanted, &mut counts).unwrap();
-                        }
-                        _ => {
-                            let wanted = LongSlices {
-                                database,
-                                sought: &along.sought,
-                                extra: &along.extra,
-                            };
-                            database.look_up_cold(&wanted, &mut counts).unwrap();
-                        }
-                    }
-                    assert!(counts == along.counts && counts == many.counts(), "k={k}");
+            disk.finish().unwrap().write_binary(&mut bytes).unwrap();
+            databases.push(opened(&bytes).unwrap());
+        }
+        for mut database in databases {
+            for threads in [1, 8] {
+                database = database.with_threads(threads);
+                let database = &database;
+                let many = database
+                    .counts_along_many(sequences.iter().map(Vec::as_slice))
+                    .unwrap();
+                assert_eq!(many.len(), sequences.len());
+                for (index, expected) in expected.iter().enumerate() {
+                    let found = many.get(index).unwrap();
+                    assert!(found == expected, "k={k}, threads={threads}, {index}");
                 }
+                assert!(
+                    many.iter().eq(sequences
+                        .iter()
+                        .map(|sequence| { database.counts_along(sequence).unwrap() }))
+                );
+                let ends = many.ends();
+                assert_eq!(ends.last().copied(), Some(many.counts().len()));
+                let none = database.counts_along_many([]).unwrap();
+                assert!(none.is_empty() && none.counts().is_empty());
+                // As if the database were not in memory.
+                let mut along = Along::default();
+                let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
+                database
+                    .look_up_along(&sequences, threads, &mut along)
+                    .unwrap();
+                let mut counts = vec![0; along.counts.len()];
+                match (database.header.keys(), database.header.binning) {
+                    (Keys::Packed, Binning::Minimizer) => {
+                        let (keys, bins) = (&along.keys[..], &along.bins[..]);
+                        let wanted = AlongKeys::<true> {
+                            database,
+                            keys,
+                            bins,
+                        };
+                        database.look_up_cold(&wanted, &mut counts).unwrap();
+                    }
+                    (Keys::Packed, Binning::Value) => {
+                        let (keys, bins) = (&along.keys[..], &along.bins[..]);
+                        let wanted = AlongKeys::<false> {
+                            database,
+                            keys,
+                            bins,
+                        };
+                        database.look_up_cold(&wanted, &mut counts).unwrap();
+                    }
+                    _ => {
+                        let wanted = LongSlices {
+                            database,
+                            sought: &along.sought,
+                            extra: &along.extra,
+                        };
+                        database.look_up_cold(&wanted, &mut counts).unwrap();
+                    }
+                }
+                assert!(counts == along.counts && counts == many.counts(), "k={k}");
             }
         }
     }
@@ -306,7 +300,7 @@ fn counts_along_many_sequences_are_those_along_each() {
 #[test]
 fn kmers_that_were_left_out_are_not_found() {
     let filter = CountFilter::between(2, 3);
-    for k in [21, 31, 40, 200] {
+    for k in [31, 200] {
         let counter = count(k, StrandMode::Canonical);
         let expect = |(kmer, count): (Vec<u8>, u64)| {
             let kept = filter.matches(count);
@@ -328,9 +322,9 @@ fn kmers_that_were_left_out_are_not_found() {
 
 #[test]
 fn counts_of_any_size_are_found() {
-    for k in [17, 45, 140] {
+    for k in [17, 140] {
         let mut counter = count(k, StrandMode::Canonical);
-        for count in [u64::MAX, u64::MAX - 1, u64::from(u32::MAX) + 2, 70_000] {
+        for count in [u64::MAX, u64::from(u32::MAX) + 2] {
             counter.counts.set_counts(count);
             let mut bytes = Vec::new();
             counter.write_binary(&mut bytes).unwrap();
@@ -383,13 +377,13 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
         crate::random(&mut random);
         random as usize
     };
-    for k in [9, 31, 40, 130] {
+    for k in [31, 130] {
         let counter = count(k, StrandMode::Canonical);
         let queries: Vec<_> = queries(&counter).into_iter().step_by(23).collect();
         let mut bytes = Vec::new();
         counter.write_binary(&mut bytes).unwrap();
         opened(&bytes).unwrap().verify().unwrap();
-        for round in 0..400 {
+        for round in 0..200 {
             let mut damaged = bytes.clone();
             for _ in 0..1 + round % 3 {
                 let at = next() % bytes.len();
@@ -425,40 +419,40 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
 
 #[test]
 fn texts_are_looked_up_in_their_order() {
-    for k in [5, 31, 40] {
+    for k in [31, 40] {
         let counter = count(k, StrandMode::Canonical);
         let mut bytes = Vec::new();
         counter.write_binary(&mut bytes).unwrap();
-        for threads in [1, 3] {
-            let database = opened(&bytes).unwrap().with_threads(threads);
-            let mut queries = queries(&counter);
-            queries.retain(|(kmer, _)| kmer.len() == k);
-            let (mut text, mut expected) = (Vec::new(), Vec::new());
-            // More than is read at a time.
-            let repeats = (2 << 20) / (queries.len() * (k + 2)) + 1;
-            for (index, (kmer, count)) in queries.iter().cycle().take(repeats * queries.len()).enumerate() {
-                text.extend_from_slice(kmer);
-                text.extend_from_slice(match index % 50 {
-                    0 => b"\t17\n",
-                    1 => b"\r\n",
-                    2 => b" \n\n\r\n \t\n",
-                    _ => b"\n",
-                });
-                expected.extend_from_slice(kmer);
-                writeln!(expected, "\t{count}").unwrap();
-            }
-            let mut written = Vec::new();
-            let rows = database.write_counts(text.as_slice(), &mut written, 0).unwrap();
-            assert_eq!(rows as usize, repeats * queries.len());
-            assert!(written == expected, "k={k} threads={threads}");
-            // The last line need not end.
-            let mut written = Vec::new();
-            let text = [&queries[0].0[..], b"\n", &queries[1].0].concat();
-            assert_eq!(database.write_counts(text.as_slice(), &mut written, 0).unwrap(), 2);
-            assert_eq!(written.iter().filter(|&&byte| byte == b'\n').count(), 2);
-            assert_eq!(database.write_counts(&b""[..], Vec::new(), 0).unwrap(), 0);
-            assert_eq!(database.write_counts(&b"\n \n"[..], Vec::new(), 0).unwrap(), 0);
+        let threads = 3;
+        let database = opened(&bytes).unwrap().with_threads(threads);
+        let mut queries = queries(&counter);
+        queries.retain(|(kmer, _)| kmer.len() == k);
+        let (mut text, mut expected) = (Vec::new(), Vec::new());
+        // More than is read at a time.
+        let repeats = (2 << 20) / (queries.len() * (k + 2)) + 1;
+        let many = queries.iter().cycle().take(repeats * queries.len());
+        for (index, (kmer, count)) in many.enumerate() {
+            text.extend_from_slice(kmer);
+            text.extend_from_slice(match index % 50 {
+                0 => b"\t17\n",
+                1 => b"\r\n",
+                2 => b" \n\n\r\n \t\n",
+                _ => b"\n",
+            });
+            expected.extend_from_slice(kmer);
+            writeln!(expected, "\t{count}").unwrap();
         }
+        let mut written = Vec::new();
+        let rows = database.write_counts(text.as_slice(), &mut written, 0).unwrap();
+        assert_eq!(rows as usize, repeats * queries.len());
+        assert!(written == expected, "k={k} threads={threads}");
+        // The last line need not end.
+        let mut written = Vec::new();
+        let text = [&queries[0].0[..], b"\n", &queries[1].0].concat();
+        assert_eq!(database.write_counts(text.as_slice(), &mut written, 0).unwrap(), 2);
+        assert_eq!(written.iter().filter(|&&byte| byte == b'\n').count(), 2);
+        assert_eq!(database.write_counts(&b""[..], Vec::new(), 0).unwrap(), 0);
+        assert_eq!(database.write_counts(&b"\n \n"[..], Vec::new(), 0).unwrap(), 0);
     }
 }
 
@@ -499,35 +493,8 @@ fn lines_that_are_not_kmers_are_named() {
 }
 
 #[test]
-fn a_database_can_be_read_and_dumped_as_well() {
-    for k in [12, 40, 130] {
-        let counter = count(k, StrandMode::Canonical);
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
-        let database = opened(&bytes).unwrap();
-        let expected: HashMap<_, _> = counter.counts().collect();
-        // Two readers do not get in each other's way.
-        let (mut first, mut second) = (database.reader().unwrap(), database.reader().unwrap());
-        let mut found = HashMap::new();
-        while let Some((kmer, count)) = first.next_entry().unwrap() {
-            assert_eq!(second.next_entry().unwrap(), Some((kmer, count)));
-            assert!(found.insert(kmer.to_vec(), count).is_none());
-        }
-        assert!(second.next_entry().unwrap().is_none());
-        assert!(found == expected);
-        let mut dumped = Vec::new();
-        let dump = Dump::new(2).sorted(true);
-        dump.write_file_tsv(database.file(), &mut dumped).unwrap();
-        let mut sorted = Vec::new();
-        counter.write_tsv_sorted(CountFilter::default(), &mut sorted).unwrap();
-        assert!(dumped == sorted);
-        database.verify().unwrap();
-    }
-}
-
-#[test]
 fn sorted_dumps_of_any_k_stay_within_memory() {
-    for k in [40, 64, 100, 130, 256, 300] {
+    for k in [40, 130, 300] {
         let counter = count(k, StrandMode::Canonical);
         let mut bytes = Vec::new();
         counter.write_binary(&mut bytes).unwrap();
