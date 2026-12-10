@@ -774,6 +774,12 @@ impl Place {
         bits: u32,
         extra: usize,
     ) -> Option<Self> {
+        // Values of fewer bits than tell the records apart are of a damaged
+        // block, and have no shape.
+        let n_bits = usize::BITS - (n.clamp(1, MAX_RECORDS) - 1).leading_zeros();
+        if !(n_bits..=64).contains(&bits) {
+            return None;
+        }
         let (low, words) = shape(n.clamp(1, MAX_RECORDS), bits);
         let lows = (n * stride(low)).div_ceil(8);
         let extras = n * extra;
@@ -829,7 +835,7 @@ impl Place {
             return 0;
         }
         // (If none is equal, the count of some record is found for nothing.)
-        let rank = first + (equal | 1 << QUICK_RUN).trailing_zeros() as usize;
+        let rank = first.wrapping_add((equal | 1 << QUICK_RUN).trailing_zeros() as usize);
         let rank = rank.min(self.records as usize - 1);
         let (own, less, certain) = self.count_quickly(rank);
         if GUESS {
@@ -905,7 +911,9 @@ impl Place {
             } else {
                 0
             };
-            (at - steps, run)
+            // (Less than nothing only if the block is damaged, which the
+            // caller's clamping makes a wrong count.)
+            (at.wrapping_sub(steps), run)
         }
     }
 
