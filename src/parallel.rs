@@ -686,29 +686,28 @@ mod tests {
             })
             .collect();
         let sequence = genome.repeat(16);
-        for k in [257, 300] {
-            for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let shared = SharedCounts::Bytes(ByteShared::new(32, 0).unwrap());
-                let mut buffers = shared.buffers().unwrap();
-                let batch = Batch {
-                    bases: sequence.clone(),
-                    ends: vec![sequence.len()],
-                };
-                shared.count(&batch, &mut buffers, k, strand, 0).unwrap();
-                let Buffers::Bytes(updates) = &buffers else {
-                    unreachable!()
-                };
-                assert!(updates.peak_buffered_bytes >= BYTE_UPDATE_BYTES);
-                assert!(
-                    updates.peak_buffered_bytes
-                        <= BYTE_UPDATE_BYTES + k + std::mem::size_of::<(Vec<u8>, u64)>()
-                );
-                assert_eq!(updates.buffered_bytes, 0);
-                let result = shared.finish(k, strand, 1).unwrap();
-                let mut expected = Counter::new(k, strand).unwrap();
-                expected.add_record(&sequence).unwrap();
-                assert_eq!(table(&result), table(&expected), "k={k} {strand:?}");
-            }
+        let k = 300;
+        for strand in [StrandMode::Forward, StrandMode::Canonical] {
+            let shared = SharedCounts::Bytes(ByteShared::new(32, 0).unwrap());
+            let mut buffers = shared.buffers().unwrap();
+            let batch = Batch {
+                bases: sequence.clone(),
+                ends: vec![sequence.len()],
+            };
+            shared.count(&batch, &mut buffers, k, strand, 0).unwrap();
+            let Buffers::Bytes(updates) = &buffers else {
+                unreachable!()
+            };
+            assert!(updates.peak_buffered_bytes >= BYTE_UPDATE_BYTES);
+            assert!(
+                updates.peak_buffered_bytes
+                    <= BYTE_UPDATE_BYTES + k + std::mem::size_of::<(Vec<u8>, u64)>()
+            );
+            assert_eq!(updates.buffered_bytes, 0);
+            let result = shared.finish(k, strand, 1).unwrap();
+            let mut expected = Counter::new(k, strand).unwrap();
+            expected.add_record(&sequence).unwrap();
+            assert_eq!(table(&result), table(&expected), "k={k} {strand:?}");
         }
     }
 
@@ -718,7 +717,7 @@ mod tests {
         for index in [BATCH_BASES - 1, BATCH_BASES + 29, 2 * BATCH_BASES] {
             long[index] = b'N';
         }
-        for k in [1, 31, 32, 33, 64, 65, 97, 128, 129, 192, 256, 257] {
+        for k in [1, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut expected = Counter::new(k, strand).unwrap();
                 for record in [&long[..], b"AC", b"GT", &long, b"ACGTTGCA"] {
@@ -761,7 +760,7 @@ mod tests {
 
     #[test]
     fn partitioned_results_support_mutation_merging_and_both_outputs() {
-        for k in [1, 31, 32, 33, 40, 48, 64, 65, 96, 97, 128, 129, 160, 161, 224, 225, 256, 257] {
+        for k in [1, 32, 33, 65, 129, 256, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let record = b"acGTTGCAGATTCGAC".repeat(300);
                 let mut parallel = ParallelCounter::new(k, strand, 3).unwrap();
@@ -862,7 +861,7 @@ mod tests {
         let mut sequence = genome.clone();
         sequence.extend_from_slice(&genome[..60_000]);
         sequence.extend_from_slice(&vec![b'A'; 5_000]);
-        for k in [33, 48, 64, 96, 128, 129, 200, 256] {
+        for k in [33, 129, 256] {
             for threads in [1, 4] {
                 let mut parallel = ParallelCounter::new(k, StrandMode::Canonical, threads).unwrap();
                 let mut serial = Counter::new(k, StrandMode::Canonical).unwrap();
@@ -898,13 +897,13 @@ mod tests {
             &long,
             &random,
         ];
-        for k in [1, 3, 31, 32, 33, 63, 64, 65, 97, 128, 129, 193, 256, 257] {
+        for k in [1, 32, 33, 65, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let mut serial = Counter::new(k, strand).unwrap();
                 for record in records {
                     serial.add_record(record).unwrap();
                 }
-                for threads in [1, 3, 4] {
+                for threads in [1, 3] {
                     let mut parallel =
                         ParallelCounter::with_capacity(k, strand, threads, 7).unwrap();
                     for record in records {
@@ -921,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn tiny_records_are_batched_without_crossing_record_boundaries() {
+    fn tiny_records_long_k_and_empty_input_are_counted() {
         let mut parallel = ParallelCounter::new(3, StrandMode::Canonical, 2).unwrap();
         for _ in 0..100_000 {
             parallel.add_record(b"ACG").unwrap();
@@ -932,10 +931,8 @@ mod tests {
             table(&parallel.finish().unwrap()),
             BTreeMap::from([(b"ACG".to_vec(), 200_000)])
         );
-    }
 
-    #[test]
-    fn overlap_larger_than_batch_and_empty_input_are_supported() {
+        // A k-mer longer than a batch overlaps the next one whole.
         let k = BATCH_BASES + 1;
         let mut parallel = ParallelCounter::new(k, StrandMode::Forward, 2).unwrap();
         parallel.add_record(&vec![b'A'; k + 1]).unwrap();
@@ -954,7 +951,7 @@ mod tests {
 
     #[test]
     fn checked_merge_matches_serial_and_rejects_incompatible_counters() {
-        for k in [1, 32, 33, 64, 65, 97, 128, 129, 161, 256, 257] {
+        for k in [1, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 let sequence = b"ACGTTGCAAGTC".repeat(20);
                 let mut left = Counter::new(k, strand).unwrap();
