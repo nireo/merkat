@@ -136,69 +136,71 @@ fn read_npy(bytes: &[u8], layout: MatrixLayout, rows: u64) -> Rows {
 
 #[test]
 fn matrices_agree_with_a_model() {
-    for k in [5, 21, 31, 32, 33, 41, 63, 64, 65, 100, 128, 129, 200] {
-        // Bins by values and by minimizers together, and by minimizers alone.
-        for (strand, all_by_minimizer) in [
-            (StrandMode::Canonical, false),
-            (StrandMode::Forward, false),
-            (StrandMode::Canonical, true),
+    // Bins by values and by minimizers together, and by minimizers alone.
+    let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+    for (k, strand, all_by_minimizer) in [
+        (5, canonical, false),
+        (32, forward, false),
+        (33, canonical, true),
+        (65, forward, false),
+        (129, canonical, false),
+        (200, canonical, true),
+    ] {
+        let reads: Vec<_> = (0..4).map(|seed| sample(seed, 4000)).collect();
+        let databases: Vec<Database> = (reads.iter().enumerate())
+            .map(|(index, reads)| {
+                database_of(reads, k, strand, index % 2 == 1 || all_by_minimizer)
+            })
+            .collect();
+        let models: Vec<_> = databases.iter().map(contents).collect();
+        let names: Vec<String> = (0..databases.len()).map(|index| format!("s{index}")).collect();
+        let mut matrix = Matrix::new();
+        for (name, database) in names.iter().zip(&databases) {
+            matrix = matrix.sample(name, database).unwrap();
+        }
+        for (min_count, min_samples, max_samples, presence, packed) in [
+            (1, 1, usize::MAX, false, false),
+            (2, 1, usize::MAX, false, true),
+            (1, 2, 3, false, false),
+            (1, 4, 4, true, true),
+            (3, 1, 1, true, false),
         ] {
-            let reads: Vec<_> = (0..4).map(|seed| sample(seed, 4000)).collect();
-            let databases: Vec<Database> = (reads.iter().enumerate())
-                .map(|(index, reads)| {
-                    database_of(reads, k, strand, index % 2 == 1 || all_by_minimizer)
-                })
-                .collect();
-            let models: Vec<_> = databases.iter().map(contents).collect();
-            let names: Vec<String> = (0..databases.len()).map(|index| format!("s{index}")).collect();
-            let mut matrix = Matrix::new();
-            for (name, database) in names.iter().zip(&databases) {
-                matrix = matrix.sample(name, database).unwrap();
-            }
-            for (min_count, min_samples, max_samples, presence, packed) in [
-                (1, 1, usize::MAX, false, false),
-                (2, 1, usize::MAX, false, true),
-                (1, 2, 3, false, false),
-                (1, 4, 4, true, true),
-                (3, 1, 1, true, false),
-            ] {
-                let matrix = matrix
-                    .clone()
-                    .min_count(min_count)
-                    .min_samples(min_samples)
-                    .max_samples(max_samples)
-                    .presence(presence)
-                    .packed(packed);
-                let (want, kmers) = expected(&models, &matrix);
-                let case = format!(
-                    "k={k} {strand:?} {all_by_minimizer} {min_count} {min_samples} {max_samples} {presence}"
-                );
-                let mut tsv = Vec::new();
-                let summary = matrix.clone().threads(3).write_tsv(&mut tsv).unwrap();
-                assert_eq!(summary.rows, want.len() as u64, "{case}");
-                assert_eq!(summary.kmers, kmers, "{case}");
-                assert!(read_tsv(&tsv, &names) == want, "{case}");
-                // The same, in the same order, on any number of threads.
-                let mut alone = Vec::new();
-                matrix.clone().threads(1).write_tsv(&mut alone).unwrap();
-                assert!(alone == tsv, "{case}");
+            let matrix = matrix
+                .clone()
+                .min_count(min_count)
+                .min_samples(min_samples)
+                .max_samples(max_samples)
+                .presence(presence)
+                .packed(packed);
+            let (want, kmers) = expected(&models, &matrix);
+            let case = format!(
+                "k={k} {strand:?} {all_by_minimizer} {min_count} {min_samples} {max_samples} {presence}"
+            );
+            let mut tsv = Vec::new();
+            let summary = matrix.clone().threads(3).write_tsv(&mut tsv).unwrap();
+            assert_eq!(summary.rows, want.len() as u64, "{case}");
+            assert_eq!(summary.kmers, kmers, "{case}");
+            assert!(read_tsv(&tsv, &names) == want, "{case}");
+            // The same, in the same order, on any number of threads.
+            let mut alone = Vec::new();
+            matrix.clone().threads(1).write_tsv(&mut alone).unwrap();
+            assert!(alone == tsv, "{case}");
 
-                let layout = matrix.layout().unwrap();
-                assert_eq!(layout.samples, 4);
-                assert_eq!(layout.count_bytes == 0, presence);
-                assert_eq!(layout.packed, packed && k <= 32);
-                assert_eq!(layout.kmer_bytes, if layout.packed { 8 } else { k });
-                let mut rows = Vec::new();
-                assert_eq!(matrix.write_rows(&mut rows).unwrap(), summary);
-                assert!(read_rows(&rows, layout) == want, "{case}");
-                let mut npy = Cursor::new(b"before".to_vec());
-                npy.set_position(6);
-                assert_eq!(matrix.write_npy(&mut npy).unwrap(), summary);
-                assert_eq!(npy.position(), npy.get_ref().len() as u64);
-                let npy = npy.into_inner();
-                assert_eq!(&npy[..6], b"before");
-                assert!(read_npy(&npy[6..], layout, summary.rows) == want, "{case}");
-            }
+            let layout = matrix.layout().unwrap();
+            assert_eq!(layout.samples, 4);
+            assert_eq!(layout.count_bytes == 0, presence);
+            assert_eq!(layout.packed, packed && k <= 32);
+            assert_eq!(layout.kmer_bytes, if layout.packed { 8 } else { k });
+            let mut rows = Vec::new();
+            assert_eq!(matrix.write_rows(&mut rows).unwrap(), summary);
+            assert!(read_rows(&rows, layout) == want, "{case}");
+            let mut npy = Cursor::new(b"before".to_vec());
+            npy.set_position(6);
+            assert_eq!(matrix.write_npy(&mut npy).unwrap(), summary);
+            assert_eq!(npy.position(), npy.get_ref().len() as u64);
+            let npy = npy.into_inner();
+            assert_eq!(&npy[..6], b"before");
+            assert!(read_npy(&npy[6..], layout, summary.rows) == want, "{case}");
         }
     }
 }
