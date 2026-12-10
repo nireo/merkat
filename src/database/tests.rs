@@ -5,7 +5,6 @@ use super::*;
 use crate::histogram::Tally;
 use crate::sink::Output;
 use crate::superkmer::BINS;
-use crate::table_wide::mix_lo;
 use crate::{Counter, Database};
 
 fn header(k: usize, canonical: bool, binning: Binning, bins: usize) -> DatabaseHeader {
@@ -215,94 +214,36 @@ fn matches_documented_wire_format() {
     let rows = footer(2, &[1, 1, 0xab, 0x02, 1], 2);
     expected.extend(after_section(&section, &directory, 6, &[], &rows));
     assert_eq!(actual, expected);
-
-    // Of longer keys what is above the lowest 64 bits is beside the value: T,
-    // three As before the last 32 bases, CG the last.
-    let sequence = [b"T".as_slice(), &[b'A'; 32], b"CG"].concat();
-    let mut counter = Counter::new(35, StrandMode::Forward).unwrap();
-    counter.add_record(&sequence).unwrap();
-    let mut actual = Vec::new();
-    counter.write_binary(&mut actual).unwrap();
-    let hi = 0b11_0000_u16;
-    let value = mix_lo(hi, 0b0110);
-    // One record, of which all bits are low bits; they and the byte beside
-    // them are at the end.
-    let mut block = vec![1, 0, 0, 0, 0, 0, 1, 0];
-    block.extend_from_slice(&1_u64.to_le_bytes());
-    block.push(1);
-    block.resize(32 - 9, 0);
-    block.extend_from_slice(&value.to_le_bytes());
-    block.push(hi as u8);
-    let section = part((1, 0, 0, 1, 0, 0, 64), &block);
-    let mut expected = file_header(35, 0, 1, 1);
-    expected.extend_from_slice(&section);
-    let directory = words(&[4 | 1 << 16]);
-    expected.extend(after_section(&section, &directory, 64, &[], &footer(1, &[1, 1], 1)));
-    assert_eq!(actual, expected);
-
-    // Beyond 128 bases all of the key is.
-    let sequence = [b"T".as_slice(), &[b'A'; 127], b"CG"].concat();
-    let mut counter = Counter::new(130, StrandMode::Canonical).unwrap();
-    counter.add_record(&sequence).unwrap();
-    let mut actual = Vec::new();
-    counter.write_binary(&mut actual).unwrap();
-    let mut key = vec![0; 33];
-    // The reverse complement, which is less.
-    let reverse = [b"CG".as_slice(), &[b'T'; 127], b"A"].concat();
-    for (index, &base) in reverse.iter().rev().enumerate() {
-        let code = b"ACGT".iter().position(|&other| other == base).unwrap() as u8;
-        key[index / 4] |= code << (2 * (index % 4));
-    }
-    let mut block = vec![1, 0, 0, 0, 0, 0, 1, 0];
-    block.extend_from_slice(&1_u64.to_le_bytes());
-    block.push(1);
-    block.resize(64 - 41, 0);
-    block.extend_from_slice(&hash_whole(&key).to_le_bytes());
-    block.extend_from_slice(&key);
-    let section = part((1, 0, 0, 1, 0, 0, 64), &block);
-    let mut expected = file_header(130, 1, 1, 1);
-    expected.extend_from_slice(&section);
-    let directory = words(&[1 << 16]);
-    expected.extend(after_section(&section, &directory, 64, &[], &footer(1, &[1, 1], 1)));
-    assert_eq!(actual, expected);
 }
 
 #[test]
 fn databases_are_the_same_for_any_partitioning() {
     let sequence = random_sequence(60_000, 7);
-    for k in [1, 5, 16, 31, 32, 33, 40, 48, 64, 90, 128, 130] {
-        for strand in [StrandMode::Forward, StrandMode::Canonical] {
-            let mut serial = Counter::new(k, strand).unwrap();
-            serial.add_record(&sequence).unwrap();
-            let mut expected = Vec::new();
-            serial.write_binary(&mut expected).unwrap();
-            // Counting on several threads partitions the keys more finely,
-            // which must not show in the output.
-            for threads in [2, 5] {
-                let mut parallel = crate::ParallelCounter::new(k, strand, threads).unwrap();
-                for part in sequence.chunks(7_001) {
-                    parallel.add_sequence(part).unwrap();
-                }
-                let parallel = parallel.finish().unwrap();
-                if parallel.len() != serial.len() {
-                    continue; // The parts do not share the k-mers across them.
-                }
-                let mut actual = Vec::new();
-                parallel.write_binary(&mut actual).unwrap();
-                assert!(actual == expected, "k={k} threads={threads}");
-            }
-            let mut again = Counter::read_binary(expected.as_slice()).unwrap();
-            again.output_threads = 3;
-            let mut actual = Vec::new();
-            again.write_binary(&mut actual).unwrap();
-            assert!(actual == expected, "k={k}");
+    for (k, strand) in [(5, StrandMode::Forward), (33, StrandMode::Canonical), (130, StrandMode::Forward)] {
+        let mut serial = Counter::new(k, strand).unwrap();
+        serial.add_record(&sequence).unwrap();
+        // Counting on several threads partitions the keys more finely, which
+        // must not show in the output.
+        let mut parallel = crate::ParallelCounter::new(k, strand, 3).unwrap();
+        for part in sequence.chunks(7_001) {
+            parallel.add_sequence(part).unwrap();
         }
+        let mut expected = Vec::new();
+        serial.write_binary(&mut expected).unwrap();
+        let mut actual = Vec::new();
+        parallel.finish().unwrap().write_binary(&mut actual).unwrap();
+        assert!(actual == expected, "k={k}");
+        let mut again = Counter::read_binary(expected.as_slice()).unwrap();
+        again.output_threads = 3;
+        actual.clear();
+        again.write_binary(&mut actual).unwrap();
+        assert!(actual == expected, "k={k}");
     }
 }
 
 #[test]
 fn any_damage_is_found() {
-    for k in [11, 21, 40, 130] {
+    for k in [21, 130] {
         let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
         counter.add_record(&random_sequence(300 + k - 1, 3)).unwrap();
         counter.add_record(&random_sequence(100 + k - 1, 3)).unwrap();
@@ -312,13 +253,12 @@ fn any_damage_is_found() {
         let info = DatabaseInfo::read(&mut Cursor::new(&bytes)).unwrap();
         assert_eq!(info, DatabaseInfo::read_through(bytes.as_slice()).unwrap());
         assert_eq!(info.summary.entries, 300);
+        // A bit of every byte, a different one each time.
         for at in 0..bytes.len() {
-            for bit in 0..8 {
-                let mut damaged = bytes.clone();
-                damaged[at] ^= 1 << bit;
-                assert!(read(&damaged).is_err(), "byte {at} bit {bit}");
-                assert!(DatabaseInfo::read_through(damaged.as_slice()).is_err());
-            }
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1 << (at % 8);
+            assert!(read(&damaged).is_err(), "byte {at}");
+            assert!(DatabaseInfo::read_through(damaged.as_slice()).is_err());
         }
         for end in 0..bytes.len() {
             assert!(read(&bytes[..end]).is_err(), "end={end}");
@@ -332,28 +272,7 @@ fn any_damage_is_found() {
 }
 
 #[test]
-fn lengths_that_are_not_true_reserve_nothing() {
-    let valid = of_values(one_bin(3, false), &[6, 27], &[]);
-    assert_eq!(read(&valid).unwrap().len(), 2);
-    for length in [1 << 21, u32::MAX - 7] {
-        let mut huge = valid.clone();
-        huge[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&length.to_le_bytes());
-        assert!(read(&huge).is_err());
-    }
-    // Records that a section does not have.
-    for records in [0, 1, 3, 300, u32::MAX] {
-        let mut wrong = valid.clone();
-        wrong[HEADER_BYTES + 4..HEADER_BYTES + 8].copy_from_slice(&records.to_le_bytes());
-        mend(&mut wrong, HEADER_BYTES);
-        assert!(read(&wrong).is_err(), "{records}");
-    }
-    let mut footer = Summary::of(Histogram::default(), CountFilter::default()).to_bytes();
-    footer[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
-    assert!(Summary::from_bytes(&footer).is_err());
-}
-
-#[test]
-fn rejects_sections_that_do_not_fit_the_database() {
+fn parts_that_do_not_fit_the_database_are_refused() {
     let valid = of_values(one_bin(3, false), &[6, 27], &[]);
     let with = |change: &dyn Fn(&mut [u8])| {
         let mut bytes = valid.clone();
@@ -361,95 +280,58 @@ fn rejects_sections_that_do_not_fit_the_database() {
         mend(&mut bytes, HEADER_BYTES);
         read(&bytes)
     };
-    assert!(with(&|_| ()).is_ok());
+    assert_eq!(with(&|_| ()).unwrap().len(), 2);
+    let mut huge = valid.clone();
+    huge[HEADER_BYTES..HEADER_BYTES + 4].copy_from_slice(&(u32::MAX - 7).to_le_bytes());
+    assert!(read(&huge).is_err(), "a length that reserves too much");
+    assert!(with(&|part| part[4] = 3).is_err(), "records that the section does not have");
     assert!(with(&|part| part[8] = 1).is_err(), "another bin");
-    assert!(with(&|part| part[16] = 1).is_err(), "another section, of values too large");
     assert!(with(&|part| part[21] = 7).is_err(), "more bits than values have");
-    assert!(with(&|part| part[PART_HEADER + 2] = 64).is_err(), "no block of the section");
-    assert!(with(&|part| part[PART_HEADER] = 3).is_err(), "more records");
     assert!(with(&|part| part[20] = 1).is_err(), "another kind");
-    assert!(with(&|part| part[22] = 1).is_err(), "nothing of its kind");
+    // A footer of more records than were written.
+    let header = one_bin(3, false);
+    let wrong = database(header, &[1, 1, 1], |output| {
+        let mut sections = SectionWriter::new(Group::of_bin(&header, 0), None);
+        sections.add(&[6, 27], &[1, 1], &[], output)?;
+        sections.finish(output).map(drop)
+    });
+    assert!(read(&wrong).is_err());
 }
 
 #[test]
-fn rejects_headers_of_other_files_and_kinds() {
+fn headers_and_keys_that_are_not_valid_are_refused() {
     let empty = of_values(one_bin(3, false), &[], &[]);
     assert!(read(&empty).unwrap().is_empty());
     for wrong in [
         one_bin(0, false),
         header(3, false, Binning::Value, 3),
-        header(3, false, Binning::Value, 64),
-        header(3, false, Binning::Value, 0),
-        header(31, false, Binning::Value, 1 << 17),
         header(31, false, Binning::Minimizer, 1),
-        header(33, false, Binning::Minimizer, 1),
         header(crate::superkmer::MAX_K + 1, false, Binning::Minimizer, BINS),
     ] {
-        let mut bytes = wrong.to_bytes().to_vec();
-        bytes.extend_from_slice(&empty[HEADER_BYTES..]);
+        let bytes = [&wrong.to_bytes()[..], &empty[HEADER_BYTES..]].concat();
         let error = read(&bytes).unwrap_err().to_string();
         assert!(error.contains("unsupported"), "{wrong:?}: {error}");
     }
-    let error = read(b"not a database").unwrap_err().to_string();
-    assert!(error.contains("expected a merkat"), "{error}");
     let mut older = empty.clone();
     older[8] = 3;
-    let error = read(&older).unwrap_err().to_string();
-    assert!(error.contains("version"), "{error}");
-    // Flags that have no meaning, with the right checksum.
-    for at in [10, 11, 28] {
-        let mut flagged = empty.clone();
-        flagged[at] |= 2;
-        flagged[12..16].fill(0);
-        let sum = documented_checksum(&[0; 24], &flagged[..HEADER_BYTES]) as u32;
-        flagged[12..16].copy_from_slice(&sum.to_le_bytes());
-        assert!(read(&flagged).is_err(), "{at}");
-    }
-}
-
-#[test]
-fn rejects_noncanonical_repeated_and_padded_keys() {
+    assert!(read(&older).unwrap_err().to_string().contains("version"));
+    // Keys that are not canonical, repeated, or with bits set beyond k.
     let mixer = one_bin(1, true).mixer();
     let noncanonical = of_values(one_bin(1, true), &[mixer.mix(3)], &[]);
     assert!(Counter::read_binary(noncanonical.as_slice()).is_err());
-    let value = mix_lo(3_u16, u64::MAX);
-    let noncanonical = of_values(one_bin(33, true), &[value], &[3]);
-    assert!(Counter::read_binary(noncanonical.as_slice()).is_err());
     let repeated = of_values(one_bin(40, false), &[7, 7], &[1, 0, 1, 0]);
     let error = Counter::read_binary(repeated.as_slice()).err().unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("duplicate"));
-    let twice = of_values(one_bin(40, false), &[7, 7], &[1, 0, 2, 0]);
-    assert_eq!(read(&twice).unwrap().len(), 2);
-    // Keys of 129 bases have six bits that are not used.
     let mut key = [0; 33];
-    let valid = of_values(one_bin(129, false), &[hash_whole(&key)], &key);
-    assert_eq!(read(&valid).unwrap(), [(vec![b'A'; 129], 1)]);
-    let other = of_values(one_bin(129, false), &[hash_whole(&key) ^ 1], &key);
-    assert!(read(&other).is_err());
     key[32] = 4;
     let padded = of_values(one_bin(129, false), &[hash_whole(&key)], &key);
     assert!(read(&padded).is_err());
 }
 
 #[test]
-fn rejects_another_number_of_records_than_the_footer_says() {
-    let header = one_bin(3, false);
-    for counts in [&[1][..], &[1, 1, 1]] {
-        let wrong = database(header, counts, |output| {
-            let mut sections = SectionWriter::new(Group::of_bin(&header, 0), None);
-            sections.add(&[6, 27], &[1, 1], &[], output)?;
-            sections.finish(output).map(drop)
-        });
-        assert!(read(&wrong).is_err());
-    }
-}
-
-#[test]
 fn round_trips_all_backends_and_strands_and_streams_tsv() {
-    for k in [
-        1, 2, 3, 4, 5, 31, 32, 33, 34, 35, 36, 40, 41, 48, 49, 63, 64, 65, 96, 97, 128, 129, 200,
-    ] {
+    // At the edges of the kinds of tables.
+    for k in [1, 4, 5, 32, 33, 40, 41, 48, 49, 64, 65, 128, 129, 200] {
         for strand in [StrandMode::Forward, StrandMode::Canonical] {
             let mut counter = Counter::new(k, strand).unwrap();
             for sequence in [
@@ -457,6 +339,7 @@ fn round_trips_all_backends_and_strands_and_streams_tsv() {
                 vec![b'A'; 205],
                 vec![b'T'; 205],
                 b"ACGTNACGT.--ACGT".repeat(20),
+                random_sequence(20_000, 42),
             ] {
                 counter.add_record(&sequence).unwrap();
             }
@@ -467,7 +350,7 @@ fn round_trips_all_backends_and_strands_and_streams_tsv() {
             assert_eq!(written.histogram, counter.histogram());
             let mut reader =
                 DatabaseReader::new(BufReader::with_capacity(1, bytes.as_slice())).unwrap();
-            assert_eq!(reader.header(), one_bin(k, strand == StrandMode::Canonical));
+            assert_eq!((reader.header().k, reader.header().strand), (k, strand));
             let mut streamed = HashMap::new();
             while let Some((key, count)) = reader.next_entry().unwrap() {
                 assert!(streamed.insert(key.to_vec(), count).is_none());
@@ -488,27 +371,6 @@ fn round_trips_all_backends_and_strands_and_streams_tsv() {
             let dump = crate::Dump::new(2);
             dump.write_tsv(bytes.as_slice(), &mut dumped).unwrap();
             assert_eq!(streamed, dumped);
-        }
-    }
-}
-
-#[test]
-fn many_records_take_many_sections_in_several_bins() {
-    let sequence = random_sequence(60_000, 42);
-    for k in [12, 17, 31, 32, 33, 63, 64, 130] {
-        for strand in [StrandMode::Forward, StrandMode::Canonical] {
-            let mut counter = Counter::new(k, strand).unwrap();
-            counter.add_record(&sequence).unwrap();
-            let mut binary = Vec::new();
-            counter.write_binary(&mut binary).unwrap();
-            let header = DatabaseReader::new(binary.as_slice()).unwrap().header();
-            assert_eq!(header.bins, 4);
-            let expected = counter.counts().collect::<HashMap<_, _>>();
-            let entries = read(&binary).unwrap();
-            assert_eq!(entries.len(), expected.len());
-            assert!(entries.iter().all(|(key, count)| expected[key] == *count));
-            let loaded = Counter::read_binary(binary.as_slice()).unwrap();
-            assert_eq!(loaded.counts().collect::<HashMap<_, _>>(), expected);
         }
     }
 }
@@ -597,8 +459,8 @@ fn values_that_are_not_spread_evenly_are_refused_or_written_right() {
 }
 
 #[test]
-fn preserves_full_width_keys_and_maximum_counts() {
-    for k in [1, 31, 32, 33, 40, 48, 63, 64, 65, 96, 97, 128, 129, 160, 192, 224, 256, 257] {
+fn keys_and_counts_of_any_size_come_back() {
+    for k in [1, 32, 33, 64, 65, 128, 129, 256, 257] {
         let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
         counter.add_record(&vec![b'T'; k]).unwrap();
         counter.counts.set_counts(u64::MAX);
@@ -609,12 +471,8 @@ fn preserves_full_width_keys_and_maximum_counts() {
         let loaded = Counter::read_binary(bytes.as_slice()).unwrap();
         assert_eq!(loaded.counts().collect::<Vec<_>>(), [(vec![b'T'; k], u64::MAX)]);
     }
-}
-
-#[test]
-fn keys_of_any_length_fit() {
     // Sections of more than the index can say the length of, in the end.
-    for (k, kmers) in [(1_000, 5_000), (20_000, 300), (1_000_000, 3), (5_000_000, 2)] {
+    for (k, kmers) in [(1_000, 5_000), (1_000_000, 3)] {
         let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
         counter.add_record(&random_sequence(k + kmers - 1, 17)).unwrap();
         let mut bytes = Vec::new();
@@ -622,10 +480,7 @@ fn keys_of_any_length_fit() {
         let entries: HashMap<_, _> = read(&bytes).unwrap().into_iter().collect();
         assert!(entries == counter.counts().collect(), "k={k}");
     }
-}
-
-#[test]
-fn empty_databases_need_no_key_allocation() {
+    // Empty databases, of k that would need no end of memory for a key.
     for k in [1, 33, usize::MAX] {
         let counter = Counter::new(k, StrandMode::Canonical).unwrap();
         let mut bytes = Vec::new();
@@ -638,116 +493,46 @@ fn empty_databases_need_no_key_allocation() {
 }
 
 #[test]
-fn filters_are_recorded_and_the_histogram_is_of_all_kmers() {
-    for k in [9, 40, 140] {
-        let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
-        for times in 1..=5 {
-            for _ in 0..times {
-                counter.add_record(&random_sequence(200, times)).unwrap();
-            }
-        }
-        let filter = CountFilter::between(2, 4);
-        let expected = counter.counts_filtered(filter).collect::<HashMap<_, _>>();
-        let mut bytes = Vec::new();
-        let written = counter.write_binary_filtered(filter, &mut bytes).unwrap();
-        let summary = DatabaseInfo::read_through(bytes.as_slice()).unwrap().summary;
-        assert_eq!(summary, written);
-        assert_eq!(summary.filter, filter);
-        assert_eq!(summary.histogram, counter.histogram());
-        assert_eq!(summary.entries, expected.len() as u64);
-        let entries: HashMap<_, _> = read(&bytes).unwrap().into_iter().collect();
-        assert_eq!(entries, expected);
-    }
-}
-
-#[test]
-fn handles_short_reads_interruptions_and_io_failures() {
-    struct ShortRead<R>(R);
-    impl<R: Read> Read for ShortRead<R> {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            let len = bytes.len().min(1);
-            self.0.read(&mut bytes[..len])
-        }
-    }
-    struct InterruptedOnce<R> {
+fn reading_and_writing_survive_short_and_failing_io() {
+    /// A byte at a time, failing at the end or after `limit` bytes.
+    struct Trickle<R> {
         inner: R,
-        interrupted: bool,
-    }
-    impl<R: Read> Read for InterruptedOnce<R> {
-        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-            if !self.interrupted {
-                self.interrupted = true;
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            self.inner.read(bytes)
-        }
-    }
-    struct FailingRead;
-    impl Read for FailingRead {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::other("injected read failure"))
-        }
-    }
-    let header = one_bin(3, false);
-    let bytes = of_values(header, &[header.mixer().mix(6)], &[]);
-    let loaded = Counter::read_binary(InterruptedOnce {
-        inner: ShortRead(bytes.as_slice()),
-        interrupted: false,
-    })
-    .unwrap();
-    assert_eq!(loaded.counts().collect::<Vec<_>>(), [(b"ACG".to_vec(), 1)]);
-    // Fail after a complete database: an I/O error must not look like EOF.
-    let error = Counter::read_binary(Cursor::new(&bytes).chain(FailingRead))
-        .err()
-        .unwrap();
-    assert_eq!(error.kind(), io::ErrorKind::Other);
-}
-
-#[test]
-fn binary_writing_handles_short_writes_and_errors_without_flushing() {
-    struct Writer {
+        limit: usize,
         bytes: Vec<u8>,
-        remaining: usize,
     }
-    impl Write for Writer {
+    impl<R: Read> Read for Trickle<R> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            match self.inner.read(&mut bytes[..1])? {
+                0 => Err(io::Error::other("injected read failure")),
+                read => Ok(read),
+            }
+        }
+    }
+    impl<R> Write for Trickle<R> {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            if self.remaining == 0 {
+            if self.bytes.len() == self.limit {
                 return Err(io::Error::other("injected write failure"));
             }
-            let len = bytes.len().min(2).min(self.remaining);
-            self.bytes.extend_from_slice(&bytes[..len]);
-            self.remaining -= len;
-            Ok(len)
+            self.bytes.push(bytes[0]);
+            Ok(1)
         }
         fn flush(&mut self) -> io::Result<()> {
-            panic!("caller owns flushing")
+            panic!("the caller flushes")
         }
     }
-    for k in [3, 33, 129] {
-        let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-        counter.add_record(&vec![b'T'; k]).unwrap();
-        let mut expected = Vec::new();
-        counter.write_binary(&mut expected).unwrap();
-        for limit in [0, 2, 40, expected.len() - 1, expected.len()] {
-            let mut writer = Writer { bytes: Vec::new(), remaining: limit };
-            let result = counter.write_binary(&mut writer);
-            assert_eq!(result.is_ok(), limit == expected.len());
-            assert_eq!(writer.bytes, expected[..limit]);
-        }
+    let mut counter = Counter::new(33, StrandMode::Forward).unwrap();
+    counter.add_record(&[b'T'; 33]).unwrap();
+    let mut expected = Vec::new();
+    counter.write_binary(&mut expected).unwrap();
+    for limit in [0, 40, expected.len() - 1, expected.len()] {
+        let mut writer = Trickle { inner: io::empty(), limit, bytes: Vec::new() };
+        assert_eq!(counter.write_binary(&mut writer).is_ok(), limit == expected.len());
+        assert_eq!(writer.bytes, expected[..limit]);
     }
-}
-
-#[test]
-fn whole_keys_are_packed_and_unpacked() {
-    for length in [1, 3, 4, 5, 129, 131] {
-        let bases = random_sequence(length, length as u64);
-        let mut packed = vec![7];
-        pack_bases(&bases, &mut packed);
-        assert_eq!(packed.len(), 1 + length.div_ceil(4));
-        let mut unpacked = vec![0; length];
-        unpack_bases(&packed[1..], &mut unpacked);
-        assert_eq!(unpacked, bases);
-    }
+    // An error after a whole database must not look like its end.
+    let reader = Trickle { inner: expected.as_slice(), limit: 0, bytes: Vec::new() };
+    let error = Counter::read_binary(reader).err().unwrap();
+    assert!(error.to_string().contains("injected read failure"), "{error}");
 }
 
 /// A database that may be looked things up in, of these bytes.

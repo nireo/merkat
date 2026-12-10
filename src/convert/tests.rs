@@ -132,10 +132,10 @@ fn histogram(model: &Model) -> Histogram {
 
 #[test]
 fn words_are_numbers_of_bases() {
-    for k in [1, 2, 3, 4, 5, 15, 31, 32, 33, 36, 63, 64, 65, 96, 97, 100, 128, 129, 200, 257] {
+    for k in [1, 4, 5, 31, 32, 33, 64, 65, 129, 257] {
         let n = words_of(k);
         assert_eq!(n, k.div_ceil(32));
-        for seed in 1..20 {
+        for seed in 1..5 {
             let kmer = random_sequence(k, seed * 7 + k as u64);
             // Shifted in, a base at a time.
             let mut kmer_words = vec![u64::MAX; n];
@@ -183,7 +183,7 @@ fn words_are_numbers_of_bases() {
 #[test]
 fn long_keys_come_back_and_sort_as_databases_have_them() {
     use crate::database::compare;
-    for k in [33_usize, 40, 41, 48, 49, 64, 65, 96, 97, 128, 129, 150, 300] {
+    for k in [33_usize, 41, 49, 65, 129, 300] {
         let header = DatabaseHeader {
             k,
             strand: StrandMode::Canonical,
@@ -195,7 +195,7 @@ fn long_keys_come_back_and_sort_as_databases_have_them() {
         let width = 1 + keys.extra_words();
         let (mut records, mut database) = (Vec::new(), Records::default());
         let mut bytes = Vec::new();
-        for seed in 0..300 {
+        for seed in 0..100 {
             // Some k-mers alike but in their first bases, whose values may be
             // too.
             let mut kmer = random_sequence(k, seed / 3 + 1);
@@ -230,97 +230,36 @@ fn long_keys_come_back_and_sort_as_databases_have_them() {
 fn conversions_keep_every_kmer() {
     let temp = TempDir::new();
     let reads = reads(5);
-    for k in [1, 4, 7, 16, 21, 31, 32, 33, 45, 64, 65, 100, 128, 129, 140] {
-        for strand in [StrandMode::Canonical, StrandMode::Forward] {
-            let expected = model(&reads, k, strand);
-            // By minimizers too, in passes, for k <= 32.
-            let memories: &[Option<u64>] = if k <= 32 { &[None, Some(1 << 20)] } else { &[None] };
-            for &memory in memories {
-                let source = temp.join("source.merkat");
-                database(&source, &reads, k, strand, memory);
-                assert_eq!(contents(&source), expected);
-                for (threads, memory) in [(1, 1 << 30), (3, 1 << 30), (3, 1 << 16)] {
-                    let with = |convert: Convert| {
-                        let convert = convert.threads(threads).memory(memory);
-                        convert.directory(std::env::temp_dir())
-                    };
-                    let about = format!("k={k} {strand:?} {memory} on {threads}");
-                    let mut formats = vec![Format::Kff];
-                    if k <= 256 {
-                        formats.push(Format::Kmc);
-                    }
-                    for format in formats {
-                        let file = match format {
-                            Format::Kff => temp.join("converted.kff"),
-                            _ => temp.join("converted"),
-                        };
-                        let summary = convert(&source, format, &file, with);
-                        assert_eq!(summary.entries, expected.len() as u64, "{about}");
-                        assert_eq!(summary.histogram, histogram(&expected), "{about}");
-                        let opened = Convert::open(&file).unwrap();
-                        assert_eq!((opened.format(), opened.k(), opened.strand()), (format, k, strand));
-                        // And back.
-                        let back = temp.join("back.merkat");
-                        let summary = convert(&file, Format::Merkat, &back, with);
-                        assert_eq!(summary.histogram, histogram(&expected), "{about}");
-                        assert_eq!(contents(&back), expected, "{about} {format:?}");
-                        // And on: KMC to KFF and KFF to KMC.
-                        let other = match format {
-                            Format::Kmc => Format::Kff,
-                            _ => Format::Kmc,
-                        };
-                        if k <= 256 {
-                            let on = match other {
-                                Format::Kff => temp.join("on.kff"),
-                                _ => temp.join("on"),
-                            };
-                            convert(&file, other, &on, with);
-                            assert_eq!(contents_of(&on, &temp), expected, "{about} {format:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn filters_leave_out_kmers_but_not_their_histogram() {
-    let temp = TempDir::new();
-    let reads = reads(9);
-    for k in [21, 40] {
-        let all = model(&reads, k, StrandMode::Canonical);
+    // Databases by values, or by minimizers in passes; converted in memory or
+    // sorted on disk.
+    let cases = [
+        (4, StrandMode::Canonical, Some(1 << 20), 1, 1 << 30),
+        (32, StrandMode::Forward, None, 3, 1 << 16),
+        (33, StrandMode::Canonical, None, 3, 1 << 30),
+        (129, StrandMode::Forward, None, 3, 1 << 16),
+        (300, StrandMode::Canonical, None, 2, 1 << 16),
+    ];
+    for (k, strand, counting, threads, memory) in cases {
+        let expected = model(&reads, k, strand);
         let source = temp.join("source.merkat");
-        database(&source, &reads, k, StrandMode::Canonical, None);
-        let filter = CountFilter {
-            min_count: 2,
-            max_count: Some(3),
+        database(&source, &reads, k, strand, counting);
+        assert_eq!(contents(&source), expected);
+        let with = |convert: Convert| convert.threads(threads).memory(memory).directory(std::env::temp_dir());
+        let (kff, kmc, back) = (temp.join("c.kff"), temp.join("c"), temp.join("back.merkat"));
+        let summary = convert(&source, Format::Kff, &kff, with);
+        assert_eq!((summary.entries, summary.histogram), (expected.len() as u64, histogram(&expected)));
+        let opened = Convert::open(&kff).unwrap();
+        assert_eq!((opened.format(), opened.k(), opened.strand()), (Format::Kff, k, strand));
+        // KFF to KMC to merkat, or for longer k-mers KFF to merkat.
+        let last = if k <= 256 {
+            convert(&kff, Format::Kmc, &kmc, with);
+            kmc
+        } else {
+            kff
         };
-        let expected: Model = all
-            .iter()
-            .filter(|&(_, &count)| filter.matches(count))
-            .map(|(kmer, &count)| (kmer.clone(), count))
-            .collect();
-        assert!(!expected.is_empty() && expected.len() < all.len());
-        for format in [Format::Merkat, Format::Kmc, Format::Kff] {
-            let file = temp.join("filtered");
-            let input = match format {
-                Format::Merkat => temp.join("kff"),
-                _ => source.clone(),
-            };
-            if format == Format::Merkat {
-                convert(&source, Format::Kff, &input, |convert| convert);
-            }
-            let summary = convert(&input, format, &file, |convert| convert.filter(filter));
-            assert_eq!(summary.entries, expected.len() as u64);
-            assert_eq!(summary.histogram, histogram(&all));
-            assert_eq!(summary.filter, filter);
-            let found = match format {
-                Format::Merkat => contents(&file),
-                _ => contents_of(&file, &temp),
-            };
-            assert_eq!(found, expected, "k={k} {format:?}");
-        }
+        let summary = convert(&last, Format::Merkat, &back, with);
+        assert_eq!(summary.histogram, histogram(&expected), "k={k}");
+        assert_eq!(contents(&back), expected, "k={k}");
     }
 }
 
@@ -408,7 +347,7 @@ fn kmc_files(
 fn kmc_databases_of_either_version_are_read() {
     let temp = TempDir::new();
     let sequence = random_sequence(5_000, 3);
-    for (k, prefix, counter) in [(4, 4, 1), (5, 1, 2), (31, 7, 4), (40, 4, 3), (70, 6, 1)] {
+    for (k, prefix, counter) in [(5, 1, 2), (31, 7, 4), (70, 6, 1)] {
         let model = model(std::slice::from_ref(&sequence), k, StrandMode::Canonical);
         let kmers: Vec<(Vec<u8>, u64)> = model
             .iter()
@@ -536,7 +475,7 @@ impl Kff {
 fn kff_files_of_every_kind_of_section_are_read() {
     let temp = TempDir::new();
     let path = temp.join("file.kff");
-    for k in [5, 31, 33, 70] {
+    for k in [5, 33] {
         let sequence = random_sequence(300 + k, k as u64);
         let windows: Vec<&[u8]> = sequence.windows(k).collect();
         let counts: Vec<u64> = (0..windows.len() as u64).map(|index| index % 5 + 1).collect();

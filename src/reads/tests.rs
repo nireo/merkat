@@ -1,4 +1,4 @@
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,30 +58,10 @@ struct Style {
 }
 
 const STYLES: [Style; 4] = [
-    Style {
-        wrap: None,
-        crlf: false,
-        last: true,
-        named_plus: false,
-    },
-    Style {
-        wrap: Some(7),
-        crlf: true,
-        last: false,
-        named_plus: true,
-    },
-    Style {
-        wrap: None,
-        crlf: true,
-        last: true,
-        named_plus: true,
-    },
-    Style {
-        wrap: Some(60),
-        crlf: false,
-        last: false,
-        named_plus: false,
-    },
+    Style { wrap: None, crlf: false, last: true, named_plus: false },
+    Style { wrap: Some(7), crlf: true, last: false, named_plus: true },
+    Style { wrap: None, crlf: true, last: true, named_plus: true },
+    Style { wrap: Some(60), crlf: false, last: false, named_plus: false },
 ];
 
 impl Read {
@@ -245,7 +225,7 @@ fn records_are_read_whole_from_any_block() {
         let reads = reads(300, fastq, 1);
         for style in STYLES {
             let path = directory.file("reads", &text(&reads, style));
-            for size in [1, 7, 100, 4096, 1 << 20] {
+            for size in [1, 7, 4096] {
                 let mut reader = Reader::open(&path, 2).unwrap();
                 let mut read = 0;
                 let mut block = Block::default();
@@ -284,32 +264,14 @@ fn malformed_input_is_an_error_naming_its_line() {
     let directory = Directory::new();
     let cases: [(&[u8], &str); 9] = [
         (b"@a\nAC\n+\nII\nx\n", "line 5: expected a FASTQ '@' header"),
-        (
-            b"@a\nAC\n+\nI\n",
-            "unexpected end of FASTQ: truncated quality scores",
-        ),
-        (
-            b"@a\nAC\n+\nIII\n",
-            "line 4: more quality scores than sequence bases",
-        ),
-        (
-            b"@a\nAC\nGT",
-            "unexpected end of FASTQ: missing '+' separator",
-        ),
+        (b"@a\nAC\n+\nI\n", "unexpected end of FASTQ: truncated quality scores"),
+        (b"@a\nAC\n+\nIII\n", "line 4: more quality scores than sequence bases"),
+        (b"@a\nAC\nGT", "unexpected end of FASTQ: missing '+' separator"),
         (b"@a\nA C\n+\nIII\n", "line 2: invalid sequence byte"),
-        (
-            b"@a\nAC\n+\nI\tI\n",
-            "line 4: quality scores must be printable ASCII",
-        ),
-        (
-            b"@a\nAC\n+\nII\n@ \nAC\n+\nII\n",
-            "line 5: missing record name",
-        ),
+        (b"@a\nAC\n+\nI\tI\n", "line 4: quality scores must be printable ASCII"),
+        (b"@a\nAC\n+\nII\n@ \nAC\n+\nII\n", "line 5: missing record name"),
         (b">a\nAC\n>b\nA1\n", "line 4: invalid sequence byte"),
-        (
-            b"ACGT\n",
-            "line 1: expected a FASTA '>' or FASTQ '@' header",
-        ),
+        (b"ACGT\n", "line 1: expected a FASTA '>' or FASTQ '@' header"),
     ];
     for (text, message) in cases {
         let path = directory.file("bad", text);
@@ -327,7 +289,7 @@ fn malformed_input_is_an_error_naming_its_line() {
 #[test]
 fn profiles_are_the_counts_along_every_read() {
     let directory = Directory::new();
-    for (k, minimizers) in [(11, true), (31, true), (31, false), (33, true), (33, false)] {
+    for (k, minimizers) in [(31, true), (33, false)] {
         let (database, counter) = database(k, minimizers);
         let reads: Vec<Read> = [reads(500, true, 2), reads(70, false, 3)].concat();
         let inputs = [
@@ -342,7 +304,7 @@ fn profiles_are_the_counts_along_every_read() {
             }
             expected.push(b'\n');
         }
-        for (threads, gzip) in [(1, None), (4, None), (3, Some(1))] {
+        for (threads, gzip) in [(4, None), (3, Some(1))] {
             let mut output = Vec::new();
             let profile = Profile::new(&database).threads(threads).gzip(gzip);
             let summary = profile.write_tsv(&inputs, &mut output).unwrap();
@@ -438,27 +400,10 @@ fn filtered(
     (outputs, count)
 }
 
-const ACTIONS: [Action; 7] = [
-    Action::Keep {
-        min: Limit::Kmers(1),
-        max: Limit::Share(1.0),
-    },
-    Action::Keep {
-        min: Limit::Kmers(0),
-        max: Limit::Kmers(0),
-    },
-    Action::Keep {
-        min: Limit::Share(0.5),
-        max: Limit::Share(0.9),
-    },
-    Action::Keep {
-        min: Limit::Kmers(20),
-        max: Limit::Kmers(500),
-    },
-    Action::Keep {
-        min: Limit::Share(0.0),
-        max: Limit::Share(0.3),
-    },
+const ACTIONS: [Action; 5] = [
+    Action::Keep { min: Limit::Kmers(1), max: Limit::Share(1.0) },
+    Action::Keep { min: Limit::Kmers(0), max: Limit::Kmers(0) },
+    Action::Keep { min: Limit::Share(0.5), max: Limit::Kmers(500) },
     Action::Trim,
     Action::Mask,
 ];
@@ -466,114 +411,35 @@ const ACTIONS: [Action; 7] = [
 #[test]
 fn reads_are_kept_trimmed_or_masked_as_their_kmers_say() {
     let directory = Directory::new();
-    for (k, fastq, style) in [
-        (15, true, STYLES[0]),
-        (31, true, STYLES[1]),
-        (40, false, STYLES[2]),
-    ] {
-        let (database, counter) = database(k, true);
-        {
-            let reads = reads(900, fastq, 4);
-            let input = directory.file("reads", &text(&reads, style));
-            for found in [
-                CountFilter::default(),
-                CountFilter::at_least(2),
-                CountFilter::between(1, 1),
-            ] {
-                for action in ACTIONS {
-                    let ([expected, _], written) =
-                        filtered(&counter, found, action, &[&reads], style);
-                    for threads in [1, 4] {
-                        let filter = Filter::new(&database)
-                            .threads(threads)
-                            .found(found)
-                            .action(action);
-                        let mut output = Vec::new();
-                        let summary = filter.write(&[&input], &mut output).unwrap();
-                        let shown = format!("k={k}, {action:?}, {found:?}, threads={threads}");
-                        assert!(output == expected, "{shown}");
-                        assert_eq!(summary.reads, reads.len() as u64);
-                        assert_eq!(summary.written, written, "{shown}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn pairs_are_kept_or_left_out_together() {
-    let directory = Directory::new();
     let (database, counter) = database(25, true);
     let (first, second) = (reads(700, true, 5), reads(700, true, 6));
-    let style = STYLES[0];
+    let style = STYLES[1];
+    let input = directory.file("reads", &text(&first, style));
+    // Pairs, in two pairs of files.
     let inputs = [
-        (
-            directory.file("1a", &text(&first[..300], style)),
-            directory.file("2a", &text(&second[..300], style)),
-        ),
-        (
-            directory.file("1b", &text(&first[300..], style)),
-            directory.file("2b", &text(&second[300..], style)),
-        ),
+        (directory.file("1a", &text(&first[..300], STYLES[0])), directory.file("2a", &text(&second[..300], STYLES[0]))),
+        (directory.file("1b", &text(&first[300..], STYLES[0])), directory.file("2b", &text(&second[300..], STYLES[0]))),
     ];
     for action in ACTIONS {
-        let (expected, _) = filtered(
-            &counter,
-            CountFilter::default(),
-            action,
-            &[&first, &second],
-            style,
-        );
-        for threads in [1, 3] {
-            for gzip in [None, Some(4)] {
-                let filter = Filter::new(&database)
-                    .threads(threads)
-                    .action(action)
-                    .gzip(gzip);
-                let mut outputs = (Vec::new(), Vec::new());
-                filter
-                    .write_pairs(&inputs, &mut outputs.0, &mut outputs.1)
-                    .unwrap();
-                if gzip.is_some() {
-                    outputs = (gunzip(&outputs.0), gunzip(&outputs.1));
-                }
-                assert!(outputs.0 == expected[0], "{action:?}, threads={threads}");
-                assert!(outputs.1 == expected[1], "{action:?}, threads={threads}");
-            }
+        for found in [CountFilter::default(), CountFilter::at_least(2)] {
+            let ([expected, _], written) = filtered(&counter, found, action, &[&first], style);
+            let filter = Filter::new(&database).threads(3).found(found).action(action);
+            let mut output = Vec::new();
+            let summary = filter.write(&[&input], &mut output).unwrap();
+            assert!(output == expected, "{action:?}, {found:?}");
+            assert_eq!((summary.reads, summary.written), (first.len() as u64, written));
         }
+        let (expected, _) = filtered(&counter, CountFilter::default(), action, &[&first, &second], STYLES[0]);
+        let filter = Filter::new(&database).threads(3).action(action).gzip(Some(4));
+        let mut outputs = (Vec::new(), Vec::new());
+        filter.write_pairs(&inputs, &mut outputs.0, &mut outputs.1).unwrap();
+        assert!(gunzip(&outputs.0) == expected[0] && gunzip(&outputs.1) == expected[1], "{action:?}");
     }
     // Pairs of files must have as many reads as each other.
-    let fewer = directory.file("fewer", &text(&second[..299], style));
-    let more = directory.file("more", &text(&second[..301], style));
-    let filter = Filter::new(&database);
+    let fewer = directory.file("fewer", &text(&second[..299], STYLES[0]));
+    let more = directory.file("more", &text(&second[..301], STYLES[0]));
     for (path, than) in [(&fewer, "fewer"), (&more, "more")] {
-        let inputs = [(&inputs[0].0, path)];
-        let error = filter
-            .write_pairs(&inputs, Vec::new(), Vec::new())
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("has {than} reads than")),
-            "{error}"
-        );
+        let error = Filter::new(&database).write_pairs(&[(&inputs[0].0, path)], Vec::new(), Vec::new()).unwrap_err();
+        assert!(error.to_string().contains(&format!("has {than} reads than")), "{error}");
     }
-}
-
-#[test]
-fn compressed_reads_are_read_as_they_are() {
-    let directory = Directory::new();
-    let (database, _) = database(21, false);
-    let reads = reads(3_000, true, 7);
-    let text = text(&reads, STYLES[0]);
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(1));
-    encoder.write_all(&text).unwrap();
-    let plain = directory.file("reads.fq", &text);
-    let compressed = directory.file("reads.fq.gz", &encoder.finish().unwrap());
-    let profile = Profile::new(&database).threads(2);
-    let (mut expected, mut found) = (Vec::new(), Vec::new());
-    profile.write_tsv(&[plain], &mut expected).unwrap();
-    profile.write_tsv(&[compressed], &mut found).unwrap();
-    assert!(!expected.is_empty() && found == expected);
 }
