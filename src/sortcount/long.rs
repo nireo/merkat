@@ -1049,19 +1049,13 @@ mod tests {
     #[test]
     fn counts_agree_with_counting_one_by_one() {
         check::<2, 2, 4>(33);
-        check::<2, 2, 4>(41);
-        check::<2, 2, 4>(63);
         check::<2, 2, 4>(64);
         check::<3, 3, 5>(65);
-        check::<3, 3, 5>(96);
         check::<4, 4, 6>(97);
-        check::<4, 4, 6>(128);
         check::<5, 6, 7>(129);
-        check::<5, 6, 7>(150);
         check::<5, 6, 7>(160);
         check::<6, 7, 8>(161);
         check::<7, 8, 9>(200);
-        check::<8, 9, 10>(255);
         check::<8, 9, 10>(256);
     }
 

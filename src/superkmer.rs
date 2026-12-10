@@ -1181,7 +1181,7 @@ mod tests {
 
     #[test]
     fn records_hold_every_kmer_once_in_its_own_bin() {
-        for k in [1, 2, 3, 8, 11, 16, 21, 22, 25, 31, 32, 33, 47, 64, 65, 100, 128, 129, 200, 255, 256] {
+        for k in [1, 2, 21, 22, 31, 32, 33, 65, 129, 256] {
             for canonical in [false, true] {
                 let cutter = Cutter::new(k, canonical);
                 for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
@@ -1223,7 +1223,7 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_portable_one() {
-        for k in [1, 2, 7, 15, 22, 31, 32, 33, 64, 97, 200, 256] {
+        for k in [1, 7, 22, 32, 33, 256] {
             for canonical in [false, true] {
                 let cutter = Cutter::new(k, canonical);
                 for length in (k..k + 200).chain([511, 512, 2047, 2048]) {

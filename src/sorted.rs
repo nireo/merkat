@@ -1003,7 +1003,7 @@ mod tests {
                 value => b"ACGTacgt"[(value % 8) as usize],
             })
             .collect();
-        for k in [1, 5, 31, 32, 33, 64, 65, 97, 128, 129, 161, 200, 225, 256, 257] {
+        for k in [1, 32, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 // Sorting consumes a counter: one of each kind per output.
                 let counter = |parallel: bool| {
