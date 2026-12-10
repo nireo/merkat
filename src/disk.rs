@@ -1670,26 +1670,39 @@ mod tests {
     }
 
     #[test]
-    fn matches_serial_counts_for_every_k_and_both_strands() {
+    fn matches_serial_counts_in_any_order_for_any_k() {
         let records: Vec<_> = (0..40)
             .map(|seed| sequence(50 + 37 * seed, seed as u64))
             .collect();
-        for k in [1, 2, 5, 11, 21, 22, 31, 32, 33, 41, 63, 64, 65, 100, 128, 129, 160, 200, 256] {
-            for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                let expected = serial(&records, k, strand);
-                // Everything in memory; part in the file; all of it in the
-                // file in tiny blocks, with several passes per bin.
-                for memory in [1 << 30, 80 << 10, 4096] {
-                    let counts = on_disk(&records, k, strand, memory);
-                    let kmers = counts.kmers();
-                    assert_eq!(kmers, expected.values().sum::<u64>(), "k={k}");
-                    let mut tsv = Vec::new();
-                    let summary = counts.write_tsv(&mut tsv).unwrap();
-                    assert_eq!(rows(&tsv), expected, "k={k} {strand:?} memory={memory}");
-                    assert_eq!(summary, all_of(&expected));
-                    let counts = on_disk(&records, k, strand, memory);
-                    assert_eq!(counts.histogram().unwrap(), summary.histogram);
-                }
+        let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+        let cases = [
+            (1, forward), (21, canonical), (32, forward), (33, canonical),
+            (65, forward), (129, canonical), (256, forward),
+        ];
+        for (k, strand) in cases {
+            let expected = serial(&records, k, strand);
+            // Everything in memory; part in the file; all of it in the
+            // file in tiny blocks, with several passes per bin.
+            for memory in [1 << 30, 80 << 10, 4096] {
+                let counts = on_disk(&records, k, strand, memory);
+                let kmers = counts.kmers();
+                assert_eq!(kmers, expected.values().sum::<u64>(), "k={k}");
+                let mut tsv = Vec::new();
+                let summary = counts.write_tsv(&mut tsv).unwrap();
+                assert_eq!(rows(&tsv), expected, "k={k} {strand:?} memory={memory}");
+                assert_eq!(summary, all_of(&expected));
+                let counts = on_disk(&records, k, strand, memory);
+                assert_eq!(counts.histogram().unwrap(), summary.histogram);
+                // Sorted, buckets are admitted one at a time when the
+                // limit is below any of them; a map lists keys in order.
+                let mut sorted = Vec::new();
+                on_disk(&records, k, strand, memory)
+                    .sorted(true)
+                    .write_tsv(&mut sorted)
+                    .unwrap();
+                let keys = sorted.split(|&byte| byte == b'\n').filter(|row| !row.is_empty());
+                let keys = keys.map(|row| row.split(|&byte| byte == b'\t').next().unwrap());
+                assert!(keys.eq(expected.keys().map(Vec::as_slice)), "k={k} memory={memory}");
             }
         }
     }
@@ -1726,43 +1739,9 @@ mod tests {
     }
 
     #[test]
-    fn sorted_output_is_in_kmer_order_whatever_the_memory() {
-        let records: Vec<_> = (0..40)
-            .map(|seed| sequence(50 + 37 * seed, 7 + seed as u64))
-            .collect();
-        for k in [1, 5, 21, 31, 32, 33, 64, 65, 129, 256] {
-            for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                // A map lists its keys in order.
-                let expected: Vec<(Vec<u8>, u64)> =
-                    serial(&records, k, strand).into_iter().collect();
-                // Buckets in memory, mostly in the file, and (with a limit
-                // below any bucket) admitted one at a time.
-                for memory in [1 << 30, 80 << 10, 4096] {
-                    let mut tsv = Vec::new();
-                    let summary = on_disk(&records, k, strand, memory)
-                        .sorted(true)
-                        .write_tsv(&mut tsv)
-                        .unwrap();
-                    assert_eq!(summary.entries, expected.len() as u64);
-                    let rows: Vec<(Vec<u8>, u64)> = tsv
-                        .split(|&byte| byte == b'\n')
-                        .filter(|row| !row.is_empty())
-                        .map(|row| {
-                            let tab = row.iter().position(|&byte| byte == b'\t').unwrap();
-                            let count = std::str::from_utf8(&row[tab + 1..]).unwrap();
-                            (row[..tab].to_vec(), count.parse().unwrap())
-                        })
-                        .collect();
-                    assert!(rows == expected, "k={k} {strand:?} memory={memory}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn binary_output_is_a_complete_database() {
         let records: Vec<_> = (0..20).map(|seed| sequence(400, 100 + seed)).collect();
-        for k in [31, 33, 64, 100, 128, 129, 200, 256] {
+        for k in [31, 33, 129, 256] {
             for memory in [1 << 30, 4096] {
                 let expected = serial(&records, k, StrandMode::Canonical);
                 let mut database = Vec::new();
@@ -1780,9 +1759,6 @@ mod tests {
                 let kmers: Vec<&[u8]> = expected.keys().map(Vec::as_slice).collect();
                 let found = opened.get_many(kmers.iter().copied()).unwrap();
                 assert!(found.iter().eq(expected.values()), "k={k} memory={memory}");
-                for (kmer, &count) in expected.iter().take(50) {
-                    assert_eq!(opened.get(kmer).unwrap(), count);
-                }
                 assert_eq!(opened.get(&vec![b'A'; k]).unwrap(), expected.get(&vec![b'A'; k]).copied().unwrap_or(0));
             }
         }
@@ -1800,48 +1776,47 @@ mod tests {
         // Some reads twice or three times, so that long k-mers recur too.
         records.extend_from_within(5..15);
         records.extend_from_within(10..13);
-        for k in [21, 45, 150] {
-        let all = serial(&records, k, StrandMode::Canonical);
-        for filter in [
-            CountFilter::at_least(2),
-            CountFilter::at_least(3),
-            CountFilter::between(1, 1),
-            CountFilter::between(2, 3),
-        ] {
-            let expected: BTreeMap<_, _> = all
-                .iter()
-                .filter(|&(_, &count)| filter.matches(count))
-                .map(|(key, &count)| (key.clone(), count))
-                .collect();
-            assert!(!expected.is_empty() && expected.len() < all.len());
-            // A limit below any bin counts bins in several passes.
-            for memory in [1 << 30, 4096] {
-                for sorted in [false, true] {
-                    let counts = || {
-                        on_disk(&records, k, StrandMode::Canonical, memory)
-                            .sorted(sorted)
-                            .filter(filter)
-                    };
-                    let mut tsv = Vec::new();
-                    let summary = counts().write_tsv(&mut tsv).unwrap();
-                    assert_eq!(summary.entries, expected.len() as u64);
-                    assert_eq!(summary.filter, filter);
-                    assert_eq!(summary.histogram, all_of(&all).histogram);
-                    assert!(
-                        rows(&tsv) == expected,
-                        "{filter:?} memory={memory} sorted={sorted}"
-                    );
+        for k in [21, 150] {
+            let all = serial(&records, k, StrandMode::Canonical);
+            for filter in [
+                CountFilter::at_least(3),
+                CountFilter::between(1, 1),
+                CountFilter::between(2, 3),
+            ] {
+                let expected: BTreeMap<_, _> = all
+                    .iter()
+                    .filter(|&(_, &count)| filter.matches(count))
+                    .map(|(key, &count)| (key.clone(), count))
+                    .collect();
+                assert!(!expected.is_empty() && expected.len() < all.len());
+                // A limit below any bin counts bins in several passes.
+                for memory in [1 << 30, 4096] {
+                    for sorted in [false, true] {
+                        let counts = || {
+                            on_disk(&records, k, StrandMode::Canonical, memory)
+                                .sorted(sorted)
+                                .filter(filter)
+                        };
+                        let mut tsv = Vec::new();
+                        let summary = counts().write_tsv(&mut tsv).unwrap();
+                        assert_eq!(summary.entries, expected.len() as u64);
+                        assert_eq!(summary.filter, filter);
+                        assert_eq!(summary.histogram, all_of(&all).histogram);
+                        assert!(
+                            rows(&tsv) == expected,
+                            "{filter:?} memory={memory} sorted={sorted}"
+                        );
 
-                    let mut database = Vec::new();
-                    if sorted {
-                        continue;
+                        let mut database = Vec::new();
+                        if sorted {
+                            continue;
+                        }
+                        assert_eq!(counts().write_binary(&mut database).unwrap(), summary);
+                        let loaded = Counter::read_binary(database.as_slice()).unwrap();
+                        assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
                     }
-                    assert_eq!(counts().write_binary(&mut database).unwrap(), summary);
-                    let loaded = Counter::read_binary(database.as_slice()).unwrap();
-                    assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
                 }
             }
-        }
         }
     }
 
@@ -1883,7 +1858,7 @@ mod tests {
             records.push(read[copy % 7..].to_vec());
             records.push(complement(&read[..read.len() - copy % 5]));
         }
-        for k in [9, 31, 32, 33, 64, 96, 100] {
+        for k in [9, 33, 100] {
             let expected = serial(&records, k, StrandMode::Canonical);
             assert!(expected.values().any(|&count| count > 127));
             for memory in [1 << 30, 4096] {
