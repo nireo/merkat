@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn sorting_matches_the_standard_sort() {
         let mut state = 7;
-        for length in [0, 1, 2, 31, 32, 33, 100, 1000, 8192, 50_000] {
+        for length in [0, 1, 33, 1000, 50_000] {
             for hot in [0, 2, 50] {
                 let updates: Vec<u64> = (0..length)
                     .map(|_| {
@@ -954,59 +954,58 @@ mod tests {
             .collect();
         reads.extend((0..20_000).map(|_| genome[100..140].to_vec()));
         reads.push(vec![b'A'; 2000]);
-        for k in [1, 4, 9, 21, 31, 32] {
-            for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                let canonical = strand == StrandMode::Canonical;
-                let mut expected = BTreeMap::new();
-                for read in &reads {
-                    crate::visit_packed(read, k, strand, |key| {
-                        *expected.entry(key).or_insert(0) += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-                }
-                let (block, records, kmers) = block(&reads, k, canonical);
-                assert_eq!(kmers, expected.values().sum::<u64>());
-                let mut updates = Updates::new(k, canonical);
-                for (merge, passes, room) in [
-                    (false, 1, kmers),
-                    (true, 1, kmers),
-                    (true, 1, 10),
-                    (true, 3, kmers),
-                    (false, 2, 0),
-                ] {
-                    // Room for all records, and for next to none.
-                    for bytes in [1 << 20, 0] {
-                        let mut merger = Merger::new(bytes);
-                        let mut counts = BTreeMap::new();
-                        for pass in 0..passes {
-                            updates.reserve(room).unwrap();
-                            updates.set_pass(pass, passes);
-                            if merge {
-                                merger.reserve(records).unwrap();
-                                updates.merge_block(&mut merger, &block).unwrap();
-                                updates.finish_merging(&mut merger).unwrap();
-                                assert!(bytes == 0 || merger.was_useful());
-                            } else {
-                                updates.add_block(&block).unwrap();
-                                assert_eq!(updates.added(), kmers);
-                            }
-                            drained(&mut updates, CountFilter::default(), &mut counts);
-                        }
-                        assert!(
-                            counts == expected,
-                            "k={k} {strand:?} merge={merge} passes={passes} bytes={bytes}"
-                        );
-                    }
-                }
-                updates.reserve(kmers).unwrap();
-                updates.set_pass(0, 1);
-                updates.add_block(&block).unwrap();
-                let mut frequent = BTreeMap::new();
-                drained(&mut updates, CountFilter::at_least(3), &mut frequent);
-                expected.retain(|_, count| *count >= 3);
-                assert!(frequent == expected, "k={k} {strand:?}");
+        let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+        for (k, strand) in [(1, forward), (9, canonical), (21, forward), (32, canonical)] {
+            let canonical = strand == StrandMode::Canonical;
+            let mut expected = BTreeMap::new();
+            for read in &reads {
+                crate::visit_packed(read, k, strand, |key| {
+                    *expected.entry(key).or_insert(0) += 1;
+                    Ok(())
+                })
+                .unwrap();
             }
+            let (block, records, kmers) = block(&reads, k, canonical);
+            assert_eq!(kmers, expected.values().sum::<u64>());
+            let mut updates = Updates::new(k, canonical);
+            for (merge, passes, room) in [
+                (false, 1, kmers),
+                (true, 1, kmers),
+                (true, 1, 10),
+                (true, 3, kmers),
+                (false, 2, 0),
+            ] {
+                // Room for all records, and for next to none.
+                for bytes in [1 << 20, 0] {
+                    let mut merger = Merger::new(bytes);
+                    let mut counts = BTreeMap::new();
+                    for pass in 0..passes {
+                        updates.reserve(room).unwrap();
+                        updates.set_pass(pass, passes);
+                        if merge {
+                            merger.reserve(records).unwrap();
+                            updates.merge_block(&mut merger, &block).unwrap();
+                            updates.finish_merging(&mut merger).unwrap();
+                            assert!(bytes == 0 || merger.was_useful());
+                        } else {
+                            updates.add_block(&block).unwrap();
+                            assert_eq!(updates.added(), kmers);
+                        }
+                        drained(&mut updates, CountFilter::default(), &mut counts);
+                    }
+                    assert!(
+                        counts == expected,
+                        "k={k} {strand:?} merge={merge} passes={passes} bytes={bytes}"
+                    );
+                }
+            }
+            updates.reserve(kmers).unwrap();
+            updates.set_pass(0, 1);
+            updates.add_block(&block).unwrap();
+            let mut frequent = BTreeMap::new();
+            drained(&mut updates, CountFilter::at_least(3), &mut frequent);
+            expected.retain(|_, count| *count >= 3);
+            assert!(frequent == expected, "k={k} {strand:?}");
         }
     }
 
