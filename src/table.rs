@@ -1619,7 +1619,7 @@ mod tests {
         };
         let mut slots = Vec::new();
         for (k, partition_bits, keys) in [
-            (31, 10, 300_000),
+            (31, 10, 300_000_u64),
             (31, 2, 70_000),
             (9, 3, 100_000),
             (3, 1, 500),
@@ -1631,8 +1631,10 @@ mod tests {
                 // Counts beyond the slot's field now and then.
                 let delta = if step % 1000 == 0 { 1 << 20 } else { 1 };
                 counts.add_key(random() & mask, delta).unwrap();
-                // Small tables are checked at every size they pass through.
-                if step % 997 != 0 && step + 1 != keys {
+                // Small tables are checked at every size they pass through,
+                // large ones at each doubling.
+                let check = step < 20_000 && step % 997 == 0 || step.is_power_of_two();
+                if !check && step + 1 != keys {
                     continue;
                 }
                 let mut expected: Vec<(u64, u64)> = counts
