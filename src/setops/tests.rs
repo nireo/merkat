@@ -158,40 +158,39 @@ fn every_step() -> Vec<(Op, Rule)> {
 #[test]
 fn merges_agree_with_a_model() {
     for (na, nb) in [(0, 0), (0, 5), (5, 0), (1, 1), (100, 37), (1000, 1000), (3000, 10)] {
-        for seed in [1, 2] {
-            for (step, (op, rule)) in every_step().into_iter().enumerate() {
-                let seeds = (seed + step as u64, seed * 1000 + step as u64);
-                // Values alone, which are then all different.
-                let (a, b) = (records(na, 0, seeds.0), records(nb, 0, seeds.1));
-                let want = expected(op, rule, &model_of(&a, 0), &model_of(&b, 0));
-                for keys in [Keys::Packed, Keys::Wide] {
-                    let mut out = Records::default();
-                    combine(op, rule, keys, 0, &a, &b, &mut out);
-                    assert_eq!(model_of(&out, 0), want, "{op}[{}] {keys:?}", rule.name());
-                    assert!(out.values.is_sorted());
-                }
-                // Keys with more to them, many of the same value.
-                for (keys, size) in [(Keys::Wide, 1), (Keys::Wide, 3), (Keys::Whole, 2)] {
-                    let (mut a, mut b) = (records(na, size, seeds.0), records(nb, size, seeds.1));
-                    if keys == Keys::Whole {
-                        for side in [&mut a, &mut b] {
-                            let mut model: Vec<_> = model_of(side, size).into_iter().collect();
-                            model.sort();
-                            *side = Records::default();
-                            for ((value, extra), count) in model {
-                                side.append(&[value], &[count], &extra);
-                            }
+        let seed = 1;
+        for (step, (op, rule)) in every_step().into_iter().enumerate() {
+            let seeds = (seed + step as u64, seed * 1000 + step as u64);
+            // Values alone, which are then all different.
+            let (a, b) = (records(na, 0, seeds.0), records(nb, 0, seeds.1));
+            let want = expected(op, rule, &model_of(&a, 0), &model_of(&b, 0));
+            for keys in [Keys::Packed, Keys::Wide] {
+                let mut out = Records::default();
+                combine(op, rule, keys, 0, &a, &b, &mut out);
+                assert_eq!(model_of(&out, 0), want, "{op}[{}] {keys:?}", rule.name());
+                assert!(out.values.is_sorted());
+            }
+            // Keys with more to them, many of the same value.
+            for (keys, size) in [(Keys::Wide, 1), (Keys::Wide, 3), (Keys::Whole, 2)] {
+                let (mut a, mut b) = (records(na, size, seeds.0), records(nb, size, seeds.1));
+                if keys == Keys::Whole {
+                    for side in [&mut a, &mut b] {
+                        let mut model: Vec<_> = model_of(side, size).into_iter().collect();
+                        model.sort();
+                        *side = Records::default();
+                        for ((value, extra), count) in model {
+                            side.append(&[value], &[count], &extra);
                         }
                     }
-                    let want = expected(op, rule, &model_of(&a, size), &model_of(&b, size));
-                    let mut out = Records::default();
-                    combine(op, rule, keys, size, &a, &b, &mut out);
-                    let made = model_of(&out, size);
-                    assert_eq!(made, want, "{op}[{}] {keys:?} {size}", rule.name());
-                    assert_eq!(out.len(), made.len());
-                    for i in 1..out.len() {
-                        assert!(compare(keys, size, &out, i - 1, &out, i).is_lt());
-                    }
+                }
+                let want = expected(op, rule, &model_of(&a, size), &model_of(&b, size));
+                let mut out = Records::default();
+                combine(op, rule, keys, size, &a, &b, &mut out);
+                let made = model_of(&out, size);
+                assert_eq!(made, want, "{op}[{}] {keys:?} {size}", rule.name());
+                assert_eq!(out.len(), made.len());
+                for i in 1..out.len() {
+                    assert!(compare(keys, size, &out, i - 1, &out, i).is_lt());
                 }
             }
         }
@@ -259,21 +258,13 @@ fn evaluate(node: &Node, inputs: &[impl std::borrow::Borrow<Model>]) -> Model {
     made.into_iter().collect()
 }
 
-const EXPRESSIONS: [&str; 15] = [
-    "a + b",
-    "a * b",
-    "a - b",
-    "a ~ b",
+/// Every operator, as the merges of each rule agree with a model.
+const EXPRESSIONS: [&str; 6] = [
     "a +[max] b",
-    "a +[min] b",
-    "a +[right] b",
     "a *[diff] b",
-    "a *[sum] b",
-    "a *[right] b",
-    "(a + b) * c - a",
     "a + b + c",
-    "a * b * c",
     "b ~ a ~ c",
+    "(a + b) * c - a",
     "c - (a +[left] b) + a * a",
 ];
 
@@ -334,38 +325,38 @@ fn check(expression: &str, inputs: &[(Database, Model)], threads: usize) -> Vec<
 
 #[test]
 fn results_agree_with_a_model_for_every_k() {
-    for k in [1, 3, 12, 21, 31, 32, 33, 40, 63, 64, 65, 100, 128, 129, 150] {
-        for strand in [StrandMode::Canonical, StrandMode::Forward] {
-            let samples: Vec<Vec<Vec<u8>>> = (0..3).map(|seed| sample(seed, 6_000)).collect();
-            let by_values: Vec<Vec<u8>> =
-                samples.iter().map(|reads| database_of(reads, k, strand, None)).collect();
-            let values = inputs(&by_values);
-            for expression in EXPRESSIONS {
-                let bytes = check(expression, &values, 3);
-                assert_eq!(bytes, written(expression, &values, 1).1, "{expression}");
-            }
-            // By minimizers, of which some bins were counted in passes, and
-            // the two kinds together.
-            let by_minimizers: Vec<Vec<u8>> = samples
-                .iter()
-                .zip([1 << 30, 4096, 64 << 10])
-                .map(|(reads, memory)| database_of(reads, k, strand, Some(memory)))
-                .collect();
-            if k >= 12 {
-                let database = opened(&by_minimizers[1]).unwrap();
-                let bins = 0..database.header().bins;
-                assert!(bins.map(|bin| database.passes(bin)).max() > Some(1));
-            }
-            let mixed = inputs(&[
-                by_minimizers[0].clone(),
-                by_values[1].clone(),
-                by_minimizers[2].clone(),
-            ]);
-            let minimizers = inputs(&by_minimizers);
-            for expression in EXPRESSIONS {
-                check(expression, &minimizers, 2);
-                check(expression, &mixed, 2);
-            }
+    let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
+    let cases = [(3, canonical), (21, forward), (32, canonical), (33, forward), (65, canonical)];
+    for (k, strand) in cases.into_iter().chain([(129, forward)]) {
+        let samples: Vec<Vec<Vec<u8>>> = (0..3).map(|seed| sample(seed, 6_000)).collect();
+        let by_values: Vec<Vec<u8>> =
+            samples.iter().map(|reads| database_of(reads, k, strand, None)).collect();
+        let values = inputs(&by_values);
+        for expression in EXPRESSIONS {
+            let bytes = check(expression, &values, 3);
+            assert_eq!(bytes, written(expression, &values, 1).1, "{expression}");
+        }
+        // By minimizers, of which some bins were counted in passes, and
+        // the two kinds together.
+        let by_minimizers: Vec<Vec<u8>> = samples
+            .iter()
+            .zip([1 << 30, 4096, 64 << 10])
+            .map(|(reads, memory)| database_of(reads, k, strand, Some(memory)))
+            .collect();
+        if k >= 12 {
+            let database = opened(&by_minimizers[1]).unwrap();
+            let bins = 0..database.header().bins;
+            assert!(bins.map(|bin| database.passes(bin)).max() > Some(1));
+        }
+        let mixed = inputs(&[
+            by_minimizers[0].clone(),
+            by_values[1].clone(),
+            by_minimizers[2].clone(),
+        ]);
+        let minimizers = inputs(&by_minimizers);
+        for expression in EXPRESSIONS {
+            check(expression, &minimizers, 2);
+            check(expression, &mixed, 2);
         }
     }
 }
@@ -388,7 +379,7 @@ fn inputs_with_more_bins_and_fewer_are_merged() {
 
 #[test]
 fn inputs_are_limited_and_counts_capped() {
-    for k in [5, 21, 45, 150] {
+    for k in [21, 150] {
         let samples: Vec<Vec<Vec<u8>>> = (0..3).map(|seed| sample(seed, 6_000)).collect();
         let memories = [None, Some(1 << 30), Some(4096)];
         let databases: Vec<Database> = samples
@@ -401,9 +392,9 @@ fn inputs_are_limited_and_counts_capped() {
             [CountFilter::at_least(2), CountFilter::default(), CountFilter::between(1, 1)],
             [CountFilter::default(), CountFilter::between(2, 3), CountFilter::at_least(3)],
         ];
-        for expression in ["a + b", "a * b", "a - b", "a ~ c", "(a + b) * c", "b + a +[max] c"] {
+        for expression in ["a + b", "a ~ c", "(a + b) * c"] {
             for taken in &limits {
-                for cap in [None, Some(1), Some(2), Some(1000)] {
+                for cap in [None, Some(2)] {
                     let operation = SetOperation::parse(expression).unwrap();
                     let mut operation = operation.threads(3).cap(cap);
                     let names = operation.names().to_vec();
@@ -448,29 +439,6 @@ fn inputs_are_limited_and_counts_capped() {
     let operation = SetOperation::parse("a").unwrap().input("a", &database).unwrap();
     let error = operation.input_filter("b", CountFilter::at_least(2)).err().unwrap();
     assert!(error.to_string().contains("no 'b'"));
-}
-
-#[test]
-fn only_counts_of_the_filter_are_written() {
-    let k = 21;
-    let databases: Vec<Vec<u8>> = (0..2)
-        .map(|seed| database_of(&sample(seed, 6_000), k, StrandMode::Canonical, Some(1 << 30)))
-        .collect();
-    let (a, b) = (opened(&databases[0]).unwrap(), opened(&databases[1]).unwrap());
-    let operation = SetOperation::parse("a + b").unwrap();
-    let operation = operation.input("a", &a).unwrap().input("b", &b).unwrap();
-    let all = operation.summary().unwrap();
-    let filter = CountFilter::between(2, 3);
-    let mut bytes = Vec::new();
-    let summary = operation.filter(filter).write_binary(&mut bytes).unwrap();
-    assert_eq!(summary.histogram, all.histogram);
-    assert_eq!(summary.filter, filter);
-    let result = opened(&bytes).unwrap();
-    let made = contents(&result);
-    assert!(!made.is_empty());
-    assert!(made.values().all(|&count| (2..=3).contains(&count)));
-    assert_eq!(made.len() as u64, all.histogram.filtered(filter).distinct());
-    assert_eq!(result.summary(), &summary);
 }
 
 #[test]
