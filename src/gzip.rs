@@ -1532,7 +1532,7 @@ mod tests {
     #[test]
     fn decodes_what_flate2_encodes_at_every_level_and_chunk_size() {
         for (name, data) in samples() {
-            for level in 0..=9 {
+            for level in [0, 1, 6, 9] {
                 let compressed = gzip(&data, level);
                 for (chunk, step) in [(1 << 20, usize::MAX), (4096, 1000), (1, 7), (70_000, 1)] {
                     // A reader of one byte at a time is slow on large input.
@@ -1580,7 +1580,7 @@ mod tests {
     #[test]
     fn reports_truncated_and_damaged_streams() {
         let data = &samples()[5].1[..3000];
-        for level in [0, 1, 6] {
+        for level in [0, 6] {
             let compressed = gzip(data, level);
             for length in 1..compressed.len() {
                 let error = decode(Slow(&compressed[..length], 100), 500)

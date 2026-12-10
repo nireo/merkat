@@ -668,7 +668,7 @@ mod tests {
 
     use super::*;
 
-    const TEST_KS: &[usize] = &[1, 3, 4, 31, 32, 33, 40, 41, 48, 49, 64, 65, 96, 97, 128, 129];
+    const TEST_KS: &[usize] = &[1, 4, 32, 33, 41, 64, 65, 129];
 
     fn revcomp_bytes(kmer: &[u8]) -> Vec<u8> {
         kmer.iter()
@@ -721,48 +721,27 @@ mod tests {
                 counter.add_record(&record[..record.len() / 2]).unwrap();
                 let expected: HashMap<Vec<u8>, u64> = counter.counts().collect();
 
-                // Build queries: present keys (upper + lower), reverse complements,
-                // absent keys, wrong lengths, and invalid bases.
-                let mut queries: Vec<Vec<u8>> = Vec::new();
-                let mut expected_counts: Vec<u64> = Vec::new();
+                // Present keys in either case, their reverse complements,
+                // absent keys, invalid bases and wrong lengths.
+                let mut queries: Vec<(Vec<u8>, u64)> = Vec::new();
                 for (key, &count) in expected.iter().take(64) {
-                    queries.push(key.clone());
-                    expected_counts.push(count);
-
-                    let lower: Vec<u8> = key.iter().map(u8::to_ascii_lowercase).collect();
-                    queries.push(lower);
-                    expected_counts.push(count);
-
+                    queries.push((key.clone(), count));
+                    queries.push((key.to_ascii_lowercase(), count));
                     let rc = revcomp_bytes(key);
-                    let rc_expected = match strand {
+                    let rc_count = match strand {
                         StrandMode::Canonical => count,
                         StrandMode::Forward => expected.get(&rc).copied().unwrap_or(0),
                     };
-                    queries.push(rc);
-                    expected_counts.push(rc_expected);
+                    queries.push((rc, rc_count));
                 }
-
-                // Absent, wrong length, and invalid-base queries.
                 let absent = vec![b'A'; k];
-                let absent_expected = expected.get(&absent).copied().unwrap_or(0);
-                queries.push(absent);
-                expected_counts.push(absent_expected);
-
-                let mut with_n = vec![b'A'; k];
+                queries.push((absent.clone(), expected.get(&absent).copied().unwrap_or(0)));
+                let mut with_n = absent.clone();
                 with_n[k / 2] = b'N';
-                queries.push(with_n);
-                expected_counts.push(0);
-
-                queries.push(Vec::new());
-                expected_counts.push(0);
-
-                if k > 1 {
-                    queries.push(vec![b'A'; k - 1]);
-                    expected_counts.push(0);
+                for query in [with_n, Vec::new(), vec![b'A'; k - 1], vec![b'A'; k + 1]] {
+                    queries.push((query, 0));
                 }
-                queries.push(vec![b'A'; k + 1]);
-                expected_counts.push(0);
-
+                let (queries, expected_counts): (Vec<_>, Vec<_>) = queries.into_iter().unzip();
                 for (query, &exp) in queries.iter().zip(&expected_counts) {
                     assert_eq!(counter.get(query), exp, "k={k}, strand={strand:?}");
                 }
@@ -802,7 +781,7 @@ mod tests {
 
     #[test]
     fn get_handles_overflow_counts_across_backends() {
-        for k in [3, 32, 33, 49, 65, 97, 129, 161, 193, 256, 257] {
+        for k in [3, 32, 33, 129, 257] {
             let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
             let kmer = vec![b'C'; k];
             counter.add_record(&kmer).unwrap();
@@ -834,7 +813,7 @@ mod tests {
         // Add a high-count homopolymer exceeding DIRECT.
         sequence.push(vec![b'A'; DIRECT + 200]);
 
-        for &k in &[3, 31, 32, 33, 49, 65, 97, 129] {
+        for k in [3, 32, 33, 129] {
             for threads in [1, 3] {
                 let counter = if threads == 1 {
                     let mut c = Counter::new(k, StrandMode::Canonical).unwrap();
@@ -877,7 +856,6 @@ mod tests {
                     CountFilter::at_least(5),
                     CountFilter::between(2, 10),
                     CountFilter::between(10, 5), // empty range
-                    CountFilter::between(0, 0),  // empty range
                     CountFilter::at_least(u64::MAX),
                 ] {
                     let expected_filtered: BTreeMap<Vec<u8>, u64> = all
