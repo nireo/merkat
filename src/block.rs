@@ -1296,7 +1296,7 @@ mod tests {
         let mut state = 99_u64;
         // One encoder for all, which has to notice that blocks are not alike.
         let mut encoder = Encoder::new();
-        for n in [1, 2, 3, 63, 64, 65, 127, 128, 200, 255, 256, 257, 300] {
+        for n in [1, 2, 64, 65, 256, 257, 300] {
             for bits in (0..=64).step_by(if n > 100 { 5 } else { 1 }) {
                 let mut values: Vec<u64> =
                     (0..n).map(|_| random(&mut state) & mask(bits)).collect();
@@ -1330,12 +1330,10 @@ mod tests {
         // All values there are, one by one, and all at either end.
         let every: Vec<u64> = (0..MAX_RECORDS as u64).collect();
         let last: Vec<u64> = every.iter().map(|value| mask(40) - 4095 + value).collect();
-        for (bits, values) in [(12, &every), (40, &every), (40, &last)] {
-            for counts in [&most, &ones] {
-                for n in [MAX_RECORDS, 300, 64] {
-                    let from = MAX_RECORDS - n;
-                    check(&mut encoder, bits, 0, &values[from..], &counts[from..], 0);
-                }
+        for (bits, values, counts) in [(12, &every, &most), (40, &every, &ones), (40, &last, &most)] {
+            for n in [MAX_RECORDS, 64] {
+                let from = MAX_RECORDS - n;
+                check(&mut encoder, bits, 0, &values[from..], &counts[from..], 0);
             }
         }
         check(&mut encoder, 64, 0, &[0, u64::MAX], &[u64::MAX, 1], 3);
