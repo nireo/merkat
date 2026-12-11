@@ -591,9 +591,30 @@ pub(crate) fn prefetch<T>(pointer: *const T) {
     // A prefetch with intent to write, as on aarch64: a group's tables move
     // between workers, so a bucket's line is often modified in another core's
     // cache, and a read prefetch would fetch it shared only for the update to
-    // request ownership a second time. LLVM emits PREFETCHW for target CPUs
-    // that have it (Broadwell and later, all Zen) and PREFETCHT0 otherwise.
-    #[cfg(target_arch = "x86_64")]
+    // request ownership a second time.
+    //
+    // LLVM emits PREFETCHW only where the `prfchw` feature is enabled, which
+    // `-C target-cpu=x86-64-v3` and `x86-64-v4` do not do: there it falls back
+    // to PREFETCHT0. So AVX2 builds emit it themselves. Every processor with
+    // AVX2 runs it: Broadwell and later and all of AMD's have the feature,
+    // and Haswell, which does not report it, runs the instruction as a no-op.
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_feature = "avx2", target_feature = "prfchw")
+    ))]
+    // SAFETY: as above; the instruction exists on every processor that
+    // runs this build.
+    unsafe {
+        core::arch::asm!(
+            "prefetchw [{0}]",
+            in(reg) pointer,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        not(any(target_feature = "avx2", target_feature = "prfchw"))
+    ))]
     // SAFETY: as above; SSE is part of the x86_64 baseline.
     unsafe {
         core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_ET0);
