@@ -201,7 +201,7 @@ impl BinCounter for Updates {
         self.room = updates / groups * 9 / 8 + 64;
         if self.arena.len() < self.room * groups {
             self.arena = Buckets::new();
-            self.arena = Buckets::zeroed(self.room * groups)?;
+            self.arena = Buckets::zeroed_huge(self.room * groups)?;
         }
         self.groups.resize(groups, Group::default());
         self.overflow.resize_with(groups, Vec::new);
@@ -749,7 +749,7 @@ impl<E: Record> Merger<E> {
         self.room = (records / parts * 5 / 4 + 16).clamp(MIN_PART, usize::from(u16::MAX) / 2);
         if self.entries.len() < parts * self.room {
             self.entries = Buckets::new();
-            self.entries = Buckets::zeroed(parts * self.room)?;
+            self.entries = Buckets::zeroed_huge(parts * self.room)?;
         }
         self.lengths.clear();
         self.lengths.resize(parts, 0);
