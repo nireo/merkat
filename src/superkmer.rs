@@ -153,6 +153,9 @@ pub(crate) fn bin_of(kmer: &[u8]) -> Option<usize> {
 
 /// Vectors of four m-mers that those of any k-mer fit in.
 const VECTORS: usize = MAX_WINDOW.div_ceil(4);
+/// Vectors of eight, for AVX2.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+const WIDE_VECTORS: usize = MAX_WINDOW.div_ceil(8);
 
 /// Finds the bins of k-mers, one at a time.
 ///
@@ -169,9 +172,17 @@ pub(crate) struct Minimizers {
     forward: [[u8; 16]; VECTORS],
     backward: [[u8; 16]; VECTORS],
     past: [[u32; 4]; VECTORS],
+    /// For every eight m-mers, how far right the k-mer and its reverse
+    /// complement are shifted to bring each to the bottom: the even ones in
+    /// the first four, the odd ones in the others. 64 where there is none.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    shifts: [[[u64; 4]; 4]; WIDE_VECTORS],
+    /// Ones where there is no m-mer, for every eight.
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    wide_past: [[u32; 8]; WIDE_VECTORS],
     mask: u32,
     /// How many m-mers there are.
-    #[cfg(any(test, not(target_arch = "aarch64")))]
+    #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
     window: usize,
 }
 
@@ -184,8 +195,12 @@ impl Minimizers {
             forward: [[0xff; 16]; VECTORS],
             backward: [[0xff; 16]; VECTORS],
             past: [[u32::MAX; 4]; VECTORS],
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            shifts: [[[64; 4]; 4]; WIDE_VECTORS],
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            wide_past: [[u32::MAX; 8]; WIDE_VECTORS],
             mask: u32::MAX >> (32 - 2 * m),
-            #[cfg(any(test, not(target_arch = "aarch64")))]
+            #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
             window,
         };
         for number in 0..window {
@@ -199,6 +214,14 @@ impl Minimizers {
                     bytes[vector][4 * lane + byte] = (8 * (number % 4) + number / 4 + byte) as u8;
                 }
             }
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            {
+                let (vector, lane) = (number / 8, number % 8);
+                let half = lane % 2;
+                this.shifts[vector][half][lane / 2] = 2 * (window - 1 - number) as u64;
+                this.shifts[vector][2 + half][lane / 2] = 2 * number as u64;
+                this.wide_past[vector][lane] = 0;
+            }
         }
         this
     }
@@ -209,13 +232,15 @@ impl Minimizers {
     pub(crate) fn bin(&self, kmer: u64, reverse: u64) -> usize {
         #[cfg(target_arch = "aarch64")]
         let least = neon::least_hash(self, kmer, reverse);
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        let least = wide::least_hash(self, kmer, reverse);
+        #[cfg(not(any(target_arch = "aarch64", target_feature = "avx2")))]
         let least = self.least_hash(kmer, reverse);
         (least >> 1) as usize & (BINS - 1)
     }
 
     /// The smallest hash of the canonical m-mers of a k-mer.
-    #[cfg(any(test, not(target_arch = "aarch64")))]
+    #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
     #[inline(always)]
     fn least_hash(&self, kmer: u64, reverse: u64) -> u32 {
         let window = self.window;
@@ -798,6 +823,55 @@ mod neon {
     }
 }
 
+/// [`Minimizers::least_hash`] for builds with AVX2. A lookup finds one bin
+/// at a time, so this is chosen at compile time, as the bucket compare is, to
+/// stay inlined; the cutter's kernels are chosen at run time.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+mod wide {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    pub(super) fn least_hash(shape: &Minimizers, kmer: u64, reverse: u64) -> u32 {
+        // SAFETY: AVX2 is enabled for the build, and nothing is loaded but
+        // the arrays of the shape.
+        unsafe {
+            let kmer = _mm256_set1_epi64x(kmer as i64);
+            let reverse = _mm256_set1_epi64x(reverse as i64);
+            let mask = _mm256_set1_epi32(shape.mask as i32);
+            let seed = _mm256_set1_epi32(SEED as i32);
+            let (c1, c2) = (_mm256_set1_epi32(C1 as i32), _mm256_set1_epi32(C2 as i32));
+            let mut least = _mm256_set1_epi32(-1);
+            for vector in 0..WIDE_VECTORS {
+                let shifts = &shape.shifts[vector];
+                let load = |index: usize| _mm256_loadu_si256(shifts[index].as_ptr().cast());
+                // The even m-mers in the low halves of the lanes, the odd in
+                // the high: m-mer `8 * vector + i` in lane `i`.
+                let mmers = |from: __m256i, even: __m256i, odd: __m256i| {
+                    let even = _mm256_srlv_epi64(from, even);
+                    let odd = _mm256_slli_epi64::<32>(_mm256_srlv_epi64(from, odd));
+                    _mm256_and_si256(_mm256_blend_epi32::<0b1010_1010>(even, odd), mask)
+                };
+                let forward = mmers(kmer, load(0), load(1));
+                let backward = mmers(reverse, load(2), load(3));
+                let x = _mm256_xor_si256(_mm256_min_epu32(forward, backward), seed);
+                let x = _mm256_xor_si256(x, _mm256_srli_epi32::<16>(x));
+                let x = _mm256_mullo_epi32(x, c1);
+                let x = _mm256_xor_si256(x, _mm256_srli_epi32::<15>(x));
+                let x = _mm256_mullo_epi32(x, c2);
+                let x = _mm256_xor_si256(x, _mm256_srli_epi32::<16>(x));
+                let past = _mm256_loadu_si256(shape.wide_past[vector].as_ptr().cast());
+                least = _mm256_min_epu32(least, _mm256_or_si256(x, past));
+            }
+            let high = _mm256_extracti128_si256::<1>(least);
+            let least = _mm_min_epu32(_mm256_castsi256_si128(least), high);
+            let least = _mm_min_epu32(least, _mm_shuffle_epi32::<0b0100_1110>(least));
+            let least = _mm_min_epu32(least, _mm_shuffle_epi32::<0b1011_0001>(least));
+            _mm_cvtsi128_si32(least) as u32
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::*;
@@ -1165,6 +1239,11 @@ mod tests {
                 #[cfg(target_arch = "aarch64")]
                 assert_eq!(
                     neon::least_hash(&minimizers, kmer, reverse),
+                    minimizers.least_hash(kmer, reverse)
+                );
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+                assert_eq!(
+                    wide::least_hash(&minimizers, kmer, reverse),
                     minimizers.least_hash(kmer, reverse)
                 );
             }
