@@ -119,5 +119,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
+On x86-64, builds in this repository target x86-64-v2 (SSE4.2 and POPCNT,
+any processor since 2009; see `.cargo/config.toml`).
 `RUSTFLAGS="-C target-cpu=native"` builds for the machine's own vector
-instructions.
+instructions, such as AVX2 or AVX-512, and `-C target-cpu=x86-64` for the
+oldest.

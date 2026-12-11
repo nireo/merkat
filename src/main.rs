@@ -1424,8 +1424,8 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
 /// at compile time for every feature the build enables. Nothing here should
 /// be vectorized, since it runs before it is known which vectors exist.
 ///
-/// Linux only: Rosetta 2 on macOS executes AVX2 but does not report it.
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+/// Not on macOS: Rosetta 2 executes AVX2 but does not report it.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
 #[inline(never)]
 fn report_missing_cpu_features() -> bool {
     use core::arch::x86_64::__cpuid_count;
@@ -1478,7 +1478,7 @@ fn report_missing_cpu_features() -> bool {
 }
 
 fn main() -> ExitCode {
-    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
     if report_missing_cpu_features() {
         return ExitCode::FAILURE;
     }

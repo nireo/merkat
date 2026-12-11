@@ -1,0 +1,13 @@
+# x86-64 builds made here (the command, the Python and R bindings, tests and
+# benchmarks) target x86-64-v2: SSSE3, SSE4.1, SSE4.2 and POPCNT, which every
+# x86-64 processor since 2009 has. The plain x86-64 level has none of them,
+# so a default build would shuffle no bytes in the gzip decoder, compare
+# buckets 32 bits at a time and count bits without POPCNT, where an aarch64
+# build has every NEON kernel. The command checks CPUID at start and names
+# what is missing on a processor without them.
+#
+# A RUSTFLAGS environment variable replaces this, as for builds for AVX2
+# (-C target-cpu=x86-64-v3), AVX-512 (x86-64-v4) or the machine's own
+# (native), and for the plain x86-64 level (-C target-cpu=x86-64).
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v2"]

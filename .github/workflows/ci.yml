@@ -38,10 +38,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
       # The vector code is chosen at compile time, so each instruction set
-      # is its own build. --target keeps the flags off build scripts.
-      - name: Clippy for AVX2 and AVX-512
+      # is its own build: x86-64-v2 by default (.cargo/config.toml), and these
+      # in RUSTFLAGS. --target keeps the flags off build scripts.
+      - name: Clippy for SSE2, AVX2 and AVX-512
         run: |
-          for cpu in x86-64-v3 x86-64-v4; do
+          for cpu in x86-64 x86-64-v3 x86-64-v4; do
             RUSTFLAGS="-C target-cpu=$cpu" cargo clippy --locked --release --lib --bins \
               --target x86_64-unknown-linux-gnu --target-dir target/$cpu -- -D warnings
           done
@@ -63,6 +64,9 @@ jobs:
       matrix:
         include:
           - name: Linux x86-64, SSE2
+            os: ubuntu-latest
+            cpu: x86-64
+          - name: Linux x86-64, SSE4.2 (default)
             os: ubuntu-latest
           - name: Linux x86-64, AVX2
             os: ubuntu-latest

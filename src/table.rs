@@ -442,12 +442,13 @@ pub(crate) const MASK_BITS: u32 = 8;
 /// their count bits, and of empty slots.
 ///
 /// On x86-64 the widest instruction set enabled for the build is used:
-/// AVX-512 compares a whole bucket at once, AVX2 half of it, and the SSE2
-/// baseline a quarter. Unaligned loads have zero penalty on aligned addresses
-/// and keep this safe for 8-byte-aligned wide buckets as well. Build with
-/// `-C target-cpu=native` (or `x86-64-v3`, `x86-64-v4`) to select the wider
-/// ones; the choice is made at compile time so that the comparison stays
-/// inlined in every update loop.
+/// AVX-512 compares a whole bucket at once, AVX2 half of it, and SSE a
+/// quarter (with a 64-bit compare from SSE4.1, in the x86-64-v2 level that
+/// `.cargo/config.toml` builds for by default). Unaligned loads have zero
+/// penalty on aligned addresses and keep this safe for 8-byte-aligned wide
+/// buckets as well. Build with `-C target-cpu=native` (or `x86-64-v3`,
+/// `x86-64-v4`) to select the wider ones; the choice is made at compile time
+/// so that the comparison stays inlined in every update loop.
 ///
 /// On Skylake-SP and Cascade Lake, any 512-bit instruction lowers the core's
 /// clock for the following milliseconds, and this compare runs on every
@@ -525,15 +526,19 @@ pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (
         )
     }
     #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    // SAFETY: SSE2 is part of the x86-64 baseline; unaligned loads need no 16-byte alignment.
+    // SAFETY: SSE2 is part of the x86-64 baseline, and SSE4.1 is used only
+    // where it is enabled; unaligned loads need no 16-byte alignment.
     unsafe {
         use core::arch::x86_64::*;
         let pointer = slots_arr.as_ptr().cast::<__m128i>();
         let key = _mm_set1_epi64x(key as i64);
         let key_mask = _mm_set1_epi64x(key_mask as i64);
         let zero = _mm_setzero_si128();
-        // SSE2 compares 32-bit lanes: a slot is equal when both of its halves
-        // are. One bit per 64-bit lane.
+        // One bit per 64-bit lane. SSE2 compares 32-bit lanes: a slot is
+        // equal when both of its halves are. SSE4.1 compares 64-bit ones.
+        #[cfg(target_feature = "sse4.1")]
+        let equal = |a, b| _mm_movemask_pd(_mm_castsi128_pd(_mm_cmpeq_epi64(a, b))) as u32 as u64;
+        #[cfg(not(target_feature = "sse4.1"))]
         let equal = |a, b| {
             let halves = _mm_cmpeq_epi32(a, b);
             let both = _mm_and_si128(halves, _mm_shuffle_epi32::<0b1011_0001>(halves));
