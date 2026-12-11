@@ -36,7 +36,13 @@ pub(crate) const RECORD_SLACK: usize = 32;
 /// Updates per group, on average.
 const GROUP_UPDATES: usize = 8 * 1024;
 /// Groups of a bin, at most: one stream each is written to while expanding.
-const MAX_GROUPS: usize = if cfg!(target_arch = "aarch64") { 512 } else { 256 };
+/// The cache line each stream writes to next stays in the L1 cache: 128 KiB
+/// on Apple's cores, 32 to 64 KiB on x86 and other Arm cores.
+const MAX_GROUPS: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+    512
+} else {
+    256
+};
 const MIN_GROUPS: usize = 16;
 /// Updates per bucket when a group is sorted, on average, or fewer.
 const UPDATES_PER_BUCKET: usize = 2;

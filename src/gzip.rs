@@ -60,9 +60,14 @@ const MAX_INPUT: usize = 64 * 1024 * 1024;
 const LITLEN_BITS: u32 = 11;
 const OFFSET_BITS: u32 = 8;
 const PRECODE_BITS: u32 = 7;
-/// Index bits of the fused table: 32 KiB where the L1 cache is large, 16 KiB
-/// elsewhere.
-const FUSED_BITS: u32 = if cfg!(target_arch = "aarch64") { 12 } else { 11 };
+/// Index bits of the fused table: 32 KiB where the L1 cache is large (128 KiB
+/// on Apple's cores), 16 KiB elsewhere (32 to 64 KiB on x86 and other Arm
+/// cores).
+const FUSED_BITS: u32 = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+    12
+} else {
+    11
+};
 /// Table sizes that hold any complete code: the root table and the largest
 /// possible set of subtables (zlib's `enough 288 11 15` and `enough 32 8 15`).
 const LITLEN_ENOUGH: usize = 2342;
