@@ -168,19 +168,16 @@ impl<T> Buckets<T> {
         Self::zeroed_with(len, false)
     }
 
-    /// Allocate `len` zero-initialized buckets that are used all over at
-    /// once, and whose every page is touched soon after it is mapped: a hash
-    /// table, or the arena that a bin's updates or records are spread over.
-    /// On Linux, such an allocation of 2 MiB or more is placed on a huge-page
-    /// boundary and the kernel is asked to back it with transparent huge
-    /// pages. A table is probed at random, and an arena written to in hundreds
-    /// of places at once; with 4 KiB pages, either one larger than the
-    /// second-level TLB reaches (6 MiB on Skylake-SP, 8 MiB on Zen 3) misses
-    /// the TLB on nearly every access. (macOS on Apple silicon has 16 KiB
-    /// pages, and no transparent huge pages to ask for.)
+    /// Allocate `len` zero-initialized buckets for a hash table, whose every
+    /// page is touched soon after it is mapped. On Linux, such an allocation
+    /// of 2 MiB or more is placed on a huge-page boundary and the kernel is
+    /// asked to back it with transparent huge pages: tables are probed at
+    /// random, so with 4 KiB pages one larger than the second-level TLB reaches
+    /// (6 MiB on Skylake-SP, 8 MiB on Zen 3) misses the TLB on nearly every
+    /// probe.
     ///
     /// Callers must ensure an all-zero bit pattern is valid for `T`.
-    pub(crate) fn zeroed_huge(len: usize) -> Result<Self, Error> {
+    pub(crate) fn zeroed_table(len: usize) -> Result<Self, Error> {
         Self::zeroed_with(len, true)
     }
 
@@ -763,7 +760,7 @@ impl CompactTable {
     fn resize(&mut self, buckets: usize) -> Result<(), Error> {
         // Allocate everything before replacing the old buckets, so a failed
         // allocation leaves the table unchanged.
-        let new = Buckets::zeroed_huge(buckets)?;
+        let new = Buckets::zeroed_table(buckets)?;
         let filled = Self::filled(buckets)?;
         let old = std::mem::replace(&mut self.buckets, new);
         self.grow_at = buckets * SLOTS / 16 * Load::Sparse.sixteenths();

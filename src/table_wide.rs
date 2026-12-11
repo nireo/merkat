@@ -478,7 +478,7 @@ impl<H: HighKey> CompactTableWide<H> {
             .try_reserve_exact(buckets)
             .map_err(|_| Error::ReserveFailed)?;
         filled.resize(buckets, 0_u8);
-        let old = std::mem::replace(&mut self.buckets, Buckets::zeroed_huge(buckets)?);
+        let old = std::mem::replace(&mut self.buckets, Buckets::zeroed_table(buckets)?);
         self.grow_at = grow_at;
         let l_key_mask = self.layout.l_key_mask();
         for bucket in old.iter() {

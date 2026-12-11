@@ -313,7 +313,7 @@ impl<const N: usize, const W: usize, const R: usize> BinCounter for LongUpdates<
         self.room = updates / groups * 9 / 8 + 64;
         if self.arena.len() < self.room * groups {
             self.arena = Buckets::new();
-            self.arena = Buckets::zeroed_huge(self.room * groups)?;
+            self.arena = Buckets::zeroed(self.room * groups)?;
         }
         self.groups.resize(groups, Group::default());
         self.overflow.resize_with(groups, Vec::new);
