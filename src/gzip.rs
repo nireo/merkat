@@ -467,36 +467,33 @@ unsafe fn copy_bytes<const WHOLE: usize>(target: *mut u8, distance: usize, lengt
     // at most `distance`, or the stride, before the byte written: a stride
     // is less than `distance + 16`, and only used 16 bytes into the target.
     unsafe {
-        if vector::SHUFFLES {
-            // Whether the copy overlaps is data here, not a branch.
-            let short = distance.min(16);
+        // Whether the copy overlaps is data here, not a branch, where there
+        // is a byte shuffle; elsewhere the first vector of an overlapping
+        // copy is put together a byte at a time.
+        let short = distance.min(16);
+        let first = if vector::SHUFFLES || distance >= 16 {
             let first = vector::load(target.sub(distance));
-            let first = vector::shuffle(first, REPEATS.get_unchecked(short).as_ptr());
-            vector::store(target, first);
-            let stride = usize::from(*STRIDES.get_unchecked(short));
-            let stride = if distance > 16 { distance } else { stride };
-            let mut done = 16;
-            while done < WHOLE {
-                let next = vector::load(target.add(done).sub(stride));
-                vector::store(target.add(done), next);
-                done += 16;
-            }
-            while done < length {
-                let next = vector::load(target.add(done).sub(stride));
-                vector::store(target.add(done), next);
-                done += 16;
-            }
-        } else if distance.wrapping_sub(1) >= 15 {
-            let mut done = 0;
-            while done < WHOLE || done < length {
-                let next = vector::load(target.add(done).sub(distance));
-                vector::store(target.add(done), next);
-                done += 16;
-            }
+            vector::shuffle(first, REPEATS.get_unchecked(short).as_ptr())
         } else {
-            for done in 0..length {
-                *target.add(done) = *target.add(done).sub(distance);
+            let mut bytes = [0; 16];
+            for (byte, &index) in bytes.iter_mut().zip(REPEATS.get_unchecked(short)) {
+                *byte = *target.sub(distance).add(usize::from(index));
             }
+            vector::load(bytes.as_ptr())
+        };
+        vector::store(target, first);
+        let stride = usize::from(*STRIDES.get_unchecked(short));
+        let stride = if distance > 16 { distance } else { stride };
+        let mut done = 16;
+        while done < WHOLE {
+            let next = vector::load(target.add(done).sub(stride));
+            vector::store(target.add(done), next);
+            done += 16;
+        }
+        while done < length {
+            let next = vector::load(target.add(done).sub(stride));
+            vector::store(target.add(done), next);
+            done += 16;
         }
     }
 }
