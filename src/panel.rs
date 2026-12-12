@@ -15,8 +15,9 @@
 //!   reads are not of the panel, and most of their runs have a minimizer
 //!   that no k-mer of the panel has: those are passed over whole.
 //! - The k-mers themselves, those of a group of minimizers next to each
-//!   other: the k-mers of a run are compared with a few lines of memory, one
-//!   after the other, rather than each with a line of its own.
+//!   other and in order: the k-mers of a run are looked for in a few lines of
+//!   memory, one after the other, rather than each in a line of its own, and
+//!   each near where it would be if those of the group were spread evenly.
 //! - A minimizer of a repeat may be that of thousands of k-mers. The k-mers
 //!   of such groups are the keys of tables as a [`crate::Counter`] has them
 //!   instead, which are only read here.
@@ -48,7 +49,7 @@ use crate::{Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode};
 
 /// K-mers that wait to be looked up before they are, all at once: enough for
 /// what they are compared with to have been fetched by then.
-const WANTED: usize = 512;
+const WANTED: usize = 256;
 /// K-mers that were found before their counts are added to.
 const FOUND: usize = 4096;
 /// How many counts ahead of the one added to are fetched.
@@ -56,11 +57,12 @@ const AHEAD: usize = 16;
 /// Bits of the set of minimizers for every k-mer of the panel, at least. Few
 /// k-mers have a minimizer of their own, so few of the bits are set.
 const MINIMIZER_BITS: u64 = 4;
-/// K-mers of the panel for every group of minimizers, at least.
-const GROUP_KMERS: u64 = 4;
+/// K-mers of the panel for every group of minimizers, at least. Tests have
+/// few k-mers, and groups of many.
+const GROUP_KMERS: u64 = if cfg!(test) { 32 } else { 4 };
 /// A group of this many k-mers or more is not kept together: its k-mers are
-/// looked up in tables. Tests have few k-mers, and groups of both kinds.
-const LARGE_GROUP: u32 = if cfg!(test) { 8 } else { 128 };
+/// looked up in tables. Tests have groups of both kinds.
+const LARGE_GROUP: u32 = if cfg!(test) { 48 } else { 1024 };
 /// K-mers that are compared at once, and that are read past the end of a
 /// group.
 const WINDOW: usize = 8;
@@ -90,12 +92,15 @@ pub(crate) struct Panel {
     /// its bit, and to be its group.
     minimizer_shift: u32,
     group_shift: u32,
+    /// The bits of a word that a k-mer does not take.
+    spare_bits: u32,
     /// Where the k-mers of every group end among `kmers`, which is where
     /// those of the next start, after a zero. With [`IN_TABLES`], the group
     /// has none there.
     ends: Buckets<AtomicU32>,
-    /// The k-mers of groups that are not large, and then [`WINDOW`] that are
-    /// not of the panel.
+    /// The k-mers of groups that are not large, as tables have their keys,
+    /// those of a group in order; and then [`WINDOW`] that are not of the
+    /// panel.
     kmers: Buckets<AtomicU64>,
     /// The k-mers of large groups, each with a count of one.
     tables: PackedCounts,
@@ -298,13 +303,14 @@ impl Panel {
                     let Some(kmer) = panel.kmers.get(at).filter(|_| at < together) else {
                         return Err(invalid("the panel changed as it was read"));
                     };
-                    kmer.store(mixer.unmix(value), Ordering::Relaxed);
+                    kmer.store(value, Ordering::Relaxed);
                 }
                 Ok(())
             },
             |(_, routed)| routed.finish().map_err(io::Error::other),
         )?;
         let tables = routes.build(threads).map_err(io::Error::other)?;
+        panel.sort_groups(threads);
         panel.finish(together, tables).map_err(io::Error::other)?;
         Ok(panel)
     }
@@ -325,6 +331,7 @@ impl Panel {
             minimizers: Buckets::zeroed(1 << (minimizer_bits - 6))?,
             minimizer_shift: 32 - minimizer_bits,
             group_shift: 32 - group_bits,
+            spare_bits: 64 - crate::table::key_bits(k),
             ends: Buckets::zeroed((1 << group_bits) + 1)?,
             kmers: Buckets::new(),
             tables: PackedCounts::from_tables(mixer, layout, Vec::new()),
@@ -383,6 +390,33 @@ impl Panel {
             }
         }
         Ok(end as usize)
+    }
+
+    /// Put the k-mers of every group in order, on `threads` threads.
+    fn sort_groups(&mut self, threads: usize) {
+        let groups = self.ends.len() - 1;
+        let each = groups.div_ceil(threads.max(1) * 8).max(1 << 10);
+        let shares: Vec<Range<usize>> = (0..groups)
+            .step_by(each)
+            .map(|start| start..(start + each).min(groups))
+            .collect();
+        let (ends, kmers) = (&self.ends, &self.kmers);
+        on_threads(threads, shares, |_, share| {
+            for group in share {
+                let start = ends[group].load(Ordering::Relaxed) & !IN_TABLES;
+                let end = ends[group + 1].load(Ordering::Relaxed) & !IN_TABLES;
+                let (start, end) = (start as usize, end as usize);
+                if end - start > 1 {
+                    // SAFETY: the k-mers of a group are those of no other,
+                    // and a group is of one thread's share; nothing else
+                    // reads or writes them now.
+                    let group = unsafe {
+                        std::slice::from_raw_parts_mut(kmers.as_ptr().add(start).cast_mut().cast::<u64>(), end - start)
+                    };
+                    group.sort_unstable();
+                }
+            }
+        });
     }
 
     /// With its k-mers placed: `together` of them, and the rest in `tables`.
@@ -520,12 +554,14 @@ impl Panel {
                     *kmer = mixed;
                 }
             } else {
-                // The first and last bytes of every line of them.
-                let mut at = start as usize;
-                while at < end as usize {
-                    prefetch_read(self.kmers.as_ptr().wrapping_add(at));
-                    prefetch_read(self.kmers.as_ptr().wrapping_add(at + WINDOW - 1));
-                    at += WINDOW;
+                // Around where each would be if those of the group were
+                // spread evenly, which they nearly are.
+                for kmer in kmers {
+                    let mixed = mixer.mix(*kmer);
+                    let near = self.near(start, end, mixed);
+                    prefetch_read(self.kmers.as_ptr().wrapping_add(near));
+                    prefetch_read(self.kmers.as_ptr().wrapping_add(near + WINDOW - 1));
+                    *kmer = mixed;
                 }
             }
         }
@@ -550,29 +586,70 @@ impl Panel {
                 }
                 continue;
             }
-            for &kmer in kmers {
-                let mut at = run.start as usize;
-                while at < run.end as usize {
-                    // SAFETY: there are `WINDOW` k-mers from the start of
-                    // any, the last of them after those of the panel, and
-                    // none is written to while reads are counted.
-                    let window = unsafe { &*self.kmers.as_ptr().add(at).cast::<[u64; WINDOW]>() };
-                    let (equal, _) = bucket_masks_8(window, kmer, u64::MAX);
-                    if equal != 0 {
-                        let count = at + (equal.trailing_zeros() / MASK_BITS) as usize;
-                        // SAFETY: there is room, as above.
-                        unsafe { found.as_mut_ptr().add(length).write(count as u32) };
-                        length += 1;
-                        break;
-                    }
-                    at += WINDOW;
-                }
+            if run.start == run.end {
+                continue;
+            }
+            for &mixed in kmers {
+                let at = self.find(run.start, run.end, mixed);
+                // SAFETY: there is room, as above.
+                unsafe { found.as_mut_ptr().add(length).write(at.unwrap_or(0) as u32) };
+                length += usize::from(at.is_some());
             }
         }
         // SAFETY: so many have been written.
         unsafe { found.set_len(length) };
         waiting.clear();
         wanted.clear();
+    }
+
+    /// Where to start looking for a k-mer among those of a group, from
+    /// `start` to `end`, that are in order: a little before where it would
+    /// be if they were spread evenly.
+    #[inline(always)]
+    fn near(&self, start: u32, end: u32, mixed: u64) -> usize {
+        let kmers = u128::from(end - start);
+        let rank = ((u128::from(mixed << self.spare_bits) * kmers) >> 64) as usize;
+        start as usize + rank.saturating_sub(WINDOW / 2 - 1)
+    }
+
+    /// Which of the k-mers of a group that has some, from `start` to `end`,
+    /// is `mixed`, if any is.
+    #[inline(always)]
+    fn find(&self, start: u32, end: u32, mixed: u64) -> Option<usize> {
+        let (first, end) = (start as usize, end as usize);
+        let mut at = self.near(start, end as u32, mixed);
+        // SAFETY: there are `WINDOW` k-mers from any of a group, the last of
+        // them after those of the panel, and none is written to while reads
+        // are counted.
+        let window = |at: usize| unsafe { &*self.kmers.as_ptr().add(at).cast::<[u64; WINDOW]>() };
+        let equal = |at: usize| {
+            let (equal, _) = bucket_masks_8(window(at), mixed, u64::MAX);
+            (equal != 0).then(|| at + (equal.trailing_zeros() / MASK_BITS) as usize)
+        };
+        if let Some(found) = equal(at) {
+            return Some(found);
+        }
+        // They are in order: it is before these, after them, or not there.
+        // What is past the end of the group is not looked at.
+        if window(at)[0] > mixed {
+            while at > first {
+                at = at.saturating_sub(WINDOW).max(first);
+                if let Some(found) = equal(at) {
+                    return Some(found);
+                }
+                if window(at)[0] < mixed {
+                    break;
+                }
+            }
+            return None;
+        }
+        while at + WINDOW < end && window(at)[WINDOW - 1] < mixed {
+            at += WINDOW;
+            if let Some(found) = equal(at) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     /// Add one to each of the counts of what was `found`.
@@ -616,7 +693,7 @@ impl Panel {
     /// Add the k-mers that were seen to `routes`, with their counts, and
     /// return those that were not if they are wanted.
     fn route(&self, routes: &Routes, threads: usize, unseen: bool) -> Result<Vec<u64>, Error> {
-        let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
+        let layout = self.tables.layout();
         let wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
         let count = |at: u32| {
             let count = u64::from(self.counts[at as usize].load(Ordering::Relaxed));
@@ -636,7 +713,7 @@ impl Panel {
             let mut routed = routes.routed();
             let mut missed = Vec::new();
             for at in share {
-                let mixed = mixer.mix(self.kmers[at].load(Ordering::Relaxed));
+                let mixed = self.kmers[at].load(Ordering::Relaxed);
                 match count(at as u32) {
                     0 if unseen => missed.push(mixed),
                     0 => {}
@@ -954,9 +1031,10 @@ mod tests {
             assert!(!seen.is_empty() && (k < 9 || seen.len() < all.len()), "k={k}");
             let name = format!("counts-{case}");
             let file = database(&name, &panel, k, strand);
-            // K-mers that are together, and others in tables.
+            // K-mers that are together, and others in tables: of long
+            // k-mers, many have the same minimizer.
             let read = Panel::read(&file, 2).unwrap();
-            assert!(k < 9 || (read.kmers.len() > WINDOW && read.tables.len() > 0), "k={k}");
+            assert!(k < 21 || (read.kmers.len() > WINDOW && read.tables.len() > 0), "k={k}");
             for threads in [1, 3] {
                 let counter = PanelCounter::new(&file, threads).unwrap();
                 assert_eq!((counter.k(), counter.strand()), (k, strand));
