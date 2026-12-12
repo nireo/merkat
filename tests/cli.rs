@@ -625,6 +625,54 @@ fn profiles_and_filters_go_by_the_kmers_of_reads() {
 }
 
 #[test]
+fn counts_only_the_kmers_of_a_panel() {
+    let temp = TempDir::new();
+    // Some of the reads, and what none of them has.
+    let mut panel = reads(30, 170);
+    panel.extend_from_slice(b">unseen\nACGTTGCATTGACCAGGATTTACCATGACAGGATTACCAGATTTAGACCAGATAGGGAC\n");
+    let panel = temp.file("panel.fa", &panel);
+    let text = reads(400, 150);
+    let input = temp.file("reads.fa", &text);
+    let (database, all, only) = (temp.path("panel.merkat"), temp.path("all.merkat"), temp.path("only.merkat"));
+    for (k, forward) in [("5", false), ("21", false), ("31", true), ("32", false)] {
+        let strand: &[&str] = if forward { &["--forward"] } else { &[] };
+        let count = |args: &[&str], stdin: &[u8]| ok(&[&["count", "-k", k], strand, args].concat(), stdin);
+        count(&["--format", "binary", "-o", &database, &panel], b"");
+        let of_reads = table(&count(&[&input], b""));
+        let mut expected: Table = table(&ok(&["dump", &database], b""));
+        expected.iter_mut().for_each(|(kmer, count)| *count = of_reads.get(kmer).copied().unwrap_or(0));
+        let seen: Table = expected.clone().into_iter().filter(|&(_, count)| count > 0).collect();
+        assert!(k == "5" || (!seen.is_empty() && seen.len() < expected.len()), "k={k}");
+        // Every k-mer of the panel has a row, unless those of no count are left out.
+        let rows_of = |args: &[&str], stdin: &[u8]| rows(&count(&[&["--only", &database], args].concat(), stdin));
+        let unsorted = rows_of(&[&input], b"");
+        assert_eq!(unsorted.len(), expected.len());
+        assert!(unsorted.into_iter().collect::<Table>() == expected, "k={k}");
+        assert!(rows_of(&["--sorted", "-t", "3", "-"], &gzip(&text)).into_iter().eq(expected.clone()), "k={k}");
+        assert!(rows_of(&["--min-count", "1", &input], b"").into_iter().collect::<Table>() == seen);
+        let twice: Table = expected.iter().map(|(kmer, count)| (kmer.clone(), 2 * count)).collect();
+        assert!(rows_of(&[&input, "-"], &text).into_iter().collect::<Table>() == twice, "k={k}");
+        // A database has the k-mers that were seen: those that counting
+        // everything and keeping the panel's leaves.
+        count(&["--only", &database, "--format", "binary", "-o", &only, &input], b"");
+        assert!(table(&ok(&["dump", &only], b"")) == seen, "k={k}");
+        count(&["--format", "binary", "-o", &all, &input], b"");
+        let kept = temp.path("kept.merkat");
+        ok(&["ops", "r *[left] p", &format!("r={all}"), &format!("p={database}"), "-o", &kept], b"");
+        assert!(ok(&["dump", "--sorted", &only], b"") == ok(&["dump", "--sorted", &kept], b""), "k={k}");
+        let summary = count(&["--only", &database, "--summary", "-", "--histogram", "/dev/null", &input], b"");
+        let summary = String::from_utf8(summary).unwrap();
+        let distinct = format!("\"distinct\": {},", seen.len());
+        assert!(summary.contains("panel.merkat\",") && summary.contains(&distinct), "{summary}");
+    }
+    // Nothing of the panel in the reads, or no panel: a warning, and zeros.
+    let none = run(&["count", "-k", "32", "--only", &database], b">x\nACGTNACGT\n");
+    let warning = String::from_utf8(none.stderr).unwrap();
+    assert!(none.status.success() && warning.contains("no k-mer of the panel"), "{warning}");
+    assert!(rows(&none.stdout).iter().all(|&(_, count)| count == 0) && !none.stdout.is_empty());
+}
+
+#[test]
 fn summaries_and_progress_say_what_was_counted() {
     let temp = TempDir::new();
     // ACG (and CGT) three times, GTA (TAC) once, TAA once, AAA four times.
@@ -698,6 +746,11 @@ fn mistakes_are_reported_and_leave_files_alone() {
         (&["count", "-k", "3", "--histogram", &keep, "-o", &keep, &input], b"", "must not be the same file"),
         (&["count", "-k", "300", "-m", "64M", &input], b"", "k from 1 to 256"),
         (&["count", "-k", "5", "-m", "1M", &input], b"", "at least 64M"),
+        (&["count", "-k", "6", "--only", &database, &input], b"", "count both the same way"),
+        (&["count", "-k", "5", "--forward", "--only", &database, &input], b"", "count both the same way"),
+        (&["count", "-k", "5", "--only", &database, "-m", "1G", &input], b"", "leave out --memory"),
+        (&["count", "-k", "5", "--only", &input, &input], b"", "expected a merkat database"),
+        (&["count", "-k", "5", "--only", &database, "-o", &database, &input], b"", "output must not be an input"),
         (&["count", "-k", "5", "--format", "binary", "--sorted", "-o", &keep, &input], b"", "dump --sorted"),
         (&["count", "-k", "5", "--format", "kmc", &input], b"", "a KMC database is two files"),
         (&["dump", &short, "-o", &keep], b"", "incomplete"),

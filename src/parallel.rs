@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::disk::{BinBuffers, Bins};
+use crate::panel::{Panel, PanelBuffers};
 use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
 
 /// Bases of a batch, once there have been a few: the first ones are smaller.
@@ -179,11 +180,14 @@ enum SharedCounts {
     Bytes(ByteShared),
     /// k <= 256: input is split into bins, counted at the end; see `crate::disk`.
     Bins(Bins),
+    /// Only the k-mers of a panel are counted; see `crate::panel`.
+    Panel(Panel),
 }
 
 enum Buffers {
     Bytes(ByteUpdates),
     Bins(BinBuffers),
+    Panel(PanelBuffers),
 }
 
 impl SharedCounts {
@@ -191,6 +195,7 @@ impl SharedCounts {
         Ok(match self {
             Self::Bytes(table) => Buffers::Bytes(ByteUpdates::new(table.shards.len())),
             Self::Bins(bins) => Buffers::Bins(bins.buffers()?),
+            Self::Panel(panel) => Buffers::Panel(panel.buffers()),
         })
     }
 
@@ -198,6 +203,7 @@ impl SharedCounts {
     fn flush(&self, buffers: &mut Buffers) -> Result<(), Error> {
         match (self, buffers) {
             (Self::Bins(bins), Buffers::Bins(buffers)) => bins.flush(buffers),
+            (Self::Panel(panel), Buffers::Panel(buffers)) => panel.flush(buffers),
             // Counting workers submit their updates after every batch.
             _ => Ok(()),
         }
@@ -231,6 +237,7 @@ impl SharedCounts {
                 table.apply(buffers, offset)
             }
             (Self::Bins(bins), Buffers::Bins(buffers)) => bins.split(batch.records(), buffers),
+            (Self::Panel(panel), Buffers::Panel(buffers)) => panel.count(batch.records(), buffers),
             _ => unreachable!("worker buffers match the shared key representation"),
         }
     }
@@ -242,6 +249,7 @@ impl SharedCounts {
                 Counts::Packed(bins.into_counts(strand, threads).into_packed()?)
             }
             Self::Bins(bins) => Counts::Wide(bins.into_counts(strand, threads).into_wide()?),
+            Self::Panel(panel) => Counts::Packed(panel.into_counts(threads, false)?.0),
         };
         Ok(Counter::from_counts(k, strand, counts, threads))
     }
@@ -332,6 +340,12 @@ impl ParallelCounter {
             .unwrap_or(usize::MAX)
             .clamp(1, counter.decoders);
         Ok(counter)
+    }
+
+    /// Start workers that count only the k-mers of `panel`.
+    pub(crate) fn with_panel(panel: Panel, threads: usize) -> Result<Self, Error> {
+        let (k, strand) = (panel.k(), panel.strand());
+        Self::start(k, strand, threads, SharedCounts::Panel(panel))
     }
 
     fn start(
@@ -492,6 +506,10 @@ impl ParallelCounter {
         (self.strand, self.threads)
     }
 
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+
     /// Submit remaining input, wait for the workers, and take the shared state.
     fn join(&mut self) -> Result<SharedCounts, Error> {
         self.input.submit()?;
@@ -507,6 +525,14 @@ impl ParallelCounter {
         match self.join()? {
             SharedCounts::Bins(bins) => Ok(bins),
             _ => unreachable!("only `with_bins` counters are finished as bins"),
+        }
+    }
+
+    /// Wait for the workers of a counter started by `with_panel`.
+    pub(crate) fn into_panel(mut self) -> Result<Panel, Error> {
+        match self.join()? {
+            SharedCounts::Panel(panel) => Ok(panel),
+            _ => unreachable!("only `with_panel` counters are finished as panels"),
         }
     }
 

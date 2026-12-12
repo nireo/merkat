@@ -15,6 +15,7 @@ pub mod input;
 mod lookup;
 mod matrix;
 mod memory;
+mod panel;
 mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
@@ -39,6 +40,7 @@ use histogram::Tally;
 pub use input::InputStats;
 pub use lookup::{CountsAlong, Database};
 pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
+pub use panel::{PanelCounter, PanelCounts};
 #[doc(hidden)]
 pub use memory::total_memory;
 pub use parallel::{ParallelCounter, ParallelInput, ParallelStats};

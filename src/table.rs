@@ -724,6 +724,37 @@ impl CompactTable {
         }
     }
 
+    /// Hint that the home bucket of `remainder` will soon be read, by a
+    /// lookup that leaves it as it is, on any number of threads.
+    #[inline(always)]
+    pub(crate) fn prefetch_read(&self, remainder: u64) {
+        if !self.buckets.is_empty() {
+            prefetch_read(self.buckets.as_ptr().wrapping_add(self.home(remainder)));
+        }
+    }
+
+    /// How many slots there are, with a key or without.
+    pub(crate) fn slots(&self) -> usize {
+        self.buckets.len() * SLOTS
+    }
+
+    /// Which of the slots holds `remainder`, if any does.
+    #[inline(always)]
+    pub(crate) fn slot_of(&self, remainder: u64) -> Option<usize> {
+        if self.len == 0 {
+            return None;
+        }
+        let (found, slot) = self.find(remainder);
+        found.then_some(slot)
+    }
+
+    /// The slots that hold a key, and the remainder of each.
+    pub(crate) fn remainders(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let slots = self.buckets.iter().flat_map(|bucket| bucket.0.iter());
+        let held = slots.enumerate().filter(|&(_, &slot)| slot != 0);
+        held.map(|(index, &slot)| (index, slot >> self.layout.count_bits))
+    }
+
     /// Ensure room for `additional` more distinct keys without growing.
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<(), Error> {
         let needed = self

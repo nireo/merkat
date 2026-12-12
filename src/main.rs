@@ -11,9 +11,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
-    Action, Convert, CountFilter, Database, DiskCounter, Dump, Filter, Format, Histogram, Limit,
-    Matrix, ParallelCounter, ParallelInput, Profile, ReadsSummary, SetOperation, StrandMode,
-    kmc_paths,
+    Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format, Histogram,
+    Limit, Matrix, PanelCounter, ParallelCounter, ParallelInput, Profile, ReadsSummary,
+    SetOperation, StrandMode, kmc_paths,
 };
 use output::OutputFile;
 
@@ -92,10 +92,9 @@ enum OutputFormat {
 /// Which k-mers to write, by how often they were seen.
 #[derive(Args)]
 struct FilterArgs {
-    /// Write only k-mers seen at least this many times
-    #[arg(long, value_name = "N", default_value_t = 1,
-          value_parser = clap::value_parser!(u64).range(1..))]
-    min_count: u64,
+    /// Write only k-mers seen at least this many times [default: 1]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: Option<u64>,
     /// Write only k-mers seen at most this many times
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     max_count: Option<u64>,
@@ -104,7 +103,7 @@ struct FilterArgs {
 impl FilterArgs {
     fn filter(&self) -> CountFilter {
         CountFilter {
-            min_count: self.min_count,
+            min_count: self.min_count.unwrap_or(1),
             max_count: self.max_count,
         }
     }
@@ -156,6 +155,13 @@ struct CountArgs {
     /// Count forward strands separately instead of canonicalizing
     #[arg(long)]
     forward: bool,
+    /// Count only the k-mers of this database, a panel of k-mers of up to 32
+    /// bases counted with the same -k and --forward: nothing else is kept, in
+    /// memory or in temporary files. As TSV, the k-mers of the panel that
+    /// were not seen are written too, with a count of 0, unless --min-count
+    /// leaves them out; other formats have only those that were seen
+    #[arg(long, value_name = "DATABASE")]
+    only: Option<PathBuf>,
     #[command(flatten)]
     resources: ResourceArgs,
     /// Concurrent input-file readers (bounded by input count)
@@ -1251,9 +1257,12 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     let others = [&args.histogram, &args.summary].into_iter().flatten();
     let outputs: Vec<&Path> = written.iter().chain(others).map(PathBuf::as_path).collect();
     // Open outputs only after all input has been read and validated.
-    check_outputs(&args.inputs, &outputs)?;
+    let read: Vec<PathBuf> = args.inputs.iter().chain(&args.only).cloned().collect();
+    check_outputs(&read, &outputs)?;
     let started = Instant::now();
-    let counted = if args.k <= DiskCounter::MAX_K {
+    let counted = if let Some(panel) = &args.only {
+        count_only(&args, panel)?
+    } else if args.k <= DiskCounter::MAX_K {
         count_by_sorting(&args)?
     } else {
         count_in_tables(&args)?
@@ -1273,6 +1282,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
         let k = args.k;
         let warning = match records {
             0 => "the input has no records".to_owned(),
+            _ if args.only.is_some() => "the input has no k-mer of the panel".to_owned(),
             1 => format!(
                 "the input has no k-mer: its one record has no {k} bases in a row of only A, C, \
                  G and T"
@@ -1387,6 +1397,86 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
     let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
     let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
     let output_started = Instant::now();
+    let summary = write_counter(args, counter)?;
+    Ok(Counted {
+        input,
+        summary,
+        phases: vec![
+            ("counting", phases.counting.as_secs_f64()),
+            ("finishing", phases.finishing.as_secs_f64()),
+            ("output", output_started.elapsed().as_secs_f64()),
+        ],
+        temporary_bytes: 0,
+    })
+}
+
+/// Only the k-mers of a panel are counted, in the memory that it takes.
+fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
+    if args.resources.memory.is_some() {
+        return Err(io::Error::other("--only keeps the panel in memory, and nothing else: leave out --memory"));
+    }
+    let started = Instant::now();
+    let file = File::open(panel)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", panel.display())))?;
+    let counter = PanelCounter::new(&file, args.resources.threads)
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", panel.display())))?;
+    if counter.k() != args.k || counter.strand() != args.strand() {
+        let strand = |strand| match strand {
+            StrandMode::Canonical => "canonical",
+            StrandMode::Forward => "forward (--forward)",
+        };
+        return Err(io::Error::other(format!(
+            "{}: the panel has {} k-mers of {} bases, and the reads would be counted as {} \
+             k-mers of {}: count both the same way",
+            panel.display(),
+            strand(counter.strand()),
+            counter.k(),
+            strand(args.strand()),
+            args.k,
+        )));
+    }
+    let loading = started.elapsed();
+    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let counting = started.elapsed() - loading;
+    // Rows of the k-mers that were not seen are of a count below one.
+    let filter = CountFilter {
+        min_count: args.filter.min_count.unwrap_or(0),
+        max_count: args.filter.max_count,
+    };
+    let rows = args.format == OutputFormat::Tsv && filter.matches(0);
+    let (finishing, output_started, summary);
+    match &args.output {
+        Some(output) if rows => {
+            let counts = counter.finish_with_unseen()?;
+            finishing = started.elapsed() - loading - counting;
+            output_started = Instant::now();
+            summary = write_to(output, |writer| match args.sorted {
+                false => counts.write_tsv(filter, writer),
+                true => counts.write_tsv_sorted(filter, writer),
+            })?;
+        }
+        _ => {
+            let counter = counter.finish()?;
+            finishing = started.elapsed() - loading - counting;
+            output_started = Instant::now();
+            summary = write_counter(args, counter)?;
+        }
+    }
+    Ok(Counted {
+        input,
+        summary,
+        phases: vec![
+            ("loading", loading.as_secs_f64()),
+            ("counting", counting.as_secs_f64()),
+            ("finishing", finishing.as_secs_f64()),
+            ("output", output_started.elapsed().as_secs_f64()),
+        ],
+        temporary_bytes: 0,
+    })
+}
+
+/// Write the k-mers of a counter as the arguments say.
+fn write_counter(args: &CountArgs, counter: Counter) -> io::Result<Summary> {
     let filter = args.filter.filter();
     let convert = |counter| args.resources.convert(Convert::from(counter)).filter(filter);
     let summary = match &args.output {
@@ -1402,16 +1492,7 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
             _ => convert(counter).write_kff(writer),
         })?,
     };
-    Ok(Counted {
-        input,
-        summary,
-        phases: vec![
-            ("counting", phases.counting.as_secs_f64()),
-            ("finishing", phases.finishing.as_secs_f64()),
-            ("output", output_started.elapsed().as_secs_f64()),
-        ],
-        temporary_bytes: 0,
-    })
+    Ok(summary)
 }
 
 /// Print the instruction-set extensions this binary was compiled to use that

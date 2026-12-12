@@ -783,10 +783,18 @@ impl Counter {
         filter: CountFilter,
         mut writer: impl Write,
     ) -> io::Result<Summary> {
-        self.write_sorted(filter, &mut writer)
+        self.write_sorted(filter, &[], &mut writer)
     }
 
-    fn write_sorted(self, filter: CountFilter, writer: &mut dyn Write) -> io::Result<Summary> {
+    /// Write the rows, and among them one with a count of zero for each of
+    /// `unseen`: keys of k <= 32 as the tables have them, of k-mers that
+    /// the counter does not have. They are not of the summary.
+    pub(crate) fn write_sorted(
+        self,
+        filter: CountFilter,
+        unseen: &[u64],
+        writer: &mut dyn Write,
+    ) -> io::Result<Summary> {
         let tallies = Tallies::default();
         let Counter {
             counts,
@@ -796,8 +804,15 @@ impl Counter {
         } = self;
         match counts {
             Counts::Packed(counts) => {
-                let sorter = Sorter::in_memory(table::key_bits(k), counts.len() as u64);
+                let mixer = counts.mixer();
+                let records = (counts.len() + unseen.len()) as u64;
+                let sorter = Sorter::in_memory(table::key_bits(k), records);
                 sorter.consume(counts, filter, &tallies, threads)?;
+                let mut batch = Batch::default();
+                for &key in unseen {
+                    sorter.push(&mut batch, mixer.unmix(key), 0)?;
+                }
+                sorter.flush(&mut batch)?;
                 sorter.write(threads, writer, tsv_rows(k))?;
             }
             Counts::Wide(counts) => {

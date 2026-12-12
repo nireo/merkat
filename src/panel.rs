@@ -1,0 +1,1044 @@
+//! Counting only the k-mers of a panel in reads.
+//!
+//! A genotyper of a pangenome wants the counts of the k-mers of its graph,
+//! some tens of millions, in the reads of a sample, which have billions of
+//! others. Counting them all and keeping those of the panel takes the memory
+//! and the time of the others; here they are told apart as they are read,
+//! nothing is written, and the memory is that of the panel.
+//!
+//! The panel is a database ([`crate::database`]) of k <= 32. A read is cut
+//! into runs of k-mers that have the same minimizer ([`Cutter::of_lookups`]),
+//! and the k-mers of the panel are kept by theirs, so that what is known of
+//! a minimizer is known of every k-mer of a run:
+//!
+//! - A bit for the hash of every minimizer of the panel. Most k-mers of the
+//!   reads are not of the panel, and most of their runs have a minimizer
+//!   that no k-mer of the panel has: those are passed over whole.
+//! - The k-mers themselves, those of a group of minimizers next to each
+//!   other: the k-mers of a run are compared with a few lines of memory, one
+//!   after the other, rather than each with a line of its own.
+//! - A minimizer of a repeat may be that of thousands of k-mers. The k-mers
+//!   of such groups are the keys of tables as a [`crate::Counter`] has them
+//!   instead, which are only read here.
+//!
+//! The counts are apart from the k-mers, 16 bits for each, with what does
+//! not fit in a map: threads share what they only read, and write to a line
+//! of counts for a short while, the counts of many k-mers that were found at
+//! a time.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, Write};
+use std::ops::Range;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+
+use crate::database::{Keys, Positioned, Summary, Tail, invalid};
+use crate::dump::Dump;
+use crate::parallel::{ParallelCounter, ParallelInput};
+use crate::query::{CountFilter, revcomp64};
+use crate::sink::{push_mixed_rows, write_ordered};
+use crate::superkmer::{Cutter, Minimizers, Scratch};
+use crate::table::{
+    Buckets, CompactTable, Layout, MASK_BITS, PackedCounts, TableSlots, bucket_masks_8,
+    prefetch, prefetch_read,
+};
+use crate::{Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode};
+
+/// K-mers that wait to be looked up before they are, all at once: enough for
+/// what they are compared with to have been fetched by then.
+const WANTED: usize = 512;
+/// K-mers that were found before their counts are added to.
+const FOUND: usize = 4096;
+/// How many counts ahead of the one added to are fetched.
+const AHEAD: usize = 16;
+/// Bits of the set of minimizers for every k-mer of the panel, at least. Few
+/// k-mers have a minimizer of their own, so few of the bits are set.
+const MINIMIZER_BITS: u64 = 4;
+/// K-mers of the panel for every group of minimizers, at least.
+const GROUP_KMERS: u64 = 4;
+/// A group of this many k-mers or more is not kept together: its k-mers are
+/// looked up in tables. Tests have few k-mers, and groups of both kinds.
+const LARGE_GROUP: u32 = if cfg!(test) { 8 } else { 128 };
+/// K-mers that are compared at once, and that are read past the end of a
+/// group.
+const WINDOW: usize = 8;
+/// Set in the end of a group whose k-mers are in tables.
+const IN_TABLES: u32 = 1 << 31;
+/// Runs of k-mers that a block of a read is cut into, at most.
+const RUNS: usize = 512;
+/// K-mers of a table that wait to be added to those of the others.
+const ROUTED: usize = 256;
+
+/// A hash spread over 32 bits. The hash of a minimizer is small, as the
+/// least of some: its low bits say the most.
+#[inline(always)]
+fn spread(hash: u32) -> u32 {
+    hash.wrapping_mul(0x9e37_79b1)
+}
+
+/// The k-mers of a panel, and how many times each has been seen in reads.
+pub(crate) struct Panel {
+    k: usize,
+    strand: StrandMode,
+    cutter: Cutter,
+    /// A bit for the hash of every minimizer that a k-mer of the panel has,
+    /// and for no more than a few others.
+    minimizers: Buckets<AtomicU64>,
+    /// How far right a hash that was spread is shifted to be the place of
+    /// its bit, and to be its group.
+    minimizer_shift: u32,
+    group_shift: u32,
+    /// Where the k-mers of every group end among `kmers`, which is where
+    /// those of the next start, after a zero. With [`IN_TABLES`], the group
+    /// has none there.
+    ends: Buckets<AtomicU32>,
+    /// The k-mers of groups that are not large, and then [`WINDOW`] that are
+    /// not of the panel.
+    kmers: Buckets<AtomicU64>,
+    /// The k-mers of large groups, each with a count of one.
+    tables: PackedCounts,
+    /// Of every table, the number of its first slot after the `kmers`.
+    first: Vec<u32>,
+    /// How many times every one of `kmers`, and then the k-mer in every slot
+    /// of the tables, has been seen, modulo 2^16.
+    counts: Buckets<AtomicU16>,
+    /// How many times a count has reached 2^16.
+    wrapped: Mutex<HashMap<u32, u64>>,
+}
+
+/// A run of k-mers that wait to be looked up.
+struct Waiting {
+    /// The group of their minimizer; then where its k-mers start.
+    start: u32,
+    /// Where they end, or [`IN_TABLES`].
+    end: u32,
+    kmers: u32,
+}
+
+/// What a thread counts reads with.
+pub(crate) struct PanelBuffers {
+    scratch: Box<Scratch>,
+    /// The runs of a block that may have k-mers of the panel: the first k-mer
+    /// of each, and the one after its last.
+    runs: Box<[(u16, u16); RUNS]>,
+    /// Runs to look up, and their k-mers one after the other.
+    waiting: Vec<Waiting>,
+    wanted: Vec<u64>,
+    /// Which counts to add to: those of the k-mers that were found, each as
+    /// many times as it was.
+    found: Vec<u32>,
+}
+
+/// What `make` makes of each of `items`, given its index too, in their order,
+/// on up to `threads` threads.
+fn on_threads<I: Send, T: Send>(
+    threads: usize,
+    items: Vec<I>,
+    make: impl Fn(usize, I) -> T + Sync,
+) -> Vec<T> {
+    let each = items.len().div_ceil(threads.max(1)).max(1);
+    let mut items = items.into_iter().enumerate();
+    let mut shares = Vec::new();
+    loop {
+        let share: Vec<(usize, I)> = items.by_ref().take(each).collect();
+        if share.is_empty() {
+            break;
+        }
+        shares.push(share);
+    }
+    let make = &make;
+    let work = move |share: Vec<(usize, I)>| -> Vec<T> {
+        share.into_iter().map(|(index, item)| make(index, item)).collect()
+    };
+    if shares.len() <= 1 {
+        return shares.into_iter().flat_map(work).collect();
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = shares
+            .into_iter()
+            .map(|share| scope.spawn(move || work(share)))
+            .collect();
+        let made = workers.into_iter().flat_map(|worker| match worker.join() {
+            Ok(made) => made,
+            Err(panic) => std::panic::resume_unwind(panic),
+        });
+        made.collect()
+    })
+}
+
+/// The slots of the tables of a [`PackedCounts`], to which threads add keys
+/// some at a time.
+struct Routes {
+    layout: Layout,
+    slots: Vec<Mutex<TableSlots>>,
+}
+
+/// The keys of one thread that have not been added to those of a [`Routes`].
+struct Routed<'a> {
+    routes: &'a Routes,
+    keys: Vec<Vec<u64>>,
+    counts: Vec<Vec<u64>>,
+}
+
+impl Routes {
+    fn new(layout: Layout, partitions: usize) -> Self {
+        Self {
+            layout,
+            slots: (0..partitions).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    fn routed(&self) -> Routed<'_> {
+        Routed {
+            routes: self,
+            keys: self.slots.iter().map(|_| Vec::new()).collect(),
+            counts: self.slots.iter().map(|_| Vec::new()).collect(),
+        }
+    }
+
+    /// Add keys of table `index`, of which at least the remainders are given.
+    fn extend(&self, index: usize, keys: &[u64], counts: &[u64]) -> Result<(), Error> {
+        let mut slots = self.slots[index].lock().map_err(|_| Error::WorkerFailed)?;
+        slots.extend(self.layout, keys, counts)
+    }
+
+    /// The tables of the keys, made on `threads` threads.
+    fn build(self, threads: usize) -> Result<Vec<CompactTable>, Error> {
+        let (layout, partitions) = (self.layout, self.slots.len());
+        let tables = on_threads(threads, self.slots, |index, slots| {
+            let slots = slots.into_inner().map_err(|_| Error::WorkerFailed)?;
+            slots.build(layout, index, partitions)
+        });
+        tables.into_iter().collect()
+    }
+}
+
+impl Routed<'_> {
+    /// Add a key as the tables have it, mixed.
+    #[inline(always)]
+    fn push(&mut self, mixed: u64, count: u64) -> Result<(), Error> {
+        let index = (mixed >> self.routes.layout.remainder_bits) as usize;
+        self.keys[index].push(mixed);
+        self.counts[index].push(count);
+        if self.keys[index].len() >= ROUTED {
+            self.flush(index)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, index: usize) -> Result<(), Error> {
+        self.routes.extend(index, &self.keys[index], &self.counts[index])?;
+        self.keys[index].clear();
+        self.counts[index].clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), Error> {
+        (0..self.keys.len()).try_for_each(|index| self.flush(index))
+    }
+}
+
+impl Panel {
+    /// Read the panel that the database in `file` is, on `threads` threads.
+    pub(crate) fn read(file: &File, threads: usize) -> io::Result<Self> {
+        let tail = Tail::read(&mut Positioned::new(file), false)?;
+        let header = tail.info.header;
+        if header.keys() != Keys::Packed {
+            let message = format!(
+                "the panel has k-mers of {} bases: only those of a panel of up to 32 are counted",
+                header.k
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        let (k, strand) = (header.k, header.strand);
+        let mut panel = Self::sized(k, strand, tail.info.summary.entries).map_err(io::Error::other)?;
+        let mixer = panel.tables.mixer();
+        let of_kmers = Minimizers::of_lookups(k);
+        let hash = |key: u64| of_kmers.hash(key, revcomp64(key, k));
+        let dump = Dump::new(threads);
+        // How many k-mers every group has, where its end will be, and the
+        // bits of the minimizers.
+        dump.read_file(
+            file,
+            &tail,
+            Vec::new,
+            |places: &mut Vec<(usize, u64, usize)>, records| {
+                panel.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
+                for &(word, bit, group) in places.iter() {
+                    panel.minimizers[word].fetch_or(bit, Ordering::Relaxed);
+                    let before = panel.ends[group + 1].fetch_add(1, Ordering::Relaxed);
+                    if before == u32::MAX {
+                        return Err(invalid("too many k-mers in the panel"));
+                    }
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        let together = panel.place_groups().map_err(io::Error::other)?;
+        panel.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
+        // Every k-mer to where those of its group are, or to the tables.
+        let (_, layout, partitions) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
+        let routes = Routes::new(layout, partitions);
+        dump.read_file(
+            file,
+            &tail,
+            || (Vec::new(), routes.routed()),
+            |(places, routed), records| {
+                panel.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
+                for (&(_, _, group), &value) in places.iter().zip(records.values) {
+                    let end = &panel.ends[group + 1];
+                    if end.load(Ordering::Relaxed) & IN_TABLES != 0 {
+                        routed.push(value, 1).map_err(io::Error::other)?;
+                        continue;
+                    }
+                    let at = end.fetch_add(1, Ordering::Relaxed) as usize;
+                    let Some(kmer) = panel.kmers.get(at).filter(|_| at < together) else {
+                        return Err(invalid("the panel changed as it was read"));
+                    };
+                    kmer.store(mixer.unmix(value), Ordering::Relaxed);
+                }
+                Ok(())
+            },
+            |(_, routed)| routed.finish().map_err(io::Error::other),
+        )?;
+        let tables = routes.build(threads).map_err(io::Error::other)?;
+        panel.finish(together, tables).map_err(io::Error::other)?;
+        Ok(panel)
+    }
+
+    /// A panel of about so many k-mers, without them.
+    fn sized(k: usize, strand: StrandMode, kmers: u64) -> Result<Self, Error> {
+        let (mixer, layout, _) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
+        let bits = |each: u64, least: u32, most: u32| {
+            let wanted = kmers.saturating_mul(each).next_power_of_two().trailing_zeros();
+            wanted.clamp(least, most)
+        };
+        let minimizer_bits = bits(MINIMIZER_BITS, 10, 32);
+        let group_bits = bits(1, 4, 30).saturating_sub(GROUP_KMERS.trailing_zeros()).max(4);
+        Ok(Self {
+            k,
+            strand,
+            cutter: Cutter::of_lookups(k),
+            minimizers: Buckets::zeroed(1 << (minimizer_bits - 6))?,
+            minimizer_shift: 32 - minimizer_bits,
+            group_shift: 32 - group_bits,
+            ends: Buckets::zeroed((1 << group_bits) + 1)?,
+            kmers: Buckets::new(),
+            tables: PackedCounts::from_tables(mixer, layout, Vec::new()),
+            first: Vec::new(),
+            counts: Buckets::new(),
+            wrapped: Mutex::default(),
+        })
+    }
+
+    /// The word that has the bit of a minimizer's hash, and the bit in it.
+    #[inline(always)]
+    fn bit(&self, hash: u32) -> (usize, u64) {
+        let bit = if self.minimizer_shift == 0 {
+            spread(hash)
+        } else {
+            spread(hash) >> self.minimizer_shift
+        };
+        ((bit >> 6) as usize, 1 << (bit & 63))
+    }
+
+    /// Of the hash of every minimizer, the word and the bit of its bit, and
+    /// its group: the word and the end of the group are fetched, to be
+    /// written.
+    fn fetch(&self, places: &mut Vec<(usize, u64, usize)>, hashes: impl Iterator<Item = u32>) {
+        places.clear();
+        for hash in hashes {
+            let (word, bit) = self.bit(hash);
+            let group = self.group(hash);
+            prefetch(self.minimizers.as_ptr().wrapping_add(word));
+            prefetch(self.ends.as_ptr().wrapping_add(group + 1));
+            places.push((word, bit, group));
+        }
+    }
+
+    /// The group of a minimizer's hash.
+    #[inline(always)]
+    fn group(&self, hash: u32) -> usize {
+        (spread(hash) >> self.group_shift) as usize
+    }
+
+    /// Given how many k-mers every group has, where its end is: where its
+    /// k-mers start, to which those that are placed are added. A large group
+    /// has none. Returns how many there are to place.
+    fn place_groups(&mut self) -> Result<usize, Error> {
+        let mut end = 0_u32;
+        for group in &mut self.ends[1..] {
+            let kmers = *group.get_mut();
+            if kmers >= LARGE_GROUP {
+                *group.get_mut() = end | IN_TABLES;
+            } else {
+                *group.get_mut() = end;
+                end += kmers;
+                if end >= IN_TABLES {
+                    return Err(Error::ReserveFailed);
+                }
+            }
+        }
+        Ok(end as usize)
+    }
+
+    /// With its k-mers placed: `together` of them, and the rest in `tables`.
+    fn finish(&mut self, together: usize, tables: Vec<CompactTable>) -> Result<(), Error> {
+        // What is read past the end of the last group is one of its k-mers,
+        // which no k-mer of another group is equal to.
+        if together > 0 {
+            let last = self.kmers[together - 1].load(Ordering::Relaxed);
+            for kmer in &mut self.kmers[together..] {
+                *kmer.get_mut() = last;
+            }
+        }
+        let mut slots = u32::try_from(self.kmers.len()).map_err(|_| Error::ReserveFailed)?;
+        self.first.clear();
+        for table in &tables {
+            self.first.push(slots);
+            let more = u32::try_from(table.slots()).map_err(|_| Error::ReserveFailed)?;
+            slots = slots.checked_add(more).ok_or(Error::ReserveFailed)?;
+        }
+        let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
+        self.tables = PackedCounts::from_tables(mixer, layout, tables);
+        self.counts = Buckets::zeroed(slots as usize)?;
+        Ok(())
+    }
+
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+
+    pub(crate) fn strand(&self) -> StrandMode {
+        self.strand
+    }
+
+    pub(crate) fn buffers(&self) -> PanelBuffers {
+        PanelBuffers {
+            scratch: Scratch::new(),
+            runs: Box::new([(0, 0); RUNS]),
+            waiting: Vec::with_capacity(WANTED),
+            wanted: Vec::with_capacity(2 * WANTED),
+            found: Vec::with_capacity(FOUND + 2 * WANTED),
+        }
+    }
+
+    /// Count the k-mers of the panel in each of `records`. Some may not have
+    /// been counted until [`Self::flush`].
+    pub(crate) fn count<'r>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut PanelBuffers,
+    ) -> Result<(), Error> {
+        let canonical = self.strand == StrandMode::Canonical;
+        for record in records {
+            let PanelBuffers {
+                scratch,
+                runs,
+                waiting,
+                wanted,
+                ..
+            } = buffers;
+            self.cutter.lookups(record, scratch, |lookups| {
+                // Every run is stored, and kept if the bit of its minimizer
+                // is set: which are is not to be guessed.
+                let (mut start, mut kept) = (0, 0);
+                for run in 0..lookups.runs() {
+                    let end = lookups.end(run);
+                    let (word, bit) = self.bit(lookups.hash(start));
+                    // SAFETY: there are as many words as a bit can be in.
+                    let word = unsafe { self.minimizers.get_unchecked(word) };
+                    runs[kept % RUNS] = (start as u16, end as u16);
+                    kept += usize::from(word.load(Ordering::Relaxed) & bit != 0);
+                    start = end;
+                }
+                for &(start, end) in &runs[..kept] {
+                    let (start, end) = (usize::from(start), usize::from(end));
+                    let group = self.group(lookups.hash(start));
+                    prefetch_read(self.ends.as_ptr().wrapping_add(group));
+                    waiting.push(Waiting {
+                        start: group as u32,
+                        end: 0,
+                        kmers: (end - start) as u32,
+                    });
+                    for kmer in start..end {
+                        let (forward, reverse) = lookups.kmer(kmer);
+                        wanted.push(if canonical { forward.min(reverse) } else { forward });
+                    }
+                }
+            });
+            if buffers.wanted.len() >= WANTED {
+                self.look_up(buffers);
+                if buffers.found.len() >= FOUND {
+                    self.add(&mut buffers.found)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Count what a thread that has no more to count has not counted yet.
+    pub(crate) fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
+        self.look_up(buffers);
+        self.add(&mut buffers.found)
+    }
+
+    /// Look up the k-mers that are wanted, and add those of the panel to the
+    /// ones that were found.
+    #[inline(never)]
+    fn look_up(&self, buffers: &mut PanelBuffers) {
+        let PanelBuffers {
+            waiting,
+            wanted,
+            found,
+            ..
+        } = buffers;
+        let mixer = self.tables.mixer();
+        let layout = self.tables.layout();
+        let tables = self.tables.tables();
+        // Where the k-mers of every run are to be looked for, fetched.
+        let mut rest = &mut wanted[..];
+        for run in waiting.iter_mut() {
+            let (kmers, after) = rest.split_at_mut(run.kmers as usize);
+            rest = after;
+            let group = run.start as usize;
+            // SAFETY: a group has an end, and the one before it has one.
+            let (start, end) = unsafe {
+                let start = self.ends.get_unchecked(group).load(Ordering::Relaxed);
+                let end = self.ends.get_unchecked(group + 1).load(Ordering::Relaxed);
+                (start & !IN_TABLES, end)
+            };
+            (run.start, run.end) = (start, end);
+            if end & IN_TABLES != 0 {
+                for kmer in kmers {
+                    let mixed = mixer.mix(*kmer);
+                    let table = (mixed >> layout.remainder_bits) as usize;
+                    tables[table].prefetch_read(mixed & layout.remainder_mask());
+                    *kmer = mixed;
+                }
+            } else {
+                // The first and last bytes of every line of them.
+                let mut at = start as usize;
+                while at < end as usize {
+                    prefetch_read(self.kmers.as_ptr().wrapping_add(at));
+                    prefetch_read(self.kmers.as_ptr().wrapping_add(at + WINDOW - 1));
+                    at += WINDOW;
+                }
+            }
+        }
+        found.reserve(wanted.len());
+        let mut length = found.len();
+        let mut rest = &wanted[..];
+        for run in waiting.iter() {
+            let (kmers, after) = rest.split_at(run.kmers as usize);
+            rest = after;
+            if run.end & IN_TABLES != 0 {
+                for &mixed in kmers {
+                    let table = (mixed >> layout.remainder_bits) as usize;
+                    let slot = tables[table].slot_of(mixed & layout.remainder_mask());
+                    // SAFETY: there is room for one of each that is wanted.
+                    // One is written whether the k-mer was found or not, and
+                    // kept if it was.
+                    unsafe {
+                        let count = self.first[table].wrapping_add(slot.unwrap_or(0) as u32);
+                        found.as_mut_ptr().add(length).write(count);
+                    }
+                    length += usize::from(slot.is_some());
+                }
+                continue;
+            }
+            for &kmer in kmers {
+                let mut at = run.start as usize;
+                while at < run.end as usize {
+                    // SAFETY: there are `WINDOW` k-mers from the start of
+                    // any, the last of them after those of the panel, and
+                    // none is written to while reads are counted.
+                    let window = unsafe { &*self.kmers.as_ptr().add(at).cast::<[u64; WINDOW]>() };
+                    let (equal, _) = bucket_masks_8(window, kmer, u64::MAX);
+                    if equal != 0 {
+                        let count = at + (equal.trailing_zeros() / MASK_BITS) as usize;
+                        // SAFETY: there is room, as above.
+                        unsafe { found.as_mut_ptr().add(length).write(count as u32) };
+                        length += 1;
+                        break;
+                    }
+                    at += WINDOW;
+                }
+            }
+        }
+        // SAFETY: so many have been written.
+        unsafe { found.set_len(length) };
+        waiting.clear();
+        wanted.clear();
+    }
+
+    /// Add one to each of the counts of what was `found`.
+    #[inline(never)]
+    fn add(&self, found: &mut Vec<u32>) -> Result<(), Error> {
+        let counts = &*self.counts;
+        for (index, &count) in found.iter().enumerate() {
+            if let Some(&ahead) = found.get(index + AHEAD) {
+                prefetch(counts.as_ptr().wrapping_add(ahead as usize));
+            }
+            let before = counts[count as usize].fetch_add(1, Ordering::Relaxed);
+            if before == u16::MAX {
+                let mut wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
+                *wrapped.entry(count).or_default() += 1;
+            }
+        }
+        found.clear();
+        Ok(())
+    }
+
+    /// The k-mers that were seen, with their counts, in tables made on
+    /// `threads` threads; and, if `unseen` are wanted, those that were not,
+    /// as the tables have their keys.
+    pub(crate) fn into_counts(
+        mut self,
+        threads: usize,
+        unseen: bool,
+    ) -> Result<(PackedCounts, Vec<u64>), Error> {
+        // What only reads are looked up with is let go of first, and the
+        // rest before there are tables of the k-mers once more.
+        self.minimizers = Buckets::new();
+        self.ends = Buckets::new();
+        let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
+        let routes = Routes::new(layout, self.tables.tables().len());
+        let missed = self.route(&routes, threads, unseen)?;
+        drop(self);
+        let tables = routes.build(threads)?;
+        Ok((PackedCounts::from_tables(mixer, layout, tables), missed))
+    }
+
+    /// Add the k-mers that were seen to `routes`, with their counts, and
+    /// return those that were not if they are wanted.
+    fn route(&self, routes: &Routes, threads: usize, unseen: bool) -> Result<Vec<u64>, Error> {
+        let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
+        let wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
+        let count = |at: u32| {
+            let count = u64::from(self.counts[at as usize].load(Ordering::Relaxed));
+            match wrapped.get(&at) {
+                Some(&times) if !wrapped.is_empty() => count + (times << 16),
+                _ => count,
+            }
+        };
+        // The k-mers that are together, some of them to each thread.
+        let together = self.kmers.len().saturating_sub(WINDOW);
+        let each = together.div_ceil(threads.max(1) * 4).max(1 << 12);
+        let shares: Vec<Range<usize>> = (0..together)
+            .step_by(each)
+            .map(|start| start..(start + each).min(together))
+            .collect();
+        let mut missed = on_threads(threads, shares, |_, share| {
+            let mut routed = routes.routed();
+            let mut missed = Vec::new();
+            for at in share {
+                let mixed = mixer.mix(self.kmers[at].load(Ordering::Relaxed));
+                match count(at as u32) {
+                    0 if unseen => missed.push(mixed),
+                    0 => {}
+                    count => routed.push(mixed, count)?,
+                }
+            }
+            routed.finish()?;
+            Ok(missed)
+        });
+        let tables: Vec<&CompactTable> = self.tables.tables().iter().collect();
+        missed.extend(on_threads(threads, tables, |index, table| {
+            let (mut remainders, mut seen, mut missed) = (Vec::new(), Vec::new(), Vec::new());
+            for (slot, remainder) in table.remainders() {
+                match count(self.first[index] + slot as u32) {
+                    0 if unseen => missed.push(((index as u64) << layout.remainder_bits) | remainder),
+                    0 => {}
+                    count => {
+                        remainders.push(remainder);
+                        seen.push(count);
+                    }
+                }
+            }
+            routes.extend(index, &remainders, &seen)?;
+            Ok(missed)
+        }));
+        let missed: Result<Vec<Vec<u64>>, Error> = missed.into_iter().collect();
+        Ok(missed?.concat())
+    }
+}
+
+/// Counts only the k-mers of a panel, those of a database of k <= 32, in
+/// reads: in the memory that the panel takes, without temporary files.
+///
+/// Input is submitted as to a [`ParallelCounter`].
+///
+/// ```no_run
+/// # fn main() -> std::io::Result<()> {
+/// use merkat::PanelCounter;
+/// let panel = std::fs::File::open("panel.merkat")?;
+/// let counter = PanelCounter::new(&panel, 8)?;
+/// counter.add_files(&["reads_1.fastq.gz", "reads_2.fastq.gz"], 2)?;
+/// let counts = counter.finish()?;
+/// counts.write_tsv(std::io::stdout().lock())?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct PanelCounter {
+    parallel: ParallelCounter,
+}
+
+impl PanelCounter {
+    /// Read the panel in `file`, a database of k-mers of up to 32 bases, and
+    /// start `threads` workers. Its counts do not matter.
+    pub fn new(file: &File, threads: usize) -> io::Result<Self> {
+        if threads == 0 {
+            return Err(io::Error::other(Error::InvalidThreads));
+        }
+        let panel = Panel::read(file, threads)?;
+        let parallel = ParallelCounter::with_panel(panel, threads).map_err(io::Error::other)?;
+        Ok(Self { parallel })
+    }
+
+    /// The length of the k-mers of the panel.
+    pub fn k(&self) -> usize {
+        self.parallel.k()
+    }
+
+    /// Whether the k-mers of the panel are canonical. Those of the reads are
+    /// counted as they are.
+    pub fn strand(&self) -> StrandMode {
+        self.parallel.shape().0
+    }
+
+    /// Create an independent input producer; see [`ParallelCounter::input`].
+    pub fn input(&self) -> ParallelInput<'_> {
+        self.parallel.input()
+    }
+
+    /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
+    /// compression from content, and count the k-mers of the panel in them.
+    pub fn add_reader(
+        &self,
+        reader: impl io::Read + Send + 'static,
+    ) -> io::Result<crate::InputStats> {
+        self.parallel.add_reader(reader)
+    }
+
+    /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
+    /// gzip compression from content, and count the k-mers of the panel in
+    /// them.
+    pub fn add_file(&self, path: impl AsRef<Path>) -> io::Result<crate::InputStats> {
+        self.parallel.add_file(path)
+    }
+
+    /// Stream FASTA or FASTQ records from `paths` using up to `readers`
+    /// concurrent file-reading threads (when all paths are regular files),
+    /// auto-detecting gzip compression from content.
+    pub fn add_files<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        readers: usize,
+    ) -> io::Result<crate::InputStats> {
+        self.parallel.add_files(paths, readers)
+    }
+
+    /// Wait for all submitted input to be counted. The counter has the k-mers
+    /// of the panel that were seen, and how many times.
+    pub fn finish(self) -> io::Result<Counter> {
+        Ok(self.finished(false)?.seen)
+    }
+
+    /// Wait for all submitted input to be counted, and keep the k-mers of the
+    /// panel that were not seen too, to write them with a count of zero.
+    pub fn finish_with_unseen(self) -> io::Result<PanelCounts> {
+        self.finished(true)
+    }
+
+    fn finished(self, unseen: bool) -> io::Result<PanelCounts> {
+        let (strand, threads) = self.parallel.shape();
+        let k = self.parallel.k();
+        let panel = self.parallel.into_panel().map_err(io::Error::other)?;
+        let (counts, unseen) = panel.into_counts(threads, unseen).map_err(io::Error::other)?;
+        Ok(PanelCounts {
+            seen: Counter::from_counts(k, strand, Counts::Packed(counts), threads),
+            unseen,
+        })
+    }
+}
+
+/// The k-mers of a panel that were seen in reads, with their counts, and
+/// those that were not.
+pub struct PanelCounts {
+    seen: Counter,
+    /// The k-mers that were not seen, as the tables of the counter would
+    /// have their keys.
+    unseen: Vec<u64>,
+}
+
+impl PanelCounts {
+    /// The k-mers that were seen, and how many times.
+    pub fn seen(&self) -> &Counter {
+        &self.seen
+    }
+
+    /// The k-mers that were seen, and how many times.
+    pub fn into_seen(self) -> Counter {
+        self.seen
+    }
+
+    /// How many k-mers of the panel were not seen.
+    pub fn unseen(&self) -> usize {
+        self.unseen.len()
+    }
+
+    /// Write headerless `KMER<TAB>COUNT` rows for the k-mers whose counts
+    /// match `filter`, in no order: those that were not seen have a count of
+    /// zero, which only a filter with a least count of zero matches. The
+    /// summary is of the k-mers that were seen.
+    pub fn write_tsv(&self, filter: CountFilter, mut writer: impl Write) -> io::Result<Summary> {
+        let summary = self.seen.write_tsv_filtered(filter, &mut writer)?;
+        if !filter.matches(0) {
+            return Ok(summary);
+        }
+        let (k, threads) = (self.seen.k, self.seen.output_threads);
+        let (mixer, ..) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
+        let pieces: Vec<&[u64]> = self.unseen.chunks(1 << 16).collect();
+        write_ordered(threads, pieces.len(), &mut writer, |piece, output| {
+            let zeros = [0; 256];
+            let rows = pieces[piece].chunks(zeros.len());
+            rows.into_iter()
+                .try_for_each(|keys| push_mixed_rows(keys, &zeros[..keys.len()], k, mixer, output))
+        })?;
+        Ok(summary)
+    }
+
+    /// Write the rows of [`Self::write_tsv`] in ascending order of the
+    /// k-mers (A < C < G < T).
+    pub fn write_tsv_sorted(self, filter: CountFilter, mut writer: impl Write) -> io::Result<Summary> {
+        let unseen = if filter.matches(0) { &self.unseen[..] } else { &[] };
+        self.seen.write_sorted(filter, unseen, &mut writer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    type Table = BTreeMap<Vec<u8>, u64>;
+
+    fn random(state: &mut u64) -> usize {
+        (crate::random(state) >> 16) as usize
+    }
+
+    fn bases(length: usize, state: &mut u64) -> Vec<u8> {
+        (0..length).map(|_| b"ACGT"[random(state) % 4]).collect()
+    }
+
+    /// Sequences of a panel, and reads: of the panel on either strand, with
+    /// errors, unknown bases and lowercase; of nothing; and short ones.
+    fn panel_and_reads(seed: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let mut state = seed;
+        let mut panel: Vec<Vec<u8>> = (0..12).map(|_| bases(300, &mut state)).collect();
+        // Repeats, whose k-mers have the minimizers of many others.
+        let repeat = bases(40, &mut state);
+        for index in 0..60 {
+            let mut copy = repeat.clone();
+            copy[index % 40] = b"ACGT"[index % 4];
+            panel.push([bases(20, &mut state), copy, bases(20, &mut state)].concat());
+        }
+        panel.push(b"ACGTNNACGTTTGACCA".to_vec());
+        let mut reads = Vec::new();
+        for index in 0..400 {
+            let from = &panel[random(&mut state) % panel.len()];
+            let length = 1 + random(&mut state) % 120;
+            let start = random(&mut state) % from.len();
+            let mut read = from[start..(start + length).min(from.len())].to_vec();
+            if index % 2 == 0 {
+                read.reverse();
+                for base in &mut read {
+                    *base = match *base {
+                        b'A' => b'T',
+                        b'C' => b'G',
+                        b'G' => b'C',
+                        b'T' => b'A',
+                        other => other,
+                    };
+                }
+            }
+            for base in &mut read {
+                match random(&mut state) % 50 {
+                    0 => *base = b"ACGTN"[random(&mut state) % 5],
+                    1 => *base = base.to_ascii_lowercase(),
+                    _ => {}
+                }
+            }
+            reads.push(read);
+            if index % 5 == 0 {
+                let length = random(&mut state) % 90;
+                reads.push(bases(length, &mut state));
+            }
+        }
+        (panel, reads)
+    }
+
+    fn counted(records: &[Vec<u8>], k: usize, strand: StrandMode) -> Counter {
+        let mut counter = Counter::new(k, strand).unwrap();
+        for record in records {
+            counter.add_record(record).unwrap();
+        }
+        counter
+    }
+
+    /// A file that has what `write` writes, and no name.
+    fn file(name: &str, write: impl FnOnce(&mut File)) -> File {
+        let path = std::env::temp_dir().join(format!("merkat-panel-{name}-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        write(&mut file);
+        file
+    }
+
+    fn database(name: &str, records: &[Vec<u8>], k: usize, strand: StrandMode) -> File {
+        let counter = counted(records, k, strand);
+        file(name, |file| {
+            counter.write_binary(file).unwrap();
+        })
+    }
+
+    fn fasta(records: &[Vec<u8>]) -> io::Cursor<Vec<u8>> {
+        let mut text = Vec::new();
+        for record in records {
+            text.extend_from_slice(b">r\n");
+            text.extend_from_slice(record);
+            text.push(b'\n');
+        }
+        io::Cursor::new(text)
+    }
+
+    fn rows(text: &[u8]) -> Vec<(Vec<u8>, u64)> {
+        let row = |line: &[u8]| {
+            let tab = line.iter().position(|&byte| byte == b'\t').unwrap();
+            let count = std::str::from_utf8(&line[tab + 1..]).unwrap().parse().unwrap();
+            (line[..tab].to_vec(), count)
+        };
+        text.split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(row)
+            .collect()
+    }
+
+    #[test]
+    fn counts_what_counting_everything_and_keeping_the_panel_does() {
+        let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+        let cases = [
+            (1, canonical), (2, forward), (9, canonical), (15, forward), (16, canonical),
+            (17, forward), (17, canonical), (21, canonical), (31, canonical), (31, forward),
+            (32, canonical), (32, forward),
+        ];
+        for (case, (k, strand)) in cases.into_iter().enumerate() {
+            let (panel, reads) = panel_and_reads(7 + case as u64);
+            let of_panel: Table = counted(&panel, k, strand).counts().collect();
+            let of_reads: Table = counted(&reads, k, strand).counts().collect();
+            // Every k-mer of the panel, with a count of zero if no read has it.
+            let all: Table = of_panel
+                .keys()
+                .map(|kmer| (kmer.clone(), of_reads.get(kmer).copied().unwrap_or(0)))
+                .collect();
+            let seen: Table = all.iter().filter(|row| *row.1 > 0).map(|(kmer, &count)| (kmer.clone(), count)).collect();
+            assert!(!seen.is_empty() && (k < 9 || seen.len() < all.len()), "k={k}");
+            let name = format!("counts-{case}");
+            let file = database(&name, &panel, k, strand);
+            // K-mers that are together, and others in tables.
+            let read = Panel::read(&file, 2).unwrap();
+            assert!(k < 9 || (read.kmers.len() > WINDOW && read.tables.len() > 0), "k={k}");
+            for threads in [1, 3] {
+                let counter = PanelCounter::new(&file, threads).unwrap();
+                assert_eq!((counter.k(), counter.strand()), (k, strand));
+                // In one input, and in several at once.
+                if threads == 1 {
+                    counter.add_reader(fasta(&reads)).unwrap();
+                } else {
+                    std::thread::scope(|scope| {
+                        for part in reads.chunks(reads.len().div_ceil(3)) {
+                            let counter = &counter;
+                            scope.spawn(move || counter.add_reader(fasta(part)).unwrap());
+                        }
+                    });
+                }
+                let counts = counter.finish_with_unseen().unwrap();
+                assert_eq!(counts.seen().counts().collect::<Table>(), seen, "k={k} {strand:?}");
+                assert_eq!(counts.unseen(), all.len() - seen.len());
+                let written = |filter| {
+                    let mut text = Vec::new();
+                    let summary = counts.write_tsv(filter, &mut text).unwrap();
+                    assert_eq!(summary.histogram.distinct(), seen.len() as u64);
+                    rows(&text)
+                };
+                // A count of zero is one that no least count of one allows.
+                assert_eq!(written(CountFilter::default()).into_iter().collect::<Table>(), seen);
+                let unsorted = written(CountFilter::at_least(0));
+                assert_eq!(unsorted.len(), all.len());
+                assert_eq!(unsorted.into_iter().collect::<Table>(), all);
+                let few: Table = all.iter().filter(|row| *row.1 <= 1).map(|(kmer, &count)| (kmer.clone(), count)).collect();
+                assert_eq!(written(CountFilter::between(0, 1)).into_iter().collect::<Table>(), few);
+                let mut text = Vec::new();
+                counts.write_tsv_sorted(CountFilter::at_least(0), &mut text).unwrap();
+                assert!(rows(&text).into_iter().eq(all.clone()), "k={k} {strand:?}");
+            }
+            // The counter alone has the k-mers that were seen.
+            let counter = PanelCounter::new(&file, 2).unwrap();
+            counter.add_reader(fasta(&reads)).unwrap();
+            assert_eq!(counter.finish().unwrap().counts().collect::<Table>(), seen);
+        }
+    }
+
+    #[test]
+    fn counts_past_what_sixteen_bits_hold() {
+        let panel = [b"ACGTAGGCTTAC".to_vec()];
+        // Every k-mer of a period of the read, many times over, and some once
+        // more.
+        let period = b"ACGTAGG";
+        let times = 70_000;
+        let reads = [period.repeat(times), b"TTACGTAGGCTT".to_vec()];
+        for (k, strand) in [(5, StrandMode::Canonical), (6, StrandMode::Forward)] {
+            let of_panel: Table = counted(&panel, k, strand).counts().collect();
+            let of_reads: Table = counted(&reads, k, strand).counts().collect();
+            let seen: Table = of_reads.into_iter().filter(|(kmer, _)| of_panel.contains_key(kmer)).collect();
+            assert!(seen.values().any(|&count| count > 1 << 16) && seen.values().any(|&count| count == 1));
+            let file = database(&format!("wrap-{k}"), &panel, k, strand);
+            let counter = PanelCounter::new(&file, 4).unwrap();
+            counter.add_reader(fasta(&reads)).unwrap();
+            assert_eq!(counter.finish().unwrap().counts().collect::<Table>(), seen);
+        }
+    }
+
+    #[test]
+    fn empty_panels_and_reads_count_nothing_and_long_kmers_are_refused() {
+        let reads = [b"ACGTACGTTGCA".to_vec()];
+        let empty = database("empty", &[], 5, StrandMode::Canonical);
+        let counter = PanelCounter::new(&empty, 2).unwrap();
+        counter.add_reader(fasta(&reads)).unwrap();
+        let counts = counter.finish_with_unseen().unwrap();
+        assert_eq!((counts.seen().len(), counts.unseen()), (0, 0));
+        let panel = database("unread", &reads, 5, StrandMode::Canonical);
+        let counter = PanelCounter::new(&panel, 2).unwrap();
+        counter.add_reader(fasta(&[b"ACGT".to_vec(), b"NNNNNNNN".to_vec()])).unwrap();
+        let counts = counter.finish_with_unseen().unwrap();
+        let distinct = counted(&reads, 5, StrandMode::Canonical).len();
+        assert_eq!((counts.seen().len(), counts.unseen()), (0, distinct));
+        let long = database("long", &[b"ACGT".repeat(20)], 33, StrandMode::Canonical);
+        let Err(error) = PanelCounter::new(&long, 2) else {
+            panic!("a panel of k = 33 was read");
+        };
+        assert!(error.to_string().contains("up to 32"), "{error}");
+        let nothing = file("nothing", |_| {});
+        assert!(PanelCounter::new(&nothing, 2).is_err());
+        assert!(PanelCounter::new(&panel, 0).is_err());
+    }
+}

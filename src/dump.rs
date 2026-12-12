@@ -266,6 +266,31 @@ impl Dump {
         }
     }
 
+    /// Have threads read and decode the database in `file`, of which `tail`
+    /// has been read. `consume` is given the state of its thread, and the
+    /// records of a block that match the filter, of every block in no order;
+    /// `finish` the state of every thread at the end.
+    pub(crate) fn read_file<T>(
+        &self,
+        file: &File,
+        tail: &Tail,
+        state: impl Fn() -> T + Sync,
+        consume: impl Fn(&mut T, Records<'_>) -> io::Result<()> + Sync,
+        finish: impl Fn(T) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
+        let source = FileSections {
+            file,
+            summary: tail.info.summary.clone(),
+            at: HEADER_BYTES as u64,
+            end: tail.index_at,
+            records: 0,
+        };
+        let consume = |own: &mut T, records: Records<'_>, _: &mut Output<'_>| consume(own, records);
+        let header = tail.info.header;
+        self.decode(header, source, Some(file), &mut io::sink(), state, consume, finish)?;
+        Ok(())
+    }
+
     /// Have threads read and decode the sections. `consume` is given the
     /// state of its thread, and the records of a block that match the filter:
     /// values or the bytes of whole keys, and counts. Whatever it adds to the
@@ -574,10 +599,10 @@ struct Chosen {
 }
 
 /// Records of a block that match a filter.
-struct Records<'a> {
-    values: &'a [u64],
-    counts: &'a [u64],
-    extra: &'a [u8],
+pub(crate) struct Records<'a> {
+    pub(crate) values: &'a [u64],
+    pub(crate) counts: &'a [u64],
+    pub(crate) extra: &'a [u8],
 }
 
 /// Verify and decode sections, and call `visit` with the records of every

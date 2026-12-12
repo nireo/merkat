@@ -36,6 +36,14 @@
 pub(crate) const BINS: usize = 2048;
 /// Longest minimizer. Shorter k use half their length.
 const MINIMIZER: usize = 11;
+/// The minimizers that tell which k-mers may be looked up (see
+/// [`Cutter::of_lookups`]): as many bases as fit a hash, or all of a shorter
+/// k-mer. The eleven of a bin's would not do: there are so few that a set of
+/// millions of k-mers has every one that is likely to be the least.
+const LOOKUP_MINIMIZER: usize = 16;
+/// Minimizers longer than this do not fit a word of four bytes that starts at
+/// any base of the first, and are put together from five.
+const WORD_MINIMIZER: usize = 13;
 /// Most k-mers in one super-k-mer, so that its bases fit in three words for
 /// k <= 32.
 pub(crate) const MAX_RUN: usize = 64;
@@ -189,8 +197,18 @@ pub(crate) struct Minimizers {
 impl Minimizers {
     /// For `k` from 1 to 32.
     pub(crate) fn new(k: usize) -> Self {
-        let m = minimizer(k);
+        Self::of_length(k, minimizer(k))
+    }
+
+    /// Finds the hashes that [`Cutter::of_lookups`] gives the k-mers of runs.
+    pub(crate) fn of_lookups(k: usize) -> Self {
+        Self::of_length(k, k.min(LOOKUP_MINIMIZER))
+    }
+
+    /// For minimizers of `m` bases, at most 16, of `k` from `m` to 32.
+    fn of_length(k: usize, m: usize) -> Self {
         let window = k - m + 1;
+        debug_assert!(window <= MAX_WINDOW);
         let mut this = Self {
             forward: [[0xff; 16]; VECTORS],
             backward: [[0xff; 16]; VECTORS],
@@ -230,13 +248,20 @@ impl Minimizers {
     /// complement is given as well.
     #[inline(always)]
     pub(crate) fn bin(&self, kmer: u64, reverse: u64) -> usize {
+        self.hash(kmer, reverse) as usize & (BINS - 1)
+    }
+
+    /// The hash of the minimizer of a k-mer, given as [`Self::bin`] has it:
+    /// what [`Lookups::hash`] is of the same k-mer in a sequence.
+    #[inline(always)]
+    pub(crate) fn hash(&self, kmer: u64, reverse: u64) -> u32 {
         #[cfg(target_arch = "aarch64")]
         let least = neon::least_hash(self, kmer, reverse);
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         let least = wide::least_hash(self, kmer, reverse);
         #[cfg(not(any(target_arch = "aarch64", target_feature = "avx2")))]
         let least = self.least_hash(kmer, reverse);
-        (least >> 1) as usize & (BINS - 1)
+        least >> 1
     }
 
     /// The smallest hash of the canonical m-mers of a k-mer.
@@ -263,6 +288,9 @@ pub(crate) struct Cutter {
     canonical: bool,
     /// Bases cut at once.
     block: usize,
+    /// The bits of the smallest hashes of two k-mers that are the same if
+    /// they are in one run.
+    same: u32,
     #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
@@ -370,6 +398,63 @@ impl Run<'_> {
     }
 }
 
+/// The k-mers of a block of bases in a [`Scratch`], in the order they are in
+/// the sequence, as runs of those that have the same minimizer.
+pub(crate) struct Lookups<'a> {
+    scratch: &'a Scratch,
+    runs: usize,
+    k: usize,
+}
+
+impl Lookups<'_> {
+    /// How many runs there are: at least one.
+    #[inline(always)]
+    pub(crate) fn runs(&self) -> usize {
+        self.runs
+    }
+
+    /// The k-mer after the last of a run. The first run starts with k-mer 0,
+    /// and each of the others where the one before it ends.
+    #[inline(always)]
+    pub(crate) fn end(&self, run: usize) -> usize {
+        debug_assert!(run < self.runs);
+        // SAFETY: there are no more runs than there is room for their ends.
+        usize::from(unsafe { *self.scratch.ends.get_unchecked(run) })
+    }
+
+    /// The hash of the minimizer of a k-mer, which all of its run have: what
+    /// [`Minimizers::hash`] is of the k-mer by itself.
+    #[inline(always)]
+    pub(crate) fn hash(&self, kmer: usize) -> u32 {
+        debug_assert!(kmer < HASHES);
+        // SAFETY: a block has fewer k-mers than there is room for hashes.
+        unsafe { *self.scratch.hashes.get_unchecked(kmer) >> 1 }
+    }
+
+    /// A k-mer, the first base most significant, and its reverse complement.
+    #[inline(always)]
+    pub(crate) fn kmer(&self, kmer: usize) -> (u64, u64) {
+        debug_assert!(kmer / 4 + 9 <= BLOCK / 4 + SLACK);
+        let shift = 2 * (kmer % 4) as u32;
+        // SAFETY: the k-mer starts in the first `BLOCK / 4` bytes of the
+        // packed bases, and `SLACK` more follow them.
+        unsafe {
+            let packed = self.scratch.packed.as_ptr().add(kmer / 4);
+            let word = u64::from_be(packed.cast::<u64>().read_unaligned());
+            let rest = u64::from(*packed.add(8)) >> (8 - shift);
+            let forward = ((word << shift) | rest) >> (64 - 2 * self.k);
+            // The complements have the first base lowest, so they are the
+            // reverse complement as they are.
+            let complement = self.scratch.complement.as_ptr().add(LEAD + kmer / 4);
+            let word = u64::from_le(complement.cast::<u64>().read_unaligned());
+            // A shift by 64 in two steps, for when there is none to do.
+            let rest = (u64::from(*complement.add(8)) << 1) << (63 - shift);
+            let reverse = ((word >> shift) | rest) & (u64::MAX >> (64 - 2 * self.k));
+            (forward, reverse)
+        }
+    }
+}
+
 /// Bytes of a record of `kmers` k-mers.
 #[inline(always)]
 pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
@@ -379,12 +464,25 @@ pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
 impl Cutter {
     /// `k` must be from 1 to [`MAX_K`].
     pub(crate) fn new(k: usize, canonical: bool) -> Self {
+        Self::of_minimizers(k, minimizer(k), canonical, BIN_MASK)
+    }
+
+    /// Cuts sequence into the runs of k-mers that [`Cutter::lookups`] visits:
+    /// those with the same minimizer, a longer one than the bins are made by,
+    /// so that the k-mers with one are few. A k-mer of either strand has the
+    /// same.
+    pub(crate) fn of_lookups(k: usize) -> Self {
+        Self::of_minimizers(k, k.min(LOOKUP_MINIMIZER), false, u32::MAX)
+    }
+
+    fn of_minimizers(k: usize, minimizer: usize, canonical: bool, same: u32) -> Self {
         assert!((1..=MAX_K).contains(&k));
         Self {
             k,
-            minimizer: minimizer(k),
+            minimizer,
             canonical,
             block: if k <= 32 { BLOCK } else { LONG_BLOCK },
+            same,
             #[cfg(target_arch = "x86_64")]
             avx2: std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("popcnt")
@@ -400,17 +498,61 @@ impl Cutter {
         scratch: &mut Scratch,
         mut visit: impl FnMut(Run<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
+        self.blocks(sequence, scratch, |length, last, scratch| {
+            // The super-k-mer left open starts the next block.
+            self.cut_block(length, last, scratch, &mut visit)
+        })
+    }
+
+    /// Visit the k-mers of every valid stretch of `sequence` a block at a
+    /// time, each once, as the runs of those that have the same minimizer.
+    /// For a cutter [`Cutter::of_lookups`], of k <= 32.
+    #[inline(always)]
+    pub(crate) fn lookups(
+        &self,
+        sequence: &[u8],
+        scratch: &mut Scratch,
+        mut visit: impl FnMut(Lookups<'_>),
+    ) {
+        debug_assert!(self.k <= 32 && self.same == u32::MAX);
+        let done = self.blocks(sequence, scratch, |length, _, scratch| {
+            let runs = self.find(length, scratch);
+            let kmers = length - self.k + 1;
+            visit(Lookups {
+                scratch,
+                runs,
+                k: self.k,
+            });
+            // The next block starts with the k-mer after the last of this.
+            Ok::<_, std::convert::Infallible>(kmers)
+        });
+        match done {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    /// Pack every valid stretch of `sequence` a block at a time, and call
+    /// `step` with the length of each and whether it is the `last` of its
+    /// stretch. `step` returns the first base of the next block, which those
+    /// before it are done with.
+    #[inline(always)]
+    fn blocks<E>(
+        &self,
+        sequence: &[u8],
+        scratch: &mut Scratch,
+        mut step: impl FnMut(usize, bool, &mut Scratch) -> Result<usize, E>,
+    ) -> Result<(), E> {
         let mut rest = sequence;
         while rest.len() >= self.k {
             let length = rest.len().min(self.block);
             let block = &rest[..length];
             if self.pack(block, scratch) {
                 let last = length == rest.len();
-                let next = self.cut_block(length, last, scratch, &mut visit)?;
+                let next = step(length, last, scratch)?;
                 if last {
                     break;
                 }
-                // The super-k-mer left open starts the next block.
                 rest = &rest[next..];
             } else {
                 // The bases up to the first invalid one; then those after.
@@ -420,7 +562,7 @@ impl Cutter {
                     .unwrap_or(length);
                 if valid >= self.k {
                     self.pack(&block[..valid], scratch);
-                    self.cut_block(valid, true, scratch, &mut visit)?;
+                    step(valid, true, scratch)?;
                 }
                 rest = &rest[valid + 1..];
             }
@@ -513,6 +655,7 @@ impl Cutter {
             window: self.k - self.minimizer + 1,
             bytes: length.div_ceil(4),
             strands: u32::from(self.canonical),
+            same: self.same,
         };
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is part of the baseline.
@@ -539,6 +682,8 @@ struct Shape {
     bytes: usize,
     /// One if a hash's low bit says which strand it is from, or zero.
     strands: u32,
+    /// Minima that differ in these bits belong to different runs.
+    same: u32,
 }
 
 /// Minima that differ in these bits belong to different super-k-mers.
@@ -671,7 +816,11 @@ mod neon {
     pub(super) unsafe fn find(shape: &Shape, scratch: &mut Scratch) -> usize {
         // SAFETY: the kernels stay within `SLACK` of what `shape` describes.
         unsafe {
-            hash(shape, scratch);
+            if shape.minimizer > WORD_MINIMIZER {
+                hash::<true>(shape, scratch);
+            } else {
+                hash::<false>(shape, scratch);
+            }
             slide(shape, scratch.hashes.as_mut_ptr());
             if shape.strands != 0 {
                 reverse(shape, scratch);
@@ -680,8 +829,10 @@ mod neon {
         }
     }
 
+    /// `LONG` for m-mers of more than [`WORD_MINIMIZER`] bases, which are
+    /// made of the word they start in and the byte after it.
     #[inline(always)]
-    unsafe fn hash(shape: &Shape, scratch: &mut Scratch) {
+    unsafe fn hash<const LONG: bool>(shape: &Shape, scratch: &mut Scratch) {
         // SAFETY (for all of the below): every 16 hashes begun load 16 bytes
         // from the fourth part of their index and store 16 hashes.
         unsafe {
@@ -694,6 +845,11 @@ mod neon {
             let forward_shifts = [-shift, 2 - shift, 4 - shift, 6 - shift];
             let forward_shifts = vld1q_s32(forward_shifts.as_ptr());
             let reverse_shifts = vld1q_s32([0, -2, -4, -6].as_ptr());
+            // The byte after a word, where it adds to the word's m-mers.
+            let after_forward = vsubq_s32(forward_shifts, vdupq_n_s32(8));
+            let after_reverse = vld1q_s32([32, 30, 28, 26].as_ptr());
+            let after = |byte: u32| vreinterpretq_u8_u32(vdupq_n_u32(0xffff_ff04 + byte));
+            let after = [after(0), after(1), after(2), after(3)];
             let big = |byte: u32| {
                 vreinterpretq_u8_u32(vdupq_n_u32(0x0001_0203 + byte * 0x0101_0101))
             };
@@ -711,9 +867,16 @@ mod neon {
                 let backward = vld1q_u8(complement.add(at / 4));
                 for byte in 0..4 {
                     let words = vreinterpretq_u32_u8(vqtbl1q_u8(forward, big[byte]));
-                    let mmer = vandq_u32(vshlq_u32(words, forward_shifts), mask);
+                    let mut mmer = vshlq_u32(words, forward_shifts);
                     let words = vreinterpretq_u32_u8(vqtbl1q_u8(backward, little[byte]));
-                    let reverse = vandq_u32(vshlq_u32(words, reverse_shifts), mask);
+                    let mut reverse = vshlq_u32(words, reverse_shifts);
+                    if LONG {
+                        let next = vreinterpretq_u32_u8(vqtbl1q_u8(forward, after[byte]));
+                        mmer = vorrq_u32(mmer, vshlq_u32(next, after_forward));
+                        let next = vreinterpretq_u32_u8(vqtbl1q_u8(backward, after[byte]));
+                        reverse = vorrq_u32(reverse, vshlq_u32(next, after_reverse));
+                    }
+                    let (mmer, reverse) = (vandq_u32(mmer, mask), vandq_u32(reverse, mask));
                     let x = veorq_u32(vminq_u32(mmer, reverse), vdupq_n_u32(SEED));
                     let x = veorq_u32(x, vshrq_n_u32::<16>(x));
                     let x = vmulq_n_u32(x, C1);
@@ -779,7 +942,7 @@ mod neon {
             let bits = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
             let differ = |at: usize| {
                 let changed = veorq_u32(vld1q_u32(hashes.add(at)), vld1q_u32(hashes.add(at + 1)));
-                vreinterpretq_u16_u32(vtstq_u32(changed, vdupq_n_u32(BIN_MASK)))
+                vreinterpretq_u16_u32(vtstq_u32(changed, vdupq_n_u32(shape.same)))
             };
             let sixteen = |at: usize| {
                 let low = vuzp1q_u16(differ(at), differ(at + 4));
@@ -936,7 +1099,11 @@ mod avx2 {
     pub(super) unsafe fn find(shape: &Shape, scratch: &mut Scratch) -> usize {
         // SAFETY: the kernels stay within `SLACK` of what `shape` describes.
         unsafe {
-            hash(shape, scratch);
+            if shape.minimizer > WORD_MINIMIZER {
+                hash::<true>(shape, scratch);
+            } else {
+                hash::<false>(shape, scratch);
+            }
             slide(shape, scratch.hashes.as_mut_ptr());
             if shape.strands != 0 {
                 reverse(shape, scratch);
@@ -945,9 +1112,11 @@ mod avx2 {
         }
     }
 
+    /// `LONG` for m-mers of more than [`WORD_MINIMIZER`] bases, which are
+    /// made of the word they start in and the byte after it.
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn hash(shape: &Shape, scratch: &mut Scratch) {
+    unsafe fn hash<const LONG: bool>(shape: &Shape, scratch: &mut Scratch) {
         // SAFETY (for all of the below): every 16 hashes begun load 16 bytes
         // from the fourth part of their index and store 16 hashes.
         unsafe {
@@ -975,6 +1144,26 @@ mod avx2 {
                 _mm256_set_m128i(high, low)
             };
             let (big, little) = ([big(0), big(2)], [little(0), little(2)]);
+            // The byte after a word, and how it and the word are shifted to
+            // put a long m-mer together: the word left or right, by a count
+            // that is zero for the other.
+            let after = |byte: i32| {
+                let low = _mm_set1_epi32(0x8080_8004_u32 as i32 + byte);
+                let high = _mm_set1_epi32(0x8080_8005_u32 as i32 + byte);
+                _mm256_set_m128i(high, low)
+            };
+            let after = [after(0), after(2)];
+            let lanes = _mm256_broadcastsi128_si256(_mm_setr_epi32(0, 2, 4, 6));
+            let left = _mm256_max_epi32(
+                _mm256_sub_epi32(lanes, _mm256_set1_epi32(shift)),
+                _mm256_setzero_si256(),
+            );
+            let right = _mm256_max_epi32(
+                _mm256_sub_epi32(_mm256_set1_epi32(shift), lanes),
+                _mm256_setzero_si256(),
+            );
+            let after_forward = _mm256_sub_epi32(_mm256_set1_epi32(8 + shift), lanes);
+            let after_reverse = _mm256_sub_epi32(_mm256_set1_epi32(32), lanes);
             let seed = _mm256_set1_epi32(SEED as i32);
             let (c1, c2) = (_mm256_set1_epi32(C1 as i32), _mm256_set1_epi32(C2 as i32));
             let strand = _mm256_set1_epi32(shape.strands as i32);
@@ -986,9 +1175,21 @@ mod avx2 {
                 let backward = _mm256_broadcastsi128_si256(backward);
                 for half in 0..2 {
                     let words = _mm256_shuffle_epi8(forward, big[half]);
-                    let mmer = _mm256_and_si256(_mm256_srlv_epi32(words, forward_shifts), mask);
+                    let mmer = if LONG {
+                        let next = _mm256_shuffle_epi8(forward, after[half]);
+                        let words = _mm256_srlv_epi32(_mm256_sllv_epi32(words, left), right);
+                        _mm256_or_si256(words, _mm256_srlv_epi32(next, after_forward))
+                    } else {
+                        _mm256_srlv_epi32(words, forward_shifts)
+                    };
                     let words = _mm256_shuffle_epi8(backward, little[half]);
-                    let reverse = _mm256_and_si256(_mm256_srlv_epi32(words, reverse_shifts), mask);
+                    let mut reverse = _mm256_srlv_epi32(words, reverse_shifts);
+                    if LONG {
+                        let next = _mm256_shuffle_epi8(backward, after[half]);
+                        reverse = _mm256_or_si256(reverse, _mm256_sllv_epi32(next, after_reverse));
+                    }
+                    let mmer = _mm256_and_si256(mmer, mask);
+                    let reverse = _mm256_and_si256(reverse, mask);
                     let x = _mm256_xor_si256(_mm256_min_epu32(mmer, reverse), seed);
                     let x = _mm256_xor_si256(x, _mm256_srli_epi32::<16>(x));
                     let x = _mm256_mullo_epi32(x, c1);
@@ -1052,7 +1253,7 @@ mod avx2 {
         // plus eight.
         unsafe {
             let (hashes, ends) = (scratch.hashes.as_ptr(), scratch.ends.as_mut_ptr());
-            let bins = _mm256_set1_epi32(BIN_MASK as i32);
+            let bins = _mm256_set1_epi32(shape.same as i32);
             let borders = shape.kmers - 1;
             let (mut at, mut found) = (0, 0);
             while at < borders {
@@ -1145,7 +1346,7 @@ mod portable {
         let mut found = 0;
         for at in 1..shape.kmers {
             scratch.ends[found] = at as u16;
-            found += usize::from((hashes[at] ^ hashes[at - 1]) & BIN_MASK != 0);
+            found += usize::from((hashes[at] ^ hashes[at - 1]) & shape.same != 0);
         }
         scratch.ends[found] = shape.kmers as u16;
         if shape.strands != 0 {
@@ -1302,10 +1503,18 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_portable_one() {
-        for k in [1, 7, 22, 32, 33, 256] {
-            for canonical in [false, true] {
-                let cutter = Cutter::new(k, canonical);
+        let cutters = [1, 7, 22, 32, 33, 256].into_iter().flat_map(|k| {
+            [false, true].map(|canonical| Cutter::new(k, canonical))
+        });
+        // Minimizers of fourteen bases and more are hashed in another way.
+        let lookups = [1, 9, 13, 14, 15, 16, 17, 31, 32].map(Cutter::of_lookups);
+        for cutter in cutters.chain(lookups) {
+            let (k, canonical) = (cutter.k, cutter.canonical);
+            {
                 for length in (k..k + 200).chain([511, 512, 2047, 2048]) {
+                    if length > cutter.block {
+                        continue;
+                    }
                     let sequence = sequence(length, 0, (7 * k + length) as u64);
                     let (mut one, mut other) = (Scratch::new(), Scratch::new());
                     assert!(cutter.pack(&sequence, &mut one));
@@ -1317,6 +1526,7 @@ mod tests {
                         window: k - cutter.minimizer + 1,
                         bytes: length.div_ceil(4),
                         strands: u32::from(canonical),
+                        same: cutter.same,
                     };
                     let count = cutter.find(length, &mut one);
                     assert_eq!(count, portable::find(&shape, &mut other));
@@ -1327,6 +1537,58 @@ mod tests {
                         assert_eq!(one.reversed[..bytes], other.reversed[..bytes]);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lookups_are_every_kmer_once_in_the_runs_of_its_minimizer() {
+        for k in [1, 2, 9, 13, 14, 15, 16, 17, 21, 31, 32] {
+            let m = k.min(LOOKUP_MINIMIZER);
+            let cutter = Cutter::of_lookups(k);
+            let minimizers = Minimizers::of_lookups(k);
+            let number = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code));
+            for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
+                let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
+                let codes: Vec<u8> = sequence
+                    .iter()
+                    .map(|&base| crate::DNA_BASES[usize::from(base)])
+                    .collect();
+                // Every k-mer, its reverse complement and the hash of its
+                // minimizer, found the slow way.
+                let expected: Vec<_> = codes
+                    .windows(k)
+                    .filter(|kmer| !kmer.contains(&u8::MAX))
+                    .map(|kmer| {
+                        let hash = |mmer: &[u8]| {
+                            let reverse = number(&reverse_complement(mmer));
+                            mix((number(mmer).min(reverse)) as u32 ^ SEED) >> 1
+                        };
+                        let least = kmer.windows(m).map(hash).min().unwrap();
+                        (number(kmer), number(&reverse_complement(kmer)), least)
+                    })
+                    .collect();
+                let mut found = Vec::new();
+                cutter.lookups(&sequence, &mut Scratch::new(), |lookups| {
+                    let mut start = 0;
+                    let mut before = None;
+                    for run in 0..lookups.runs() {
+                        let end = lookups.end(run);
+                        assert!(start < end);
+                        let hash = lookups.hash(start);
+                        // A run ends where the minimizer changes.
+                        assert_ne!(before.replace(hash), Some(hash), "k={k}");
+                        for kmer in start..end {
+                            assert_eq!(lookups.hash(kmer), hash, "k={k}");
+                            let (forward, reverse) = lookups.kmer(kmer);
+                            assert_eq!(minimizers.hash(forward, reverse), hash, "k={k}");
+                            assert_eq!(minimizers.hash(reverse, forward), hash, "k={k}");
+                            found.push((forward, reverse, hash));
+                        }
+                        start = end;
+                    }
+                });
+                assert!(found == expected, "k={k} length={length}");
             }
         }
     }
