@@ -40,7 +40,7 @@ use crate::dump::Dump;
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::query::{CountFilter, revcomp64};
 use crate::sink::{push_mixed_rows, write_ordered};
-use crate::superkmer::{Cutter, Minimizers, Scratch};
+use crate::superkmer::{Cutter, Lookups, Minimizers, Scratches};
 use crate::table::{
     Buckets, CompactTable, Layout, MASK_BITS, PackedCounts, TableSlots, bucket_masks_8,
     prefetch, prefetch_read,
@@ -124,7 +124,7 @@ struct Waiting {
 
 /// What a thread counts reads with.
 pub(crate) struct PanelBuffers {
-    scratch: Box<Scratch>,
+    scratches: Scratches,
     /// The runs of a block that may have k-mers of the panel: the first k-mer
     /// of each, and the one after its last.
     runs: Box<[(u16, u16); RUNS]>,
@@ -452,7 +452,7 @@ impl Panel {
 
     pub(crate) fn buffers(&self) -> PanelBuffers {
         PanelBuffers {
-            scratch: Scratch::new(),
+            scratches: Scratches::new(),
             runs: Box::new([(0, 0); RUNS]),
             waiting: Vec::with_capacity(WANTED),
             wanted: Vec::with_capacity(2 * WANTED),
@@ -467,41 +467,25 @@ impl Panel {
         records: impl Iterator<Item = &'r [u8]>,
         buffers: &mut PanelBuffers,
     ) -> Result<(), Error> {
-        let canonical = self.strand == StrandMode::Canonical;
         for record in records {
             let PanelBuffers {
-                scratch,
+                scratches,
                 runs,
                 waiting,
                 wanted,
                 ..
             } = buffers;
-            self.cutter.lookups(record, scratch, |lookups| {
-                // Every run is stored, and kept if the bit of its minimizer
-                // is set: which are is not to be guessed.
-                let (mut start, mut kept) = (0, 0);
-                for run in 0..lookups.runs() {
-                    let end = lookups.end(run);
-                    let (word, bit) = self.bit(lookups.hash(start));
-                    // SAFETY: there are as many words as a bit can be in.
-                    let word = unsafe { self.minimizers.get_unchecked(word) };
-                    runs[kept % RUNS] = (start as u16, end as u16);
-                    kept += usize::from(word.load(Ordering::Relaxed) & bit != 0);
-                    start = end;
+            self.cutter.lookups(record, scratches, |this, before| {
+                // The bits of the minimizers of a block are fetched, and
+                // looked at once the next block has been cut.
+                let mut start = 0;
+                for run in 0..this.runs() {
+                    let (word, _) = self.bit(this.hash(start));
+                    prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
+                    start = this.end(run);
                 }
-                for &(start, end) in &runs[..kept] {
-                    let (start, end) = (usize::from(start), usize::from(end));
-                    let group = self.group(lookups.hash(start));
-                    prefetch_read(self.ends.as_ptr().wrapping_add(group));
-                    waiting.push(Waiting {
-                        start: group as u32,
-                        end: 0,
-                        kmers: (end - start) as u32,
-                    });
-                    for kmer in start..end {
-                        let (forward, reverse) = lookups.kmer(kmer);
-                        wanted.push(if canonical { forward.min(reverse) } else { forward });
-                    }
+                if let Some(before) = before {
+                    self.want(before, runs, waiting, wanted);
                 }
             });
             if buffers.wanted.len() >= WANTED {
@@ -514,8 +498,58 @@ impl Panel {
         Ok(())
     }
 
+    /// Have the k-mers of a block that may be of the panel wait to be looked
+    /// up: those of the runs whose minimizer has its bit set.
+    #[inline(always)]
+    fn want(
+        &self,
+        lookups: Lookups<'_>,
+        runs: &mut [(u16, u16); RUNS],
+        waiting: &mut Vec<Waiting>,
+        wanted: &mut Vec<u64>,
+    ) {
+        let canonical = self.strand == StrandMode::Canonical;
+        // Every run is stored, and kept if the bit is set: which are is not
+        // to be guessed.
+        let (mut start, mut kept) = (0, 0);
+        for run in 0..lookups.runs() {
+            let end = lookups.end(run);
+            let (word, bit) = self.bit(lookups.hash(start));
+            // SAFETY: there are as many words as a bit can be in.
+            let word = unsafe { self.minimizers.get_unchecked(word) };
+            runs[kept % RUNS] = (start as u16, end as u16);
+            kept += usize::from(word.load(Ordering::Relaxed) & bit != 0);
+            start = end;
+        }
+        for &(start, end) in &runs[..kept] {
+            let (start, end) = (usize::from(start), usize::from(end));
+            let group = self.group(lookups.hash(start));
+            prefetch_read(self.ends.as_ptr().wrapping_add(group));
+            waiting.push(Waiting {
+                start: group as u32,
+                end: 0,
+                kmers: (end - start) as u32,
+            });
+            for kmer in start..end {
+                let (forward, reverse) = lookups.kmer(kmer);
+                wanted.push(if canonical { forward.min(reverse) } else { forward });
+            }
+        }
+    }
+
     /// Count what a thread that has no more to count has not counted yet.
     pub(crate) fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
+        let PanelBuffers {
+            scratches,
+            runs,
+            waiting,
+            wanted,
+            ..
+        } = buffers;
+        if let Some(last) = self.cutter.last(scratches) {
+            self.want(last, runs, waiting, wanted);
+        }
+        scratches.clear();
         self.look_up(buffers);
         self.add(&mut buffers.found)
     }

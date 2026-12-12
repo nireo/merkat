@@ -322,6 +322,52 @@ impl Scratch {
     }
 }
 
+/// Two scratches, for the blocks of sequences in turn: what was found out
+/// about a block is there to be read until the block after the next.
+pub(crate) struct Scratches {
+    both: [Box<Scratch>; 2],
+    /// Which of them the next block is packed in.
+    next: usize,
+    /// How many runs the block before it has, in the other: none if there
+    /// is no such block.
+    runs: usize,
+}
+
+impl Scratches {
+    pub(crate) fn new() -> Self {
+        Self {
+            both: [Scratch::new(), Scratch::new()],
+            next: 0,
+            runs: 0,
+        }
+    }
+
+    /// Have no block be the one before the next.
+    pub(crate) fn clear(&mut self) {
+        self.runs = 0;
+    }
+}
+
+/// Where the blocks of sequences are packed.
+trait Packed {
+    /// Where the next block is.
+    fn scratch(&mut self) -> &mut Scratch;
+}
+
+impl Packed for Scratch {
+    #[inline(always)]
+    fn scratch(&mut self) -> &mut Scratch {
+        self
+    }
+}
+
+impl Packed for Scratches {
+    #[inline(always)]
+    fn scratch(&mut self) -> &mut Scratch {
+        &mut self.both[self.next]
+    }
+}
+
 /// A super-k-mer of the block in a [`Scratch`]: where its bases start, in
 /// which of the packed copies, and how many k-mers it has.
 pub(crate) struct Run<'a> {
@@ -507,22 +553,30 @@ impl Cutter {
     /// Visit the k-mers of every valid stretch of `sequence` a block at a
     /// time, each once, as the runs of those that have the same minimizer.
     /// For a cutter [`Cutter::of_lookups`], of k <= 32.
+    ///
+    /// `visit` is given each block twice: as it has been cut, and then once
+    /// more when the next has been, of this sequence or of another, or as
+    /// [`Cutter::last`] if there is no other. What the first visit asked
+    /// memory for may so have come by the second.
     #[inline(always)]
     pub(crate) fn lookups(
         &self,
         sequence: &[u8],
-        scratch: &mut Scratch,
-        mut visit: impl FnMut(Lookups<'_>),
+        scratches: &mut Scratches,
+        mut visit: impl FnMut(Lookups<'_>, Option<Lookups<'_>>),
     ) {
         debug_assert!(self.k <= 32 && self.same == u32::MAX);
-        let done = self.blocks(sequence, scratch, |length, _, scratch| {
-            let runs = self.find(length, scratch);
+        let done = self.blocks(sequence, scratches, |length, _, scratches| {
+            let runs = self.find(length, scratches.scratch());
             let kmers = length - self.k + 1;
-            visit(Lookups {
-                scratch,
+            let this = Lookups {
+                scratch: &scratches.both[scratches.next],
                 runs,
                 k: self.k,
-            });
+            };
+            visit(this, self.last(scratches));
+            scratches.next ^= 1;
+            scratches.runs = runs;
             // The next block starts with the k-mer after the last of this.
             Ok::<_, std::convert::Infallible>(kmers)
         });
@@ -532,22 +586,33 @@ impl Cutter {
         }
     }
 
+    /// The block that [`Cutter::lookups`] has visited once, if there is one
+    /// and the scratches have not been cleared since.
+    #[inline(always)]
+    pub(crate) fn last<'a>(&self, scratches: &'a Scratches) -> Option<Lookups<'a>> {
+        (scratches.runs > 0).then(|| Lookups {
+            scratch: &scratches.both[scratches.next ^ 1],
+            runs: scratches.runs,
+            k: self.k,
+        })
+    }
+
     /// Pack every valid stretch of `sequence` a block at a time, and call
     /// `step` with the length of each and whether it is the `last` of its
     /// stretch. `step` returns the first base of the next block, which those
     /// before it are done with.
     #[inline(always)]
-    fn blocks<E>(
+    fn blocks<S: Packed, E>(
         &self,
         sequence: &[u8],
-        scratch: &mut Scratch,
-        mut step: impl FnMut(usize, bool, &mut Scratch) -> Result<usize, E>,
+        scratch: &mut S,
+        mut step: impl FnMut(usize, bool, &mut S) -> Result<usize, E>,
     ) -> Result<(), E> {
         let mut rest = sequence;
         while rest.len() >= self.k {
             let length = rest.len().min(self.block);
             let block = &rest[..length];
-            if self.pack(block, scratch) {
+            if self.pack(block, scratch.scratch()) {
                 let last = length == rest.len();
                 let next = step(length, last, scratch)?;
                 if last {
@@ -561,7 +626,7 @@ impl Cutter {
                     .position(|&base| crate::DNA_BASES[usize::from(base)] == u8::MAX)
                     .unwrap_or(length);
                 if valid >= self.k {
-                    self.pack(&block[..valid], scratch);
+                    self.pack(&block[..valid], scratch.scratch());
                     step(valid, true, scratch)?;
                 }
                 rest = &rest[valid + 1..];
@@ -1568,8 +1633,8 @@ mod tests {
                         (number(kmer), number(&reverse_complement(kmer)), least)
                     })
                     .collect();
-                let mut found = Vec::new();
-                cutter.lookups(&sequence, &mut Scratch::new(), |lookups| {
+                let kmers = |lookups: Lookups<'_>| {
+                    let mut kmers = Vec::new();
                     let mut start = 0;
                     let mut before = None;
                     for run in 0..lookups.runs() {
@@ -1583,12 +1648,30 @@ mod tests {
                             let (forward, reverse) = lookups.kmer(kmer);
                             assert_eq!(minimizers.hash(forward, reverse), hash, "k={k}");
                             assert_eq!(minimizers.hash(reverse, forward), hash, "k={k}");
-                            found.push((forward, reverse, hash));
+                            kmers.push((forward, reverse, hash));
                         }
                         start = end;
                     }
-                });
-                assert!(found == expected, "k={k} length={length}");
+                    kmers
+                };
+                // Each block is as it was when the next has been cut, and
+                // the last of a sequence when another sequence has been.
+                let mut scratches = Scratches::new();
+                assert!(cutter.last(&scratches).is_none());
+                for _ in 0..2 {
+                    let mut found = Vec::new();
+                    let mut last = cutter.last(&scratches).map(kmers);
+                    cutter.lookups(&sequence, &mut scratches, |this, before| {
+                        assert!(before.map(kmers) == last, "k={k} length={length}");
+                        let block = found.len();
+                        found.extend(kmers(this));
+                        last = Some(found[block..].to_vec());
+                    });
+                    assert!(found == expected, "k={k} length={length}");
+                    assert!(cutter.last(&scratches).map(kmers) == last);
+                }
+                scratches.clear();
+                assert!(cutter.last(&scratches).is_none());
             }
         }
     }
