@@ -1019,7 +1019,7 @@ impl<H: HighKey> Drop for OrderedAdderWide<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random;
+    use crate::testing::random;
 
     #[test]
     fn mixing_is_invertible_for_every_wide_type() {

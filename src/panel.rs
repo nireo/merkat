@@ -1205,12 +1205,12 @@ impl PanelCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
-
-    type Table = BTreeMap<Vec<u8>, u64>;
+    use crate::testing::{
+        Table, counted, database_of, file_of, kept, reverse_complement, rows, table, written,
+    };
 
     fn random(state: &mut u64) -> usize {
-        (crate::random(state) >> 16) as usize
+        (crate::testing::random(state) >> 16) as usize
     }
 
     fn bases(length: usize, state: &mut u64) -> Vec<u8> {
@@ -1239,16 +1239,7 @@ mod tests {
             let start = random(&mut state) % from.len();
             let mut read = from[start..(start + length).min(from.len())].to_vec();
             if index % 2 == 0 {
-                read.reverse();
-                for base in &mut read {
-                    *base = match *base {
-                        b'A' => b'T',
-                        b'C' => b'G',
-                        b'G' => b'C',
-                        b'T' => b'A',
-                        other => other,
-                    };
-                }
+                read = reverse_complement(&read);
             }
             for base in &mut read {
                 match random(&mut state) % 50 {
@@ -1266,33 +1257,9 @@ mod tests {
         (panel, reads)
     }
 
-    fn counted(records: &[Vec<u8>], k: usize, strand: StrandMode) -> Counter {
-        let mut counter = Counter::new(k, strand).unwrap();
-        for record in records {
-            counter.add_record(record).unwrap();
-        }
-        counter
-    }
-
-    /// A file that has what `write` writes, and no name.
-    fn file(name: &str, write: impl FnOnce(&mut File)) -> File {
-        let path = std::env::temp_dir().join(format!("merkat-panel-{name}-{}", std::process::id()));
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        write(&mut file);
-        file
-    }
-
-    fn database(name: &str, records: &[Vec<u8>], k: usize, strand: StrandMode) -> File {
-        let counter = counted(records, k, strand);
-        file(name, |file| {
-            counter.write_binary(file).unwrap();
-        })
+    /// A file of a database of `records`.
+    fn database(records: &[Vec<u8>], k: usize, strand: StrandMode) -> File {
+        file_of(&database_of(records, k, strand, None)).unwrap()
     }
 
     fn fasta(records: &[Vec<u8>]) -> io::Cursor<Vec<u8>> {
@@ -1303,18 +1270,6 @@ mod tests {
             text.push(b'\n');
         }
         io::Cursor::new(text)
-    }
-
-    fn rows(text: &[u8]) -> Vec<(Vec<u8>, u64)> {
-        let row = |line: &[u8]| {
-            let tab = line.iter().position(|&byte| byte == b'\t').unwrap();
-            let count = std::str::from_utf8(&line[tab + 1..]).unwrap().parse().unwrap();
-            (line[..tab].to_vec(), count)
-        };
-        text.split(|&byte| byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(row)
-            .collect()
     }
 
     #[test]
@@ -1329,17 +1284,16 @@ mod tests {
         ];
         for (case, (k, strand)) in cases.into_iter().enumerate() {
             let (panel, reads) = panel_and_reads(7 + case as u64, usize::div_ceil(k, 32));
-            let of_panel: Table = counted(&panel, k, strand).counts().collect();
-            let of_reads: Table = counted(&reads, k, strand).counts().collect();
+            let of_panel = table(&counted(&panel, k, strand));
+            let of_reads = table(&counted(&reads, k, strand));
             // Every k-mer of the panel, with a count of zero if no read has it.
             let all: Table = of_panel
                 .keys()
                 .map(|kmer| (kmer.clone(), of_reads.get(kmer).copied().unwrap_or(0)))
                 .collect();
-            let seen: Table = all.iter().filter(|row| *row.1 > 0).map(|(kmer, &count)| (kmer.clone(), count)).collect();
+            let seen = kept(&all, |count| count > 0);
             assert!(!seen.is_empty() && (k < 9 || seen.len() < all.len()), "k={k}");
-            let name = format!("counts-{case}");
-            let file = database(&name, &panel, k, strand);
+            let file = database(&panel, k, strand);
             // K-mers that are together, and others in tables: of long
             // k-mers, many have the same minimizer. Those of more than 32
             // bases are all together, in groups of which some are large.
@@ -1366,29 +1320,28 @@ mod tests {
                     });
                 }
                 let counts = counter.finish_with_unseen().unwrap();
-                assert_eq!(counts.seen().counts().collect::<Table>(), seen, "k={k} {strand:?}");
+                assert_eq!(table(counts.seen()), seen, "k={k} {strand:?}");
                 assert_eq!(counts.unseen(), all.len() - seen.len());
-                let written = |filter| {
+                let rows_of = |filter| {
                     let mut text = Vec::new();
                     let summary = counts.write_tsv(filter, &mut text).unwrap();
                     assert_eq!(summary.histogram.distinct(), seen.len() as u64);
                     rows(&text)
                 };
                 // A count of zero is one that no least count of one allows.
-                assert_eq!(written(CountFilter::default()).into_iter().collect::<Table>(), seen);
-                let unsorted = written(CountFilter::at_least(0));
+                assert_eq!(rows_of(CountFilter::default()).into_iter().collect::<Table>(), seen);
+                let unsorted = rows_of(CountFilter::at_least(0));
                 assert_eq!(unsorted.len(), all.len());
                 assert_eq!(unsorted.into_iter().collect::<Table>(), all);
-                let few: Table = all.iter().filter(|row| *row.1 <= 1).map(|(kmer, &count)| (kmer.clone(), count)).collect();
-                assert_eq!(written(CountFilter::between(0, 1)).into_iter().collect::<Table>(), few);
-                let mut text = Vec::new();
-                counts.write_tsv_sorted(CountFilter::at_least(0), &mut text).unwrap();
+                let few = kept(&all, |count| count <= 1);
+                assert_eq!(rows_of(CountFilter::between(0, 1)).into_iter().collect::<Table>(), few);
+                let text = written(|out| counts.write_tsv_sorted(CountFilter::at_least(0), out));
                 assert!(rows(&text).into_iter().eq(all.clone()), "k={k} {strand:?}");
             }
             // The counter alone has the k-mers that were seen.
             let counter = PanelCounter::new(&file, 2).unwrap();
             counter.add_reader(fasta(&reads)).unwrap();
-            assert_eq!(counter.finish().unwrap().counts().collect::<Table>(), seen);
+            assert_eq!(table(&counter.finish().unwrap()), seen);
         }
     }
 
@@ -1401,14 +1354,14 @@ mod tests {
         let times = 70_000;
         let reads = [period.repeat(times), b"TTACGTAGGCTT".to_vec()];
         for (k, strand) in [(5, StrandMode::Canonical), (6, StrandMode::Forward)] {
-            let of_panel: Table = counted(&panel, k, strand).counts().collect();
-            let of_reads: Table = counted(&reads, k, strand).counts().collect();
+            let of_panel = table(&counted(&panel, k, strand));
+            let of_reads = table(&counted(&reads, k, strand));
             let seen: Table = of_reads.into_iter().filter(|(kmer, _)| of_panel.contains_key(kmer)).collect();
             assert!(seen.values().any(|&count| count > 1 << 16) && seen.values().any(|&count| count == 1));
-            let file = database(&format!("wrap-{k}"), &panel, k, strand);
+            let file = database(&panel, k, strand);
             let counter = PanelCounter::new(&file, 4).unwrap();
             counter.add_reader(fasta(&reads)).unwrap();
-            assert_eq!(counter.finish().unwrap().counts().collect::<Table>(), seen);
+            assert_eq!(table(&counter.finish().unwrap()), seen);
         }
     }
 
@@ -1432,7 +1385,7 @@ mod tests {
                 }
                 panel.extend([one, other]);
             }
-            let file = database(&format!("same-{k}"), &panel, k, StrandMode::Forward);
+            let file = database(&panel, k, StrandMode::Forward);
             let read = Panel::read(&file, 2).unwrap();
             let same = (0..read.ends.len() - 1).map(|group| {
                 let [start, end] = [group, group + 1].map(|end| read.ends[end].load(Ordering::Relaxed) as usize);
@@ -1450,12 +1403,12 @@ mod tests {
                     _ => {}
                 }
             }
-            let seen: Table = counted(&reads, k, StrandMode::Forward).counts().collect();
+            let seen = table(&counted(&reads, k, StrandMode::Forward));
             assert_eq!(seen.len(), 200);
             let counter = PanelCounter::new(&file, 2).unwrap();
             counter.add_reader(fasta(&reads)).unwrap();
             let counts = counter.finish_with_unseen().unwrap();
-            assert_eq!(counts.seen().counts().collect::<Table>(), seen, "k={k}");
+            assert_eq!(table(counts.seen()), seen, "k={k}");
             assert_eq!(counts.unseen(), 200);
         }
     }
@@ -1463,38 +1416,37 @@ mod tests {
     #[test]
     fn empty_panels_and_reads_count_nothing_and_the_longest_kmers_are_refused() {
         let reads = [b"ACGTACGTTGCA".to_vec()];
-        let empty = database("empty", &[], 5, StrandMode::Canonical);
+        let empty = database(&[], 5, StrandMode::Canonical);
         let counter = PanelCounter::new(&empty, 2).unwrap();
         counter.add_reader(fasta(&reads)).unwrap();
         let counts = counter.finish_with_unseen().unwrap();
         assert_eq!((counts.seen().len(), counts.unseen()), (0, 0));
-        let panel = database("unread", &reads, 5, StrandMode::Canonical);
+        let panel = database(&reads, 5, StrandMode::Canonical);
         let counter = PanelCounter::new(&panel, 2).unwrap();
         counter.add_reader(fasta(&[b"ACGT".to_vec(), b"NNNNNNNN".to_vec()])).unwrap();
         let counts = counter.finish_with_unseen().unwrap();
         let distinct = counted(&reads, 5, StrandMode::Canonical).len();
         assert_eq!((counts.seen().len(), counts.unseen()), (0, distinct));
-        let long = database("long", &[b"ACGT".repeat(100)], 257, StrandMode::Canonical);
+        let long = database(&[b"ACGT".repeat(100)], 257, StrandMode::Canonical);
         let Err(error) = PanelCounter::new(&long, 2) else {
             panic!("a panel of k = 257 was read");
         };
         assert!(error.to_string().contains("up to 256"), "{error}");
         // A panel of long k-mers that no read has, and one of none.
-        let unread = database("long-unread", &[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical);
+        let unread = database(&[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical);
         let counter = PanelCounter::new(&unread, 2).unwrap();
         counter.add_reader(fasta(&reads)).unwrap();
         let counts = counter.finish_with_unseen().unwrap();
         assert_eq!(counts.seen().len(), 0);
-        let mut text = Vec::new();
-        counts.write_tsv_sorted(CountFilter::at_least(0), &mut text).unwrap();
-        let distinct: Table = counted(&[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical).counts().collect();
+        let text = written(|out| counts.write_tsv_sorted(CountFilter::at_least(0), out));
+        let distinct = table(&counted(&[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical));
         assert!(rows(&text).into_iter().map(|row| row.0).eq(distinct.into_keys()));
-        let empty = database("long-empty", &[], 40, StrandMode::Canonical);
+        let empty = database(&[], 40, StrandMode::Canonical);
         let counter = PanelCounter::new(&empty, 2).unwrap();
         counter.add_reader(fasta(&reads)).unwrap();
         let counts = counter.finish_with_unseen().unwrap();
         assert_eq!((counts.seen().len(), counts.unseen()), (0, 0));
-        let nothing = file("nothing", |_| {});
+        let nothing = file_of(b"").unwrap();
         assert!(PanelCounter::new(&nothing, 2).is_err());
         assert!(PanelCounter::new(&panel, 0).is_err());
     }

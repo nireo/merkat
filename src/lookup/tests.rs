@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Write;
 
 use super::*;
-use crate::database::tests::{opened, random_sequence, reverse_complement};
+use crate::testing::{binned, counted, opened, random, random_sequence, reverse_complement, written};
 use crate::{CountFilter, Counter, DiskCounter, Dump, ParallelCounter};
 
 /// Sequence of which some is repeated, on either strand.
@@ -19,25 +19,13 @@ fn sequences() -> Vec<Vec<u8>> {
 }
 
 fn count(k: usize, strand: StrandMode) -> Counter {
-    let mut counter = Counter::new(k, strand).unwrap();
-    for sequence in sequences() {
-        counter.add_record(&sequence).unwrap();
-    }
-    counter
+    counted(sequences(), k, strand)
 }
 
 /// A database that a [`DiskCounter`] makes with that much memory.
 fn counted_in_bins(k: usize, strand: StrandMode, memory: u64, filter: CountFilter) -> Vec<u8> {
-    let counter = DiskCounter::new(k, strand, 2, memory, &std::env::temp_dir()).unwrap();
-    let mut input = counter.input();
-    for sequence in sequences() {
-        input.add_record(&sequence).unwrap();
-    }
-    input.finish().unwrap();
-    let mut bytes = Vec::new();
-    let counts = counter.finish().unwrap().filter(filter);
-    counts.write_binary(&mut bytes).unwrap();
-    bytes
+    let counts = binned(sequences(), k, strand, memory).filter(filter);
+    written(|out| counts.write_binary(out))
 }
 
 /// K-mers that are counted, and others, and the count of each.
@@ -107,8 +95,7 @@ fn every_kmer_is_found_and_no_other() {
         for strand in [StrandMode::Canonical, StrandMode::Forward] {
             let counter = count(k, strand);
             let queries = queries(&counter);
-            let mut bytes = Vec::new();
-            counter.write_binary(&mut bytes).unwrap();
+            let bytes = written(|out| counter.write_binary(out));
             let database = opened(&bytes).unwrap();
             assert_eq!((database.k(), database.len()), (k, counter.len() as u64));
             assert_eq!(database.header().strand, strand);
@@ -142,8 +129,7 @@ fn many_kmers_are_found_on_several_threads() {
         counter.add_sequence(&sequence).unwrap();
         counter.add_sequence(&sequence[50_000..120_000]).unwrap();
         let counter = counter.finish().unwrap();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let database = opened(&bytes).unwrap().with_threads(4);
         let along = database.counts_along(&sequence).unwrap();
         let many = database.get_many(sequence.windows(k)).unwrap();
@@ -165,8 +151,7 @@ fn counts_along_a_sequence_are_those_of_its_kmers() {
     let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
     for (k, strand) in [(1, forward), (21, canonical), (33, forward), (130, canonical)] {
         let counter = count(k, strand);
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let mut databases = vec![opened(&bytes).unwrap()];
         if k <= DiskCounter::MAX_K {
             let filter = CountFilter::default();
@@ -222,8 +207,7 @@ fn counts_along_many_sequences_are_those_along_each() {
             .iter()
             .map(|sequence| sequence.windows(k).map(|kmer| counter.get(kmer)).collect())
             .collect();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let mut databases = vec![opened(&bytes).unwrap()];
         if k <= DiskCounter::MAX_K {
             let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
@@ -231,8 +215,7 @@ fn counts_along_many_sequences_are_those_along_each() {
             input.add_record(&genome).unwrap();
             input.add_record(&genome[2_000..6_000]).unwrap();
             input.finish().unwrap();
-            let mut bytes = Vec::new();
-            disk.finish().unwrap().write_binary(&mut bytes).unwrap();
+            let bytes = written(|out| disk.finish().unwrap().write_binary(out));
             databases.push(opened(&bytes).unwrap());
         }
         for mut database in databases {
@@ -326,8 +309,7 @@ fn counts_of_any_size_are_found() {
         let mut counter = count(k, StrandMode::Canonical);
         for count in [u64::MAX, u64::from(u32::MAX) + 2] {
             counter.counts.set_counts(count);
-            let mut bytes = Vec::new();
-            counter.write_binary(&mut bytes).unwrap();
+            let bytes = written(|out| counter.write_binary(out));
             let queries = queries(&counter);
             assert!(queries.iter().any(|(_, found)| *found == count));
             check(&opened(&bytes).unwrap(), &queries);
@@ -357,31 +339,26 @@ fn empty_databases_have_no_kmers() {
 
 #[test]
 fn keys_with_too_many_bits_are_not_found() {
-    let mut counter = Counter::new(5, StrandMode::Forward).unwrap();
-    counter.add_record(b"AAAAA").unwrap();
-    let mut bytes = Vec::new();
-    counter.write_binary(&mut bytes).unwrap();
+    let counter = counted([b"AAAAA"], 5, StrandMode::Forward);
+    let bytes = written(|out| counter.write_binary(out));
     let database = opened(&bytes).unwrap();
     assert_eq!(database.get_packed(0).unwrap(), 1);
     assert_eq!(database.get_packed(1 << 10).unwrap(), 0);
     assert_eq!(database.get_packed_many(&[1 << 63, 0, 1 << 10]).unwrap(), [0, 1, 0]);
-    let mut bytes = Vec::new();
-    Counter::new(40, StrandMode::Forward).unwrap().write_binary(&mut bytes).unwrap();
+    let bytes = written(|out| Counter::new(40, StrandMode::Forward).unwrap().write_binary(out));
     assert_eq!(opened(&bytes).unwrap().get_packed(0).unwrap(), 0);
 }
 
 #[test]
 fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
-    let mut random = 91_u64;
+    let mut state = 91_u64;
     let mut next = || {
-        crate::random(&mut random);
-        random as usize
+        random(&mut state) as usize
     };
     for k in [31, 130] {
         let counter = count(k, StrandMode::Canonical);
         let queries: Vec<_> = queries(&counter).into_iter().step_by(23).collect();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         opened(&bytes).unwrap().verify().unwrap();
         for round in 0..200 {
             let mut damaged = bytes.clone();
@@ -421,8 +398,7 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
 fn texts_are_looked_up_in_their_order() {
     for k in [31, 40] {
         let counter = count(k, StrandMode::Canonical);
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let threads = 3;
         let database = opened(&bytes).unwrap().with_threads(threads);
         let mut queries = queries(&counter);
@@ -458,10 +434,8 @@ fn texts_are_looked_up_in_their_order() {
 
 #[test]
 fn lines_that_are_not_kmers_are_named() {
-    let mut counter = Counter::new(5, StrandMode::Canonical).unwrap();
-    counter.add_record(b"ACGTACGT").unwrap();
-    let mut bytes = Vec::new();
-    counter.write_binary(&mut bytes).unwrap();
+    let counter = counted([b"ACGTACGT"], 5, StrandMode::Canonical);
+    let bytes = written(|out| counter.write_binary(out));
     let database = opened(&bytes).unwrap().with_threads(2);
     let lines = "ACGTA\n\n".repeat(400_000);
     for (wrong, line) in [("ACGT", 2), ("ACGTAC", 1), (" ACGTA", 3), ("AC GTA", 1)] {
@@ -496,11 +470,9 @@ fn lines_that_are_not_kmers_are_named() {
 fn sorted_dumps_of_any_k_stay_within_memory() {
     for k in [40, 130, 300] {
         let counter = count(k, StrandMode::Canonical);
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let database = opened(&bytes).unwrap();
-        let mut sorted = Vec::new();
-        counter.write_tsv_sorted(CountFilter::default(), &mut sorted).unwrap();
+        let sorted = written(|out| counter.write_tsv_sorted(CountFilter::default(), out));
         let filter = CountFilter::at_least(2);
         let mut filtered = Vec::new();
         let again = count(k, StrandMode::Canonical);
@@ -509,14 +481,11 @@ fn sorted_dumps_of_any_k_stay_within_memory() {
         // a file and of a stream.
         for memory in [1 << 30, 4096] {
             let dump = Dump::new(3).sorted(true).memory(memory);
-            let mut dumped = Vec::new();
-            dump.write_file_tsv(database.file(), &mut dumped).unwrap();
+            let dumped = written(|out| dump.write_file_tsv(database.file(), out));
             assert!(dumped == sorted, "k={k} memory={memory}");
-            let mut streamed = Vec::new();
-            dump.write_tsv(bytes.as_slice(), &mut streamed).unwrap();
+            let streamed = written(|out| dump.write_tsv(bytes.as_slice(), out));
             assert!(streamed == sorted, "k={k} memory={memory}");
-            let mut kept = Vec::new();
-            dump.filter(filter).write_file_tsv(database.file(), &mut kept).unwrap();
+            let kept = written(|out| dump.filter(filter).write_file_tsv(database.file(), out));
             assert!(kept == filtered, "k={k} memory={memory}");
         }
     }
@@ -525,8 +494,7 @@ fn sorted_dumps_of_any_k_stay_within_memory() {
 #[test]
 fn a_database_is_shared_by_threads() {
     let counter = count(31, StrandMode::Canonical);
-    let mut bytes = Vec::new();
-    counter.write_binary(&mut bytes).unwrap();
+    let bytes = written(|out| counter.write_binary(out));
     let database = opened(&bytes).unwrap();
     let expected: HashMap<_, _> = counter.counts().collect();
     std::thread::scope(|scope| {

@@ -664,21 +664,13 @@ impl Drop for ParallelInput<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{counted, random_of, table, table_of, written};
     use std::collections::BTreeMap;
-
-    fn table(counter: &Counter) -> BTreeMap<Vec<u8>, u64> {
-        counter.counts().collect()
-    }
 
     #[test]
     fn byte_keys_flush_mid_record_with_a_fixed_payload_budget() {
         let mut state = 43_u64;
-        let genome: Vec<u8> = (0..4096)
-            .map(|_| {
-                crate::random(&mut state);
-                b"ACGT"[(state & 3) as usize]
-            })
-            .collect();
+        let genome = random_of(b"ACGT", 4096, &mut state);
         let sequence = genome.repeat(16);
         let k = 300;
         for strand in [StrandMode::Forward, StrandMode::Canonical] {
@@ -693,8 +685,7 @@ mod tests {
             assert_eq!(updates.buffered_bytes, 0);
             let counts = Counts::Bytes(shared.into_counts().unwrap());
             let result = Counter::from_counts(k, strand, counts, 1);
-            let mut expected = Counter::new(k, strand).unwrap();
-            expected.add_record(&sequence).unwrap();
+            let expected = counted([&sequence], k, strand);
             assert_eq!(table(&result), table(&expected), "k={k} {strand:?}");
         }
     }
@@ -707,10 +698,7 @@ mod tests {
         }
         for k in [1, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut expected = Counter::new(k, strand).unwrap();
-                for record in [&long[..], b"AC", b"GT", &long, b"ACGTTGCA"] {
-                    expected.add_record(record).unwrap();
-                }
+                let expected = counted([&long[..], b"AC", b"GT", &long, b"ACGTTGCA"], k, strand);
                 let parallel = ParallelCounter::new(k, strand, 3).unwrap();
                 let long = &long;
                 thread::scope(|scope| {
@@ -770,25 +758,18 @@ mod tests {
                     expected.add_record(&record).unwrap();
                 }
                 assert_eq!(table(&result), table(&expected));
-                let mut binary = Vec::new();
-                result.write_binary(&mut binary).unwrap();
+                let binary = written(|out| result.write_binary(out));
                 assert_eq!(
                     table(&Counter::read_binary(binary.as_slice()).unwrap()),
                     table(&expected)
                 );
-                let mut tsv = Vec::new();
-                result.write_tsv(&mut tsv).unwrap();
+                let tsv = written(|out| result.write_tsv(out));
                 let mut dumped = Vec::new();
                 crate::database::DatabaseReader::new(binary.as_slice())
                     .unwrap()
                     .write_tsv(&mut dumped)
                     .unwrap();
-                let rows = |tsv: &[u8]| {
-                    let mut rows: Vec<_> = tsv.split(|&byte| byte == b'\n').map(Vec::from).collect();
-                    rows.sort();
-                    rows
-                };
-                assert!(rows(&tsv) == rows(&dumped));
+                assert!(table_of(&tsv) == table_of(&dumped));
                 let mut plain = Counter::new(k, strand).unwrap();
                 plain.merge(result).unwrap();
                 assert_eq!(table(&plain), table(&expected));
@@ -803,8 +784,7 @@ mod tests {
                     Err(Error::CountOverflow)
                 );
                 assert_eq!(table(&partitioned), before);
-                let mut delta = Counter::new(k, strand).unwrap();
-                delta.add_record(&vec![b'A'; k]).unwrap();
+                let delta = counted([&vec![b'A'; k]], k, strand);
                 assert_eq!(partitioned.merge(delta), Err(Error::CountOverflow));
                 assert_eq!(table(&partitioned), before);
             }
@@ -840,12 +820,7 @@ mod tests {
         // Enough distinct keys that every table gets many, with repeats so
         // that counts above one, and above what a slot holds, are made.
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let genome: Vec<u8> = (0..150_000)
-            .map(|_| {
-                crate::random(&mut state);
-                b"ACGT"[(state >> 33 & 3) as usize]
-            })
-            .collect();
+        let genome = random_of(b"ACGT", 150_000, &mut state);
         let mut sequence = genome.clone();
         sequence.extend_from_slice(&genome[..60_000]);
         sequence.extend_from_slice(&vec![b'A'; 5_000]);
@@ -870,12 +845,7 @@ mod tests {
             long[index] = b'N';
         }
         let mut state = 42_u64;
-        let random: Vec<u8> = (0..4096)
-            .map(|_| {
-                crate::random(&mut state);
-                b"ACGT"[(state & 3) as usize]
-            })
-            .collect();
+        let random = random_of(b"ACGT", 4096, &mut state);
         let records = [
             b"AC".as_slice(),
             b"GT",
@@ -887,10 +857,7 @@ mod tests {
         ];
         for k in [1, 32, 33, 65, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut serial = Counter::new(k, strand).unwrap();
-                for record in records {
-                    serial.add_record(record).unwrap();
-                }
+                let serial = counted(records, k, strand);
                 for threads in [1, 3] {
                     let mut parallel =
                         ParallelCounter::with_capacity(k, strand, threads, 7).unwrap();
@@ -954,12 +921,10 @@ mod tests {
                 left.merge(right).unwrap();
                 assert_eq!(table(&left), table(&expected));
 
-                let mut overflowing = Counter::new(k, strand).unwrap();
-                overflowing.add_record(&vec![b'A'; k]).unwrap();
+                let mut overflowing = counted([&vec![b'A'; k]], k, strand);
                 overflowing.counts.set_counts(u64::MAX);
                 let before = table(&overflowing);
-                let mut delta = Counter::new(k, strand).unwrap();
-                delta.add_record(&vec![b'A'; k]).unwrap();
+                let delta = counted([&vec![b'A'; k]], k, strand);
                 assert_eq!(overflowing.merge(delta), Err(Error::CountOverflow));
                 assert_eq!(table(&overflowing), before);
             }

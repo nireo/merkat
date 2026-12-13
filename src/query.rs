@@ -633,27 +633,17 @@ impl Counter {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::BTreeMap;
 
     use crate::histogram::DIRECT;
     use crate::{ParallelCounter, database::DatabaseReader};
 
     use super::*;
+    use crate::testing::{
+        Table, counted, kept, random, random_of, reverse_complement, table, table_of, written,
+    };
 
     const TEST_KS: &[usize] = &[1, 4, 32, 33, 41, 64, 65, 129];
-
-    fn revcomp_bytes(kmer: &[u8]) -> Vec<u8> {
-        kmer.iter()
-            .rev()
-            .map(|&b| match b {
-                b'A' | b'a' => b'T',
-                b'C' | b'c' => b'G',
-                b'G' | b'g' => b'C',
-                b'T' | b't' => b'A',
-                _ => unreachable!(),
-            })
-            .collect()
-    }
 
     #[test]
     fn revcomp64_matches_byte_revcomp_for_all_lengths() {
@@ -661,10 +651,10 @@ mod tests {
         for k in 1..=32 {
             let mask = u64::MAX >> (64 - 2 * k);
             for _ in 0..128 {
-                crate::random(&mut state);
+                random(&mut state);
                 let key = state & mask;
                 let dna = decode_packed(key, k);
-                let rc_dna = revcomp_bytes(&dna);
+                let rc_dna = reverse_complement(&dna);
                 let expected = pack_kmer64(&rc_dna, StrandMode::Forward).unwrap();
                 assert_eq!(revcomp64(key, k), expected, "k={k}");
             }
@@ -674,12 +664,7 @@ mod tests {
     #[test]
     fn get_and_get_many_match_all_backends_strands_and_edge_cases() {
         let mut state = 99_u64;
-        let record: Vec<u8> = (0..600)
-            .map(|_| {
-                crate::random(&mut state);
-                b"ACGTacgt"[(state % 8) as usize]
-            })
-            .collect();
+        let record = random_of(b"ACGTacgt", 600, &mut state);
 
         for &k in TEST_KS {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
@@ -691,7 +676,7 @@ mod tests {
                 let mut counter = Counter::new(k, strand).unwrap();
                 counter.add_record(&record).unwrap();
                 counter.add_record(&record[..record.len() / 2]).unwrap();
-                let expected: HashMap<Vec<u8>, u64> = counter.counts().collect();
+                let expected = table(&counter);
 
                 // Present keys in either case, their reverse complements,
                 // absent keys, invalid bases and wrong lengths.
@@ -699,7 +684,7 @@ mod tests {
                 for (key, &count) in expected.iter().take(64) {
                     queries.push((key.clone(), count));
                     queries.push((key.to_ascii_lowercase(), count));
-                    let rc = revcomp_bytes(key);
+                    let rc = reverse_complement(key);
                     let rc_count = match strand {
                         StrandMode::Canonical => count,
                         StrandMode::Forward => expected.get(&rc).copied().unwrap_or(0),
@@ -788,11 +773,7 @@ mod tests {
         for k in [3, 32, 33, 129] {
             for threads in [1, 3] {
                 let counter = if threads == 1 {
-                    let mut c = Counter::new(k, StrandMode::Canonical).unwrap();
-                    for rec in &sequence {
-                        c.add_record(rec).unwrap();
-                    }
-                    c
+                    counted(&sequence, k, StrandMode::Canonical)
                 } else {
                     let mut p = ParallelCounter::new(k, StrandMode::Canonical, threads).unwrap();
                     for rec in &sequence {
@@ -801,7 +782,7 @@ mod tests {
                     p.finish().unwrap()
                 };
 
-                let all: BTreeMap<Vec<u8>, u64> = counter.counts().collect();
+                let all = table(&counter);
 
                 // Histogram check.
                 let mut expected_hist: BTreeMap<u64, u64> = BTreeMap::new();
@@ -830,20 +811,13 @@ mod tests {
                     CountFilter::between(10, 5), // empty range
                     CountFilter::at_least(u64::MAX),
                 ] {
-                    let expected_filtered: BTreeMap<Vec<u8>, u64> = all
-                        .iter()
-                        .filter(|&(_, &c)| filter.matches(c))
-                        .map(|(key, &c)| (key.clone(), c))
-                        .collect();
+                    let expected_filtered = kept(&all, |count| filter.matches(count));
 
                     assert_eq!(counter.len_filtered(filter), expected_filtered.len());
-                    assert_eq!(
-                        counter.counts_filtered(filter).collect::<BTreeMap<_, _>>(),
-                        expected_filtered
-                    );
+                    assert_eq!(counter.counts_filtered(filter).collect::<Table>(), expected_filtered);
 
                     if k <= 32 {
-                        let packed: BTreeMap<Vec<u8>, u64> = counter
+                        let packed: Table = counter
                             .packed_counts_filtered(filter)
                             .unwrap()
                             .map(|(key, count)| (decode_packed(key, k), count))
@@ -855,21 +829,11 @@ mod tests {
                     }
 
                     // write_tsv_filtered
-                    let mut tsv = Vec::new();
-                    counter.write_tsv_filtered(filter, &mut tsv).unwrap();
-                    let parsed_tsv: BTreeMap<Vec<u8>, u64> = String::from_utf8(tsv)
-                        .unwrap()
-                        .lines()
-                        .map(|line| {
-                            let (key, count) = line.split_once('\t').unwrap();
-                            (key.as_bytes().to_vec(), count.parse().unwrap())
-                        })
-                        .collect();
-                    assert_eq!(parsed_tsv, expected_filtered, "tsv filter k={k}");
+                    let tsv = written(|out| counter.write_tsv_filtered(filter, out));
+                    assert_eq!(table_of(&tsv), expected_filtered, "tsv filter k={k}");
 
                     // write_binary_filtered
-                    let mut bin = Vec::new();
-                    counter.write_binary_filtered(filter, &mut bin).unwrap();
+                    let bin = written(|out| counter.write_binary_filtered(filter, out));
                     let mut reader = DatabaseReader::new(bin.as_slice()).unwrap();
                     let mut parsed_bin = BTreeMap::new();
                     while let Some((key, count)) = reader.next_entry().unwrap() {

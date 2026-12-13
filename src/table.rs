@@ -1524,6 +1524,7 @@ pub(crate) const SEED: u64 = 0x6b62_6f6c_7420_7632;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::random;
 
     #[test]
     fn mixing_is_invertible_for_every_width() {
@@ -1532,7 +1533,7 @@ mod tests {
             let mixer = Mixer::new(bits, state);
             let mask = u64::MAX >> (64 - bits);
             for _ in 0..2000 {
-                crate::random(&mut state);
+                random(&mut state);
                 let key = state & mask;
                 let mixed = mixer.mix(key);
                 assert!(mixed <= mask);
@@ -1554,7 +1555,7 @@ mod tests {
     fn bucket_masks_match_a_scalar_search() {
         let mut state = 11_u64;
         let mut random = move || {
-            crate::random(&mut state)
+            random(&mut state)
         };
         // All bits of one slot's part of a mask.
         let slot_mask = u64::MAX >> (64 - MASK_BITS);
@@ -1611,7 +1612,7 @@ mod tests {
             let mask = u64::MAX >> (64 - key_bits(k));
             let mut state = 99_u64;
             for step in 0..60_000_u64 {
-                crate::random(&mut state);
+                random(&mut state);
                 let key = state & mask & if step % 3 == 0 { 0xff } else { u64::MAX };
                 // Occasionally exceed the small-count field (bounded so that
                 // 60 such updates cannot overflow u64 for k = 1).
@@ -1676,7 +1677,7 @@ mod tests {
             let mut expected = HashMap::new();
             let mut state = 3_u64;
             for step in 0..keys {
-                crate::random(&mut state);
+                random(&mut state);
                 let key = state & (u64::MAX >> (64 - key_bits(k)));
                 // Below, at and beyond what a slot holds.
                 let count = match step % 100 {
@@ -1716,7 +1717,7 @@ mod tests {
     fn sorted_partitions_ascend_through_growth_wrapping_and_large_counts() {
         let mut state = 5_u64;
         let mut random = move || {
-            crate::random(&mut state)
+            random(&mut state)
         };
         let mut slots = Vec::new();
         for (k, partition_bits, keys) in [

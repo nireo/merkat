@@ -11,6 +11,13 @@ use flate2::write::GzEncoder;
 
 type Table = BTreeMap<String, u64>;
 
+/// Samples that share some 5-mers.
+const SAMPLES: [&[u8]; 3] = [
+    b">a\nACGTACGTTTGACCATTGACGGA\n>b\nAAAAAAAAAACGTACG\n",
+    b">c\nCGTACGTTTGACCATTCCCCCCAAAA\n",
+    b">d\nTTTTTTTTGGGGACGTAC\n",
+];
+
 /// Arguments, of `&str` or `String`.
 trait Arg: AsRef<std::ffi::OsStr> + std::fmt::Debug {}
 impl<T: AsRef<std::ffi::OsStr> + std::fmt::Debug> Arg for T {}
@@ -65,6 +72,14 @@ fn gzip(input: &[u8]) -> Vec<u8> {
     let mut writer = GzEncoder::new(Vec::new(), Compression::fast());
     writer.write_all(input).unwrap();
     writer.finish().unwrap()
+}
+
+/// A gzip file whose checksum is wrong.
+fn corrupt_gzip() -> Vec<u8> {
+    let mut corrupt = gzip(b">x\nACGT\n");
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    corrupt
 }
 
 fn gunzip(path: &str) -> Vec<u8> {
@@ -406,14 +421,9 @@ fn queries_find_kmers_without_loading_the_database() {
 #[test]
 fn ops_combine_databases_as_the_expression_says() {
     let temp = TempDir::new();
-    let fasta: [&[u8]; 3] = [
-        b">a\nACGTACGTTTGACCATTGACGGA\n>b\nAAAAAAAAAACGTACG\n",
-        b">c\nCGTACGTTTGACCATTCCCCCCAAAA\n",
-        b">d\nTTTTTTTTGGGGACGTAC\n",
-    ];
     let mut named = Vec::new();
     let mut tables = Vec::new();
-    for (name, input) in ["a", "b", "c"].iter().zip(fasta) {
+    for (name, input) in ["a", "b", "c"].iter().zip(SAMPLES) {
         let path = temp.path(&format!("{name}.merkat"));
         ok(&["count", "-k", "5", "--format", "binary", "-o", &path], input);
         tables.push(reference(input, 5, false));
@@ -470,14 +480,9 @@ fn ops_combine_databases_as_the_expression_says() {
 #[test]
 fn matrices_have_a_column_for_each_database() {
     let temp = TempDir::new();
-    let fasta: [&[u8]; 3] = [
-        b">a\nACGTACGTTTGACCATTGACGGA\n>b\nAAAAAAAAAACGTACG\n",
-        b">c\nCGTACGTTTGACCATTCCCCCCAAAA\n",
-        b">d\nTTTTTTTTGGGGACGTAC\n",
-    ];
     let mut databases = Vec::new();
     let mut every: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-    for (sample, input) in fasta.iter().enumerate() {
+    for (sample, input) in SAMPLES.iter().enumerate() {
         let path = temp.path(&format!("s{sample}.merkat"));
         ok(&["count", "-k", "5", "--format", "binary", "-o", &path], input);
         for (kmer, count) in reference(input, 5, false) {
@@ -587,21 +592,8 @@ fn profiles_and_filters_go_by_the_kmers_of_reads() {
     let (second_text, second) = fastq_reads(500, 6);
     let second_input = temp.file("second.fq", &second_text);
     let outputs = [temp.path("out1.fq"), temp.path("out2.fq")];
-    ok(
-        &[
-            "filter",
-            &database,
-            &input,
-            &second_input,
-            "-o",
-            &outputs[0],
-            "-p",
-            &outputs[1],
-            "--min-kmers",
-            "0.5",
-        ],
-        b"",
-    );
+    let pairs = ["filter", &database, &input, &second_input, "-o", &outputs[0], "-p", &outputs[1]];
+    ok(&[&pairs[..], &["--min-kmers", "0.5"]].concat(), b"");
     let found = |sequence: &[u8]| along(sequence).iter().filter(|&&count| count > 0).count();
     let windows = |sequence: &[u8]| sequence.len().saturating_sub(k - 1);
     let keep: Vec<bool> = reads
@@ -677,22 +669,8 @@ fn summaries_and_progress_say_what_was_counted() {
     let temp = TempDir::new();
     // ACG (and CGT) three times, GTA (TAC) once, TAA once, AAA four times.
     let input = temp.file("odd \"name\".fa", b">x\nACGTAAAAAA\n>y\nACGNT\n");
-    let output = run(
-        &[
-            "count",
-            "-k",
-            "3",
-            "--min-count",
-            "2",
-            "--summary",
-            "-",
-            "--progress",
-            "--histogram",
-            "/dev/null",
-            &input,
-        ],
-        b"",
-    );
+    let args = ["count", "-k", "3", "--min-count", "2", "--summary", "-", "--progress"];
+    let output = run(&[&args[..], &["--histogram", "/dev/null", &input]].concat(), b"");
     assert!(output.status.success());
     let text = String::from_utf8(output.stdout).unwrap();
     for field in [
@@ -730,9 +708,7 @@ fn mistakes_are_reported_and_leave_files_alone() {
     damaged[50] ^= 1;
     let damaged = temp.file("damaged.merkat", &damaged);
     let short = temp.file("short.merkat", &bytes[..bytes.len() - 1]);
-    let mut corrupt = gzip(b">x\nACGT\n");
-    let crc = corrupt.len() - 8;
-    corrupt[crc] ^= 1;
+    let corrupt = corrupt_gzip();
     let (a, b) = (format!("a={database}"), format!("b={other}"));
     let second = temp.path("second.fq");
     for (args, stdin, message) in [
@@ -793,9 +769,7 @@ fn mistakes_are_reported_and_leave_files_alone() {
 #[test]
 fn errors_are_reported_while_stdin_stays_open() {
     let temp = TempDir::new();
-    let mut corrupt = gzip(b">x\nACGT\n");
-    let crc = corrupt.len() - 8;
-    corrupt[crc] ^= 1;
+    let corrupt = corrupt_gzip();
     let corrupt = temp.file("corrupt.gz", &corrupt);
     // A sync flush makes the bad record decodable before the stream ends.
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());

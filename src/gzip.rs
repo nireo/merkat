@@ -1416,15 +1416,10 @@ enum Symbol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Random, gzip};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
-
-    fn gzip(data: &[u8], level: u32) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(level));
-        encoder.write_all(data).unwrap();
-        encoder.finish().unwrap()
-    }
 
     /// A reader that returns at most `step` bytes per call.
     struct Slow<'a>(&'a [u8], usize);
@@ -1452,18 +1447,6 @@ mod tests {
             }
             assert!(length < chunk + SLACK);
             decoded.extend_from_slice(&buffer[WINDOW..WINDOW + length]);
-        }
-    }
-
-    struct Random(u64);
-
-    impl Random {
-        fn next(&mut self) -> u64 {
-            crate::random(&mut self.0)
-        }
-
-        fn below(&mut self, bound: usize) -> usize {
-            (self.next() % bound as u64) as usize
         }
     }
 

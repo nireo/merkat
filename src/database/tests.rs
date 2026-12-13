@@ -2,18 +2,14 @@ use std::collections::HashMap;
 use std::io::{BufReader, Cursor, Write};
 
 use super::*;
+use crate::testing::{counted, random_sequence, written};
 use crate::histogram::Tally;
 use crate::sink::Output;
 use crate::superkmer::BINS;
-use crate::{Counter, Database};
+use crate::Counter;
 
 fn header(k: usize, canonical: bool, binning: Binning, bins: usize) -> DatabaseHeader {
-    let strand = if canonical {
-        StrandMode::Canonical
-    } else {
-        StrandMode::Forward
-    };
-    DatabaseHeader { k, strand, binning, bins: bins as u32 }
+    DatabaseHeader { k, strand: StrandMode::of(canonical), binning, bins: bins as u32 }
 }
 
 /// A database of one bin by value.
@@ -63,26 +59,6 @@ fn read(bytes: &[u8]) -> io::Result<Vec<(Vec<u8>, u64)>> {
     assert!(reader.next_entry()?.is_none());
     assert_eq!(reader.summary().unwrap().entries, entries.len() as u64);
     Ok(entries)
-}
-
-/// The reverse complement of a k-mer of A, C, G and T.
-pub(crate) fn reverse_complement(kmer: &[u8]) -> Vec<u8> {
-    let other = |base: &u8| match base {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        _ => b'A',
-    };
-    kmer.iter().rev().map(other).collect()
-}
-
-pub(crate) fn random_sequence(length: usize, mut state: u64) -> Vec<u8> {
-    (0..length)
-        .map(|_| {
-            crate::random(&mut state);
-            b"ACGT"[(state & 3) as usize]
-        })
-        .collect()
 }
 
 /// The checksum of the documentation, written out.
@@ -182,8 +158,7 @@ fn matches_documented_wire_format() {
         x ^ (x >> 3)
     };
     // ACG = 0b000110 and CGT = 0b011011, seen once and 300 times.
-    let mut counter = Counter::new(3, StrandMode::Forward).unwrap();
-    counter.add_record(b"ACG").unwrap();
+    let mut counter = counted([b"ACG"], 3, StrandMode::Forward);
     for _ in 0..300 {
         counter.add_record(b"CGT").unwrap();
     }
@@ -220,24 +195,19 @@ fn matches_documented_wire_format() {
 fn databases_are_the_same_for_any_partitioning() {
     let sequence = random_sequence(60_000, 7);
     for (k, strand) in [(5, StrandMode::Forward), (33, StrandMode::Canonical), (130, StrandMode::Forward)] {
-        let mut serial = Counter::new(k, strand).unwrap();
-        serial.add_record(&sequence).unwrap();
+        let serial = counted([&sequence], k, strand);
         // Counting on several threads partitions the keys more finely, which
         // must not show in the output.
         let mut parallel = crate::ParallelCounter::new(k, strand, 3).unwrap();
         for part in sequence.chunks(7_001) {
             parallel.add_sequence(part).unwrap();
         }
-        let mut expected = Vec::new();
-        serial.write_binary(&mut expected).unwrap();
-        let mut actual = Vec::new();
-        parallel.finish().unwrap().write_binary(&mut actual).unwrap();
+        let expected = written(|out| serial.write_binary(out));
+        let actual = written(|out| parallel.finish().unwrap().write_binary(out));
         assert!(actual == expected, "k={k}");
         let mut again = Counter::read_binary(expected.as_slice()).unwrap();
         again.output_threads = 3;
-        actual.clear();
-        again.write_binary(&mut actual).unwrap();
-        assert!(actual == expected, "k={k}");
+        assert!(written(|out| again.write_binary(out)) == expected, "k={k}");
     }
 }
 
@@ -247,8 +217,7 @@ fn any_damage_is_found() {
         let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
         counter.add_record(&random_sequence(300 + k - 1, 3)).unwrap();
         counter.add_record(&random_sequence(100 + k - 1, 3)).unwrap();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         assert_eq!(read(&bytes).unwrap().len(), 300);
         let info = DatabaseInfo::read(&mut Cursor::new(&bytes)).unwrap();
         assert_eq!(info, DatabaseInfo::read_through(bytes.as_slice()).unwrap());
@@ -461,8 +430,7 @@ fn values_that_are_not_spread_evenly_are_refused_or_written_right() {
 #[test]
 fn keys_and_counts_of_any_size_come_back() {
     for k in [1, 32, 33, 64, 65, 128, 129, 256, 257] {
-        let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-        counter.add_record(&vec![b'T'; k]).unwrap();
+        let mut counter = counted([&vec![b'T'; k]], k, StrandMode::Forward);
         counter.counts.set_counts(u64::MAX);
         let mut bytes = Vec::new();
         let summary = counter.write_binary(&mut bytes).unwrap();
@@ -473,18 +441,15 @@ fn keys_and_counts_of_any_size_come_back() {
     }
     // Sections of more than the index can say the length of, in the end.
     for (k, kmers) in [(1_000, 5_000), (1_000_000, 3)] {
-        let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-        counter.add_record(&random_sequence(k + kmers - 1, 17)).unwrap();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let counter = counted([&random_sequence(k + kmers - 1, 17)], k, StrandMode::Forward);
+        let bytes = written(|out| counter.write_binary(out));
         let entries: HashMap<_, _> = read(&bytes).unwrap().into_iter().collect();
         assert!(entries == counter.counts().collect(), "k={k}");
     }
     // Empty databases, of k that would need no end of memory for a key.
     for k in [1, 33, usize::MAX] {
         let counter = Counter::new(k, StrandMode::Canonical).unwrap();
-        let mut bytes = Vec::new();
-        counter.write_binary(&mut bytes).unwrap();
+        let bytes = written(|out| counter.write_binary(out));
         let index = PART_HEADER + 24;
         let footer = PART_HEADER + 32;
         assert_eq!(bytes.len(), HEADER_BYTES + index + footer + END_BYTES);
@@ -520,10 +485,8 @@ fn reading_and_writing_survive_short_and_failing_io() {
             panic!("the caller flushes")
         }
     }
-    let mut counter = Counter::new(33, StrandMode::Forward).unwrap();
-    counter.add_record(&[b'T'; 33]).unwrap();
-    let mut expected = Vec::new();
-    counter.write_binary(&mut expected).unwrap();
+    let counter = counted([&[b'T'; 33]], 33, StrandMode::Forward);
+    let expected = written(|out| counter.write_binary(out));
     for limit in [0, 40, expected.len() - 1, expected.len()] {
         let mut writer = Trickle { inner: io::empty(), limit, bytes: Vec::new() };
         assert_eq!(counter.write_binary(&mut writer).is_ok(), limit == expected.len());
@@ -533,11 +496,4 @@ fn reading_and_writing_survive_short_and_failing_io() {
     let reader = Trickle { inner: expected.as_slice(), limit: 0, bytes: Vec::new() };
     let error = Counter::read_binary(reader).err().unwrap();
     assert!(error.to_string().contains("injected read failure"), "{error}");
-}
-
-/// A database that may be looked things up in, of these bytes.
-pub(crate) fn opened(bytes: &[u8]) -> io::Result<Database> {
-    let file = crate::disk::TemporaryFile::create(&std::env::temp_dir())?;
-    (&*file).write_all(bytes)?;
-    Database::of_file(file.try_clone()?)
 }

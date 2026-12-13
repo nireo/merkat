@@ -312,13 +312,14 @@ pub(crate) fn merge_records(words: &mut [u64], width: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::random;
 
     /// Records of `width` words, the first `first_bits` bits wide, from a
     /// generator, some of them repeated.
     fn records(width: usize, first_bits: u32, n: usize, seed: u64) -> Vec<Vec<u64>> {
         let mut state = seed;
         let mut next = move || {
-            crate::random(&mut state)
+            random(&mut state)
         };
         let mask = u64::MAX >> (64 - first_bits);
         let mut all: Vec<Vec<u64>> = (0..n)

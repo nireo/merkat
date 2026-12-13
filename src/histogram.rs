@@ -216,6 +216,7 @@ impl Tallies {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{random, written};
 
     #[test]
     fn tallies_add_up() {
@@ -223,7 +224,7 @@ mod tests {
         let mut state = 5_u64;
         let counts: Vec<u64> = (0..5_000)
             .map(|_| {
-                crate::random(&mut state);
+                random(&mut state);
                 match state % 100 {
                     0..60 => 1,
                     60..98 => 2 + (state >> 20) % 70,
@@ -261,8 +262,7 @@ mod tests {
     fn rows_are_sorted_joined_and_written() {
         let histogram = Histogram::from_rows([(7, 2), (1, 5), (7, 1), (0, 9), (4, 0)]);
         assert_eq!(histogram.rows(), [(1, 5), (7, 3)]);
-        let mut text = Vec::new();
-        histogram.write_tsv(&mut text).unwrap();
+        let text = written(|out| histogram.write_tsv(out));
         assert_eq!(text, b"1\t5\n7\t3\n");
         let mut full = Vec::new();
         let filter = CountFilter::between(5, 9);

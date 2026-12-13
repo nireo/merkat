@@ -3,37 +3,9 @@ use std::fs;
 
 use super::words::{self, LongKeys, words_of};
 use super::*;
-use crate::database::tests::{random_sequence, reverse_complement};
+use crate::testing::{Table, TempDir, database_of, random_sequence, reverse_complement};
 use crate::histogram::Tally;
-use crate::{Counter, DiskCounter, Histogram};
-
-type Model = BTreeMap<Vec<u8>, u64>;
-
-/// A directory of its own, removed with what is in it.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "merkat-convert-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-
-    fn join(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use crate::Histogram;
 
 fn canonical(kmer: &[u8], strand: StrandMode) -> Vec<u8> {
     let reverse = reverse_complement(kmer);
@@ -44,8 +16,8 @@ fn canonical(kmer: &[u8], strand: StrandMode) -> Vec<u8> {
 }
 
 /// The counts of the k-mers of `reads`.
-fn model(reads: &[Vec<u8>], k: usize, strand: StrandMode) -> Model {
-    let mut model = Model::new();
+fn model(reads: &[Vec<u8>], k: usize, strand: StrandMode) -> Table {
+    let mut model = Table::new();
     for read in reads {
         for kmer in read.windows(k) {
             *model.entry(canonical(kmer, strand)).or_default() += 1;
@@ -69,32 +41,13 @@ fn reads(seed: u64) -> Vec<Vec<u8>> {
 
 /// A database of `reads`, binned by values, or with `memory`, by minimizers.
 fn database(path: &Path, reads: &[Vec<u8>], k: usize, strand: StrandMode, memory: Option<u64>) {
-    let mut bytes = Vec::new();
-    match memory {
-        None => {
-            let mut counter = Counter::new(k, strand).unwrap();
-            reads.iter().for_each(|read| counter.add_record(read).unwrap());
-            counter.write_binary(&mut bytes).unwrap();
-        }
-        Some(memory) => {
-            let counter = DiskCounter::new(k, strand, 2, memory, &std::env::temp_dir()).unwrap();
-            let mut input = counter.input();
-            reads.iter().for_each(|read| input.add_record(read).unwrap());
-            input.finish().unwrap();
-            counter.finish().unwrap().write_binary(&mut bytes).unwrap();
-        }
-    }
-    fs::write(path, bytes).unwrap();
+    fs::write(path, database_of(reads, k, strand, memory)).unwrap();
 }
 
 /// What a merkat database holds, every k-mer of which it finds by lookup.
-fn contents(path: &Path) -> Model {
+fn contents(path: &Path) -> Table {
     let database = Database::open(path).unwrap();
-    let mut reader = database.reader().unwrap();
-    let mut model = Model::new();
-    while let Some((kmer, count)) = reader.next_entry().unwrap() {
-        assert!(model.insert(kmer.to_vec(), count).is_none());
-    }
+    let model = crate::testing::contents(&database);
     for (kmer, &count) in &model {
         assert_eq!(database.get(kmer).unwrap(), count);
     }
@@ -118,13 +71,13 @@ fn convert(path: &Path, to: Format, output: &Path, with: impl Fn(Convert) -> Con
 }
 
 /// The contents of a KMC database or KFF file, by way of a merkat database.
-fn contents_of(path: &Path, temp: &TempDir) -> Model {
+fn contents_of(path: &Path, temp: &TempDir) -> Table {
     let database = temp.join("contents.merkat");
     convert(path, Format::Merkat, &database, |convert| convert);
     contents(&database)
 }
 
-fn histogram(model: &Model) -> Histogram {
+fn histogram(model: &Table) -> Histogram {
     let mut rows = BTreeMap::new();
     model.values().for_each(|&count| *rows.entry(count).or_default() += 1);
     Histogram::from_rows(rows)
@@ -353,7 +306,7 @@ fn kmc_databases_of_either_version_are_read() {
             .iter()
             .map(|(kmer, &count)| (kmer.clone(), count.min((1 << (8 * counter.min(7))) - 1)))
             .collect();
-        let expected: Model = kmers.iter().cloned().collect();
+        let expected: Table = kmers.iter().cloned().collect();
         let path = temp.join("db");
         kmc_files(&path, k, true, prefix, counter, &kmers, None);
         assert_eq!(contents_of(&path, &temp), expected, "k={k}");
@@ -479,7 +432,7 @@ fn kff_files_of_every_kind_of_section_are_read() {
         let sequence = random_sequence(300 + k, k as u64);
         let windows: Vec<&[u8]> = sequence.windows(k).collect();
         let counts: Vec<u64> = (0..windows.len() as u64).map(|index| index % 5 + 1).collect();
-        let mut expected = Model::new();
+        let mut expected = Table::new();
         let mut add = |kmer: &[u8], count: u64, strand| {
             if count > 0 {
                 *expected.entry(canonical(kmer, strand)).or_default() += count;
@@ -542,7 +495,7 @@ fn kff_counts_of_any_size_are_kept() {
     file.values(&[("k", k as u64), ("max", 3), ("data_size", 8)]);
     file.raw(1, 8, &[(&sequence, &counts)], k);
     file.write(&path);
-    let expected: Model = sequence.windows(k).map(<[u8]>::to_vec).zip(counts).collect();
+    let expected: Table = sequence.windows(k).map(<[u8]>::to_vec).zip(counts).collect();
     assert_eq!(contents_of(&path, &temp), expected);
     // Exact in KFF; in KMC, the largest count it holds.
     let kff = temp.join("again.kff");

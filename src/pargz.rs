@@ -792,10 +792,10 @@ impl Drop for ParallelDecoder {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::random;
+    use crate::testing::{file_of, gzip, random};
     use flate2::Compression;
-    use flate2::write::{DeflateEncoder, GzEncoder};
-    use std::io::{Seek, SeekFrom, Write};
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
 
     /// Something like reads: headers that repeat, bases, and qualities.
     fn fastq(bytes: usize, mut state: u64) -> Vec<u8> {
@@ -812,32 +812,9 @@ mod tests {
         text
     }
 
-    fn gzip(data: &[u8], level: u32) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::new(level));
-        encoder.write_all(data).unwrap();
-        encoder.finish().unwrap()
-    }
-
-    fn file(bytes: &[u8]) -> File {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("merkat-pargz-{}-{number}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-        file.write_all(bytes).unwrap();
-        file.seek(SeekFrom::Start(0)).unwrap();
-        file
-    }
-
     fn decode(compressed: &[u8], threads: usize) -> io::Result<Vec<u8>> {
         let mut decoder =
-            ParallelDecoder::new(file(compressed), compressed.len() as u64, threads)?;
+            ParallelDecoder::new(file_of(compressed).unwrap(), compressed.len() as u64, threads)?;
         let mut output = Vec::new();
         loop {
             let (bytes, range) = decoder.next_part()?;
@@ -977,7 +954,7 @@ mod tests {
     fn decoding_stops_when_the_reader_does() {
         let compressed = gzip(&fastq(3_000_000, 12), 6);
         let mut decoder =
-            ParallelDecoder::new(file(&compressed), compressed.len() as u64, 3).unwrap();
+            ParallelDecoder::new(file_of(&compressed).unwrap(), compressed.len() as u64, 3).unwrap();
         assert!(!decoder.next_part().unwrap().1.is_empty());
         drop(decoder);
     }

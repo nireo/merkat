@@ -792,18 +792,11 @@ impl Counter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{Random, counted, rows, table, written};
     use crate::{ParallelCounter, StrandMode};
 
-    struct Random(u64);
-
-    impl Random {
-        fn next(&mut self) -> u64 {
-            crate::random(&mut self.0)
-        }
-    }
-
     /// Everything a sorter writes, as `(key, count)` pairs.
-    fn written(sorter: &Sorter) -> Vec<(u64, u64)> {
+    fn entries_of(sorter: &Sorter) -> Vec<(u64, u64)> {
         let mut output = Vec::new();
         sorter
             .write(3, &mut output, |entries, writer| {
@@ -877,7 +870,7 @@ mod tests {
                     }
                 });
                 assert!(
-                    written(sorter) == expected,
+                    entries_of(sorter) == expected,
                     "key_bits={key_bits} sorter={index}"
                 );
                 if index == 1 && records > 1000 {
@@ -937,7 +930,7 @@ mod tests {
                 }
                 sorter.flush(&mut batch).unwrap();
                 if key_bits > 2 {
-                    assert!(written(&sorter) == expected, "key_bits={key_bits}");
+                    assert!(entries_of(&sorter) == expected, "key_bits={key_bits}");
                 }
             }
         }
@@ -984,35 +977,22 @@ mod tests {
                         counter.add_record(&sequence).unwrap();
                         counter.finish().unwrap()
                     } else {
-                        let mut counter = Counter::new(k, strand).unwrap();
-                        counter.add_record(&sequence).unwrap();
-                        counter
+                        counted([&sequence], k, strand)
                     }
                 };
-                let mut expected: Vec<(Vec<u8>, u64)> = counter(false).counts().collect();
-                expected.sort();
+                let expected = Vec::from_iter(table(&counter(false)));
                 assert!(expected.len() > 1 || k == 1);
                 for parallel in [false, true] {
                     let mut tsv = Vec::new();
                     let every = CountFilter::default();
                     counter(parallel).write_tsv_sorted(every, &mut tsv).unwrap();
-                    let rows: Vec<(Vec<u8>, u64)> = tsv
-                        .split(|&byte| byte == b'\n')
-                        .filter(|row| !row.is_empty())
-                        .map(|row| {
-                            let tab = row.iter().position(|&byte| byte == b'\t').unwrap();
-                            let count = std::str::from_utf8(&row[tab + 1..]).unwrap();
-                            (row[..tab].to_vec(), count.parse().unwrap())
-                        })
-                        .collect();
-                    assert!(rows == expected, "k={k} {strand:?}");
+                    assert!(rows(&tsv) == expected, "k={k} {strand:?}");
                 }
             }
         }
         // Nothing to sort is no rows.
         let empty = Counter::new(31, StrandMode::Canonical).unwrap();
-        let mut tsv = Vec::new();
-        empty.write_tsv_sorted(CountFilter::default(), &mut tsv).unwrap();
+        let tsv = written(|out| empty.write_tsv_sorted(CountFilter::default(), out));
         assert!(tsv.is_empty());
     }
 }

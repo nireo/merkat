@@ -1,9 +1,11 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::Cursor;
 
 use super::*;
-use crate::database::tests::{opened, random_sequence};
-use crate::{Counter, DiskCounter, StrandMode};
+use crate::testing::{
+    Table, contents, counted, database_of, opened, random, random_sequence, written,
+};
+use crate::StrandMode;
 
 /// What a matrix holds: the cells of each k-mer.
 type Rows = BTreeMap<Vec<u8>, Vec<u64>>;
@@ -26,34 +28,8 @@ fn sample(seed: u64, length: usize) -> Vec<Vec<u8>> {
     reads
 }
 
-/// A database of the reads, by values or, with some memory, by minimizers.
-fn database_of(reads: &[Vec<u8>], k: usize, strand: StrandMode, by_minimizer: bool) -> Database {
-    let mut bytes = Vec::new();
-    if by_minimizer {
-        let counter = DiskCounter::new(k, strand, 2, 64 << 20, &std::env::temp_dir()).unwrap();
-        let mut input = counter.input();
-        reads.iter().for_each(|read| input.add_record(read).unwrap());
-        input.finish().unwrap();
-        counter.finish().unwrap().write_binary(&mut bytes).unwrap();
-    } else {
-        let mut counter = Counter::new(k, strand).unwrap();
-        reads.iter().for_each(|read| counter.add_record(read).unwrap());
-        counter.write_binary(&mut bytes).unwrap();
-    }
-    opened(&bytes).unwrap()
-}
-
-fn contents(database: &Database) -> HashMap<Vec<u8>, u64> {
-    let mut reader = database.reader().unwrap();
-    let mut model = HashMap::new();
-    while let Some((kmer, count)) = reader.next_entry().unwrap() {
-        model.insert(kmer.to_vec(), count);
-    }
-    model
-}
-
 /// The rows of a matrix of these samples, one k-mer at a time.
-fn expected(samples: &[HashMap<Vec<u8>, u64>], matrix: &Matrix<'_>) -> (Rows, u64) {
+fn expected(samples: &[Table], matrix: &Matrix<'_>) -> (Rows, u64) {
     let mut all: BTreeMap<Vec<u8>, Vec<u64>> = BTreeMap::new();
     for (index, sample) in samples.iter().enumerate() {
         for (kmer, &count) in sample {
@@ -149,7 +125,8 @@ fn matrices_agree_with_a_model() {
         let reads: Vec<_> = (0..4).map(|seed| sample(seed, 4000)).collect();
         let databases: Vec<Database> = (reads.iter().enumerate())
             .map(|(index, reads)| {
-                database_of(reads, k, strand, index % 2 == 1 || all_by_minimizer)
+                let memory = (index % 2 == 1 || all_by_minimizer).then_some(64 << 20);
+                opened(&database_of(reads, k, strand, memory)).unwrap()
             })
             .collect();
         let models: Vec<_> = databases.iter().map(contents).collect();
@@ -182,8 +159,7 @@ fn matrices_agree_with_a_model() {
             assert_eq!(summary.kmers, kmers, "{case}");
             assert!(read_tsv(&tsv, &names) == want, "{case}");
             // The same, in the same order, on any number of threads.
-            let mut alone = Vec::new();
-            matrix.clone().threads(1).write_tsv(&mut alone).unwrap();
+            let alone = written(|out| matrix.clone().threads(1).write_tsv(out));
             assert!(alone == tsv, "{case}");
 
             let layout = matrix.layout().unwrap();
@@ -208,19 +184,15 @@ fn matrices_agree_with_a_model() {
 #[test]
 fn counts_take_as_few_bytes_as_hold_the_largest() {
     for (copies, bytes) in [(1_u64, 1), (255, 1), (256, 2), (70_000, 4)] {
-        let mut counter = Counter::new(5, StrandMode::Forward).unwrap();
-        counter.add_record(b"ACGTACGTAC").unwrap();
+        let mut counter = counted([b"ACGTACGTAC"], 5, StrandMode::Forward);
         for _ in 0..copies {
             counter.add_record(b"TTTTT").unwrap();
         }
-        let mut written = Vec::new();
-        counter.write_binary(&mut written).unwrap();
-        let database = opened(&written).unwrap();
+        let database = opened(&written(|out| counter.write_binary(out))).unwrap();
         let matrix = Matrix::new().sample("a", &database).unwrap();
         let layout = matrix.layout().unwrap();
         assert_eq!(layout.count_bytes, bytes, "{copies}");
-        let mut rows = Vec::new();
-        matrix.write_rows(&mut rows).unwrap();
+        let rows = written(|out| matrix.write_rows(out));
         let rows = read_rows(&rows, layout);
         assert_eq!(rows[b"TTTTT".as_slice()], [copies]);
         assert_eq!(rows[b"ACGTA".as_slice()], [2]);
@@ -233,7 +205,7 @@ fn keys_that_share_values_are_rows_of_their_own() {
     // values lose bits to the indices.
     let mut state = 9_u64;
     let mut next = move || {
-        crate::random(&mut state)
+        random(&mut state)
     };
     let cases = [(Keys::Packed, 0), (Keys::Wide, 2), (Keys::Whole, 3)];
     // More samples than there are lanes for, too.
@@ -313,9 +285,9 @@ fn iproduct<A: Copy, B: Copy, C: Copy>(
 #[test]
 fn samples_must_be_alike_and_named_plainly() {
     let reads = sample(1, 2000);
-    let a = database_of(&reads, 21, StrandMode::Canonical, false);
-    let b = database_of(&reads, 23, StrandMode::Canonical, false);
-    let c = database_of(&reads, 21, StrandMode::Forward, false);
+    let a = opened(&database_of(&reads, 21, StrandMode::Canonical, None)).unwrap();
+    let b = opened(&database_of(&reads, 23, StrandMode::Canonical, None)).unwrap();
+    let c = opened(&database_of(&reads, 21, StrandMode::Forward, None)).unwrap();
     let error = Matrix::new().sample("a", &a).unwrap().sample("b", &b).unwrap();
     let error = error.write_tsv(io::sink()).unwrap_err();
     assert_eq!(error.to_string(), "'a' has k = 21, but 'b' k = 23");

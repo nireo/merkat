@@ -1248,13 +1248,15 @@ impl Drop for ReleaseTurns<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{
+        Table, binned, counted, kept, opened, reverse_complement, rows, table, table_of,
+    };
     use crate::Counter;
     use crate::database::Summary;
     use crate::histogram::Histogram;
-    use std::collections::BTreeMap;
 
     /// What there is to say of these k-mers, all of which are written.
-    fn all_of(kmers: &BTreeMap<Vec<u8>, u64>) -> Summary {
+    fn all_of(kmers: &Table) -> Summary {
         let rows = kmers.values().map(|&count| (count, 1));
         Summary::of(Histogram::from_rows(rows), CountFilter::default())
     }
@@ -1281,43 +1283,6 @@ mod tests {
         bases
     }
 
-    fn serial(records: &[Vec<u8>], k: usize, strand: StrandMode) -> BTreeMap<Vec<u8>, u64> {
-        let mut counter = Counter::new(k, strand).unwrap();
-        for record in records {
-            counter.add_record(record).unwrap();
-        }
-        counter.counts().collect()
-    }
-
-    fn on_disk(records: &[Vec<u8>], k: usize, strand: StrandMode, memory: u64) -> DiskCounts {
-        let counter = DiskCounter::new(k, strand, 3, memory, &std::env::temp_dir()).unwrap();
-        let mut input = counter.input();
-        for record in records {
-            input.add_record(record).unwrap();
-        }
-        input.finish().unwrap();
-        counter.finish().unwrap()
-    }
-
-    fn rows(tsv: &[u8]) -> BTreeMap<Vec<u8>, u64> {
-        let mut rows = BTreeMap::new();
-        for line in tsv
-            .split(|&byte| byte == b'\n')
-            .filter(|line| !line.is_empty())
-        {
-            let tab = line.iter().position(|&byte| byte == b'\t').unwrap();
-            let count = std::str::from_utf8(&line[tab + 1..])
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(
-                rows.insert(line[..tab].to_vec(), count).is_none(),
-                "duplicate key"
-            );
-        }
-        rows
-    }
-
     #[test]
     fn matches_serial_counts_in_any_order_for_any_k() {
         let records: Vec<_> = (0..40)
@@ -1329,29 +1294,27 @@ mod tests {
             (65, forward), (129, canonical), (256, forward),
         ];
         for (k, strand) in cases {
-            let expected = serial(&records, k, strand);
+            let expected = table(&counted(&records, k, strand));
             // Everything in memory; part in the file; all of it in the
             // file in tiny blocks, with several passes per bin.
             for memory in [1 << 30, 80 << 10, 4096] {
-                let counts = on_disk(&records, k, strand, memory);
+                let counts = binned(&records, k, strand, memory);
                 let kmers = counts.kmers();
                 assert_eq!(kmers, expected.values().sum::<u64>(), "k={k}");
                 let mut tsv = Vec::new();
                 let summary = counts.write_tsv(&mut tsv).unwrap();
-                assert_eq!(rows(&tsv), expected, "k={k} {strand:?} memory={memory}");
+                assert_eq!(table_of(&tsv), expected, "k={k} {strand:?} memory={memory}");
                 assert_eq!(summary, all_of(&expected));
-                let counts = on_disk(&records, k, strand, memory);
+                let counts = binned(&records, k, strand, memory);
                 assert_eq!(counts.histogram().unwrap(), summary.histogram);
                 // Sorted, buckets are admitted one at a time when the
                 // limit is below any of them; a map lists keys in order.
                 let mut sorted = Vec::new();
-                on_disk(&records, k, strand, memory)
+                binned(&records, k, strand, memory)
                     .sorted(true)
                     .write_tsv(&mut sorted)
                     .unwrap();
-                let keys = sorted.split(|&byte| byte == b'\n').filter(|row| !row.is_empty());
-                let keys = keys.map(|row| row.split(|&byte| byte == b'\t').next().unwrap());
-                assert!(keys.eq(expected.keys().map(Vec::as_slice)), "k={k} memory={memory}");
+                assert!(rows(&sorted).into_iter().eq(expected.clone()), "k={k} memory={memory}");
             }
         }
     }
@@ -1362,8 +1325,8 @@ mod tests {
             .map(|seed| sequence(60_000, 100 + seed as u64))
             .collect();
         let k = 31;
-        let expected = serial(&records, k, StrandMode::Canonical);
-        let counts = on_disk(&records, k, StrandMode::Canonical, 512 << 10);
+        let expected = table(&counted(&records, k, StrandMode::Canonical));
+        let counts = binned(&records, k, StrandMode::Canonical, 512 << 10);
         let held: u64 = counts
             .bins
             .iter()
@@ -1383,7 +1346,7 @@ mod tests {
             counts.temporary_bytes() > before,
             "no blocks were written out while counting"
         );
-        assert_eq!(rows(&tsv), expected);
+        assert_eq!(table_of(&tsv), expected);
     }
 
     #[test]
@@ -1391,18 +1354,16 @@ mod tests {
         let records: Vec<_> = (0..20).map(|seed| sequence(400, 100 + seed)).collect();
         for k in [31, 33, 129, 256] {
             for memory in [1 << 30, 4096] {
-                let expected = serial(&records, k, StrandMode::Canonical);
+                let expected = table(&counted(&records, k, StrandMode::Canonical));
                 let mut database = Vec::new();
-                let summary = on_disk(&records, k, StrandMode::Canonical, memory)
+                let summary = binned(&records, k, StrandMode::Canonical, memory)
                     .write_binary(&mut database)
                     .unwrap();
                 assert_eq!(summary, all_of(&expected));
                 let loaded = Counter::read_binary(database.as_slice()).unwrap();
-                assert!(loaded.counts().collect::<BTreeMap<_, _>>() == expected, "k={k}");
+                assert!(table(&loaded) == expected, "k={k}");
                 // Every k-mer is found where it is looked for.
-                let file = TemporaryFile::create(&std::env::temp_dir()).unwrap();
-                (&*file).write_all(&database).unwrap();
-                let opened = crate::Database::of_file(file.try_clone().unwrap()).unwrap();
+                let opened = opened(&database).unwrap();
                 opened.verify().unwrap();
                 let kmers: Vec<&[u8]> = expected.keys().map(Vec::as_slice).collect();
                 let found = opened.get_many(kmers.iter().copied()).unwrap();
@@ -1411,7 +1372,7 @@ mod tests {
             }
         }
         // Databases are not sorted.
-        let counts = on_disk(&records, 31, StrandMode::Canonical, 1 << 30);
+        let counts = binned(&records, 31, StrandMode::Canonical, 1 << 30);
         let error = counts.sorted(true).write_binary(Vec::new()).unwrap_err();
         assert!(error.to_string().contains("not sorted"), "{error}");
     }
@@ -1425,23 +1386,19 @@ mod tests {
         records.extend_from_within(5..15);
         records.extend_from_within(10..13);
         for k in [21, 150] {
-            let all = serial(&records, k, StrandMode::Canonical);
+            let all = table(&counted(&records, k, StrandMode::Canonical));
             for filter in [
                 CountFilter::at_least(3),
                 CountFilter::between(1, 1),
                 CountFilter::between(2, 3),
             ] {
-                let expected: BTreeMap<_, _> = all
-                    .iter()
-                    .filter(|&(_, &count)| filter.matches(count))
-                    .map(|(key, &count)| (key.clone(), count))
-                    .collect();
+                let expected = kept(&all, |count| filter.matches(count));
                 assert!(!expected.is_empty() && expected.len() < all.len());
                 // A limit below any bin counts bins in several passes.
                 for memory in [1 << 30, 4096] {
                     for sorted in [false, true] {
                         let counts = || {
-                            on_disk(&records, k, StrandMode::Canonical, memory)
+                            binned(&records, k, StrandMode::Canonical, memory)
                                 .sorted(sorted)
                                 .filter(filter)
                         };
@@ -1451,7 +1408,7 @@ mod tests {
                         assert_eq!(summary.filter, filter);
                         assert_eq!(summary.histogram, all_of(&all).histogram);
                         assert!(
-                            rows(&tsv) == expected,
+                            table_of(&tsv) == expected,
                             "{filter:?} memory={memory} sorted={sorted}"
                         );
 
@@ -1461,7 +1418,7 @@ mod tests {
                         }
                         assert_eq!(counts().write_binary(&mut database).unwrap(), summary);
                         let loaded = Counter::read_binary(database.as_slice()).unwrap();
-                        assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+                        assert_eq!(table(&loaded), expected);
                     }
                 }
             }
@@ -1471,14 +1428,14 @@ mod tests {
     #[test]
     fn long_runs_of_one_base_and_empty_input_are_supported() {
         let records = vec![vec![b'A'; 5000], b"ACGTN".repeat(300), Vec::new()];
-        let expected = serial(&records, 21, StrandMode::Canonical);
+        let expected = table(&counted(&records, 21, StrandMode::Canonical));
         let mut tsv = Vec::new();
-        on_disk(&records, 21, StrandMode::Canonical, 4096)
+        binned(&records, 21, StrandMode::Canonical, 4096)
             .write_tsv(&mut tsv)
             .unwrap();
-        assert_eq!(rows(&tsv), expected);
+        assert_eq!(table_of(&tsv), expected);
         let mut tsv = Vec::new();
-        let empty = on_disk(&[], 21, StrandMode::Canonical, 4096);
+        let empty = binned([b""; 0], 21, StrandMode::Canonical, 4096);
         assert_eq!((empty.kmers(), empty.temporary_bytes()), (0, 0));
         assert_eq!(empty.write_tsv(&mut tsv).unwrap().entries, 0);
         assert!(tsv.is_empty());
@@ -1489,32 +1446,21 @@ mod tests {
         // Hundreds of copies of a few reads, in both orientations and cut at
         // different places: more copies than one update can carry.
         let reads: Vec<_> = (0..4).map(|seed| sequence(120, 900 + seed)).collect();
-        let complement = |read: &[u8]| -> Vec<u8> {
-            let bases = read.iter().rev();
-            bases
-                .map(|&base| {
-                    b"TGCAN"[b"ACGTN"
-                        .iter()
-                        .position(|&b| b == base.to_ascii_uppercase())
-                        .unwrap()]
-                })
-                .collect()
-        };
         let mut records = Vec::new();
         for copy in 0..300 {
             let read = &reads[copy % reads.len()];
             records.push(read[copy % 7..].to_vec());
-            records.push(complement(&read[..read.len() - copy % 5]));
+            records.push(reverse_complement(&read[..read.len() - copy % 5]));
         }
         for k in [9, 33, 100] {
-            let expected = serial(&records, k, StrandMode::Canonical);
+            let expected = table(&counted(&records, k, StrandMode::Canonical));
             assert!(expected.values().any(|&count| count > 127));
             for memory in [1 << 30, 4096] {
                 let mut tsv = Vec::new();
-                on_disk(&records, k, StrandMode::Canonical, memory)
+                binned(&records, k, StrandMode::Canonical, memory)
                     .write_tsv(&mut tsv)
                     .unwrap();
-                assert_eq!(rows(&tsv), expected, "k={k} memory={memory}");
+                assert_eq!(table_of(&tsv), expected, "k={k} memory={memory}");
             }
         }
     }
@@ -1524,11 +1470,11 @@ mod tests {
         let records: Vec<_> = (0..60)
             .map(|seed| sequence(3000, 40 + seed as u64))
             .collect();
-        let expected = serial(&records, 31, StrandMode::Canonical);
+        let expected = table(&counted(&records, 31, StrandMode::Canonical));
         let mut outputs = Vec::new();
         for threads in [1, 2, 7] {
             let mut database = Vec::new();
-            on_disk(&records, 31, StrandMode::Canonical, 1 << 30)
+            binned(&records, 31, StrandMode::Canonical, 1 << 30)
                 .with_threads(threads)
                 .ordered(true)
                 .write_binary(&mut database)
@@ -1537,7 +1483,7 @@ mod tests {
         }
         assert!(outputs.iter().all(|output| *output == outputs[0]));
         let loaded = Counter::read_binary(outputs[0].as_slice()).unwrap();
-        assert_eq!(loaded.counts().collect::<BTreeMap<_, _>>(), expected);
+        assert_eq!(table(&loaded), expected);
     }
 
     #[test]
@@ -1557,7 +1503,7 @@ mod tests {
         }
         let records: Vec<_> = (0..60).map(|seed| sequence(3000, 70 + seed)).collect();
         for ordered in [false, true] {
-            let error = on_disk(&records, 31, StrandMode::Canonical, 1 << 30)
+            let error = binned(&records, 31, StrandMode::Canonical, 1 << 30)
                 .ordered(ordered)
                 .write_tsv(Full(100_000))
                 .unwrap_err();

@@ -1026,7 +1026,7 @@ impl<const R: usize> Merger<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random;
+    use crate::testing::random;
     use crate::StrandMode;
     use crate::superkmer::{Cutter, RECORD_ROOM, Scratch};
     use std::collections::BTreeMap;

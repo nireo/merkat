@@ -1,40 +1,9 @@
 use std::io::Read as _;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::parse::{Block, Reader};
 use super::*;
-use crate::database::tests::{opened, random_sequence, reverse_complement};
-use crate::{Counter, DiskCounter, StrandMode};
-
-/// A directory of files, removed when it is dropped.
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "merkat-reads-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-
-    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::testing::{TempDir, counted, database_of, opened, random_sequence, reverse_complement};
+use crate::{Counter, StrandMode};
 
 /// A read: the rest of its header after its name, its bases, and its quality
 /// scores if it is of FASTQ.
@@ -185,21 +154,9 @@ fn reads(count: usize, fastq: bool, seed: u64) -> Vec<Read> {
 fn database(k: usize, minimizers: bool) -> (Database, Counter) {
     let genome = genome();
     let parts = [&genome[..], &genome[1_000..9_000], &genome[5_000..6_000]];
-    let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
-    let disk =
-        DiskCounter::new(k, StrandMode::Canonical, 2, 1 << 30, &std::env::temp_dir()).unwrap();
-    let mut input = disk.input();
-    for part in parts {
-        counter.add_record(part).unwrap();
-        input.add_record(part).unwrap();
-    }
-    input.finish().unwrap();
-    let mut bytes = Vec::new();
-    if minimizers {
-        disk.finish().unwrap().write_binary(&mut bytes).unwrap();
-    } else {
-        counter.write_binary(&mut bytes).unwrap();
-    }
+    let memory = minimizers.then_some(1 << 30);
+    let bytes = database_of(parts, k, StrandMode::Canonical, memory);
+    let counter = counted(parts, k, StrandMode::Canonical);
     (opened(&bytes).unwrap(), counter)
 }
 
@@ -220,7 +177,7 @@ fn gunzip(bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn records_are_read_whole_from_any_block() {
-    let directory = Directory::new();
+    let directory = TempDir::new();
     for fastq in [false, true] {
         let reads = reads(300, fastq, 1);
         for style in STYLES {
@@ -261,7 +218,7 @@ fn records_are_read_whole_from_any_block() {
 
 #[test]
 fn malformed_input_is_an_error_naming_its_line() {
-    let directory = Directory::new();
+    let directory = TempDir::new();
     let cases: [(&[u8], &str); 9] = [
         (b"@a\nAC\n+\nII\nx\n", "line 5: expected a FASTQ '@' header"),
         (b"@a\nAC\n+\nI\n", "unexpected end of FASTQ: truncated quality scores"),
@@ -288,7 +245,7 @@ fn malformed_input_is_an_error_naming_its_line() {
 
 #[test]
 fn profiles_are_the_counts_along_every_read() {
-    let directory = Directory::new();
+    let directory = TempDir::new();
     for (k, minimizers) in [(31, true), (33, false)] {
         let (database, counter) = database(k, minimizers);
         let reads: Vec<Read> = [reads(500, true, 2), reads(70, false, 3)].concat();
@@ -410,7 +367,7 @@ const ACTIONS: [Action; 5] = [
 
 #[test]
 fn reads_are_kept_trimmed_or_masked_as_their_kmers_say() {
-    let directory = Directory::new();
+    let directory = TempDir::new();
     let (database, counter) = database(25, true);
     let (first, second) = (reads(700, true, 5), reads(700, true, 6));
     let style = STYLES[1];

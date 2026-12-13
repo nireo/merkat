@@ -1196,7 +1196,7 @@ fn select(word: u64, number: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random;
+    use crate::testing::random;
 
     /// A block of these records, its length, and slack.
     fn check(

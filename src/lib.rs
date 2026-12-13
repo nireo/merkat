@@ -32,6 +32,8 @@ mod sorted;
 mod superkmer;
 mod table;
 mod table_wide;
+#[cfg(test)]
+mod testing;
 
 pub use convert::{Convert, Format, kmc_paths};
 pub use database::Summary;
@@ -902,16 +904,6 @@ fn add_delta(
     Ok(())
 }
 
-/// The next of the numbers that tests make their data of, after `state`,
-/// which must not be zero.
-#[cfg(test)]
-pub(crate) fn random(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
 /// Replace every stored count; tests use this to construct overflow cases.
 #[cfg(test)]
 impl Counts {
@@ -930,23 +922,23 @@ impl Counts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{
+        Table, counted, random, random_of, reverse_complement, table, table_of, written,
+    };
 
     /// Representative k values covering every backend width and boundary.
     const TEST_KS: &[usize] = &[1, 4, 32, 33, 41, 64, 65, 129];
 
     fn assert_counts(counter: &Counter, expected: &[(&str, u64)]) {
-        let expected: HashMap<Vec<u8>, u64> = expected
-            .iter()
-            .map(|(key, count)| (key.as_bytes().to_vec(), *count))
-            .collect();
-        assert_eq!(counter.counts().collect::<HashMap<_, _>>(), expected);
+        let expected = expected.iter().map(|&(key, count)| (key.into(), count));
+        assert_eq!(table(counter), expected.collect());
     }
 
     #[test]
     fn whole_key_decoder_matches_simple_loop_for_every_length() {
         let mut state = 42_u64;
         for _ in 0..1024 {
-            crate::random(&mut state);
+            random(&mut state);
             for k in 1..=32 {
                 let key = state & (u64::MAX >> (64 - 2 * k));
                 let expected: Vec<u8> = (0..k)
@@ -990,8 +982,7 @@ mod tests {
             }
             record.extend(std::iter::repeat_n(b'A', k));
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut counter = Counter::new(k, strand).unwrap();
-                counter.add_record(&record).unwrap();
+                let counter = counted([&record], k, strand);
                 assert_counts(&counter, &[(&"A".repeat(k), 1)]);
             }
         }
@@ -1018,8 +1009,7 @@ mod tests {
     #[test]
     fn tsv_formats_decimal_boundaries_and_maximum_counts() {
         for k in [1, 33, 257] {
-            let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-            counter.add_record(&vec![b'A'; k]).unwrap();
+            let mut counter = counted([&vec![b'A'; k]], k, StrandMode::Forward);
             let mut values = vec![u64::MAX];
             for exponent in 0..=19 {
                 let power = 10_u64.pow(exponent);
@@ -1027,8 +1017,7 @@ mod tests {
             }
             for value in values.into_iter().filter(|&value| value > 0) {
                 counter.counts.set_counts(value);
-                let mut output = Vec::new();
-                counter.write_tsv(&mut output).unwrap();
+                let output = written(|out| counter.write_tsv(out));
                 assert_eq!(output, format!("{}\t{value}\n", "A".repeat(k)).as_bytes());
             }
         }
@@ -1055,8 +1044,7 @@ mod tests {
             }
         }
         for k in [3, 33, 129] {
-            let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-            counter.add_record(&vec![b'A'; k]).unwrap();
+            let counter = counted([&vec![b'A'; k]], k, StrandMode::Forward);
             let expected = format!("{}\t1\n", "A".repeat(k));
             for remaining in [0, 2, k, k + 1, expected.len()] {
                 let mut writer = Writer {
@@ -1079,24 +1067,14 @@ mod tests {
         let mut state = 42_u64;
         let mut records: Vec<Vec<u8>> = (0..32)
             .map(|len| {
-                (0..len)
-                    .map(|_| {
-                        crate::random(&mut state);
-                        b"ACGTacgtN-"[(state % 10) as usize]
-                    })
-                    .collect()
+                random_of(b"ACGTacgtN-", len, &mut state)
             })
             .collect();
 
         // Exercise every backend, full-width keys, palindromes, and long valid runs.
         records.push(b"ACGT".to_vec());
         for len in [31, 32, 33, 64, 65, 96, 97, 128, 129, 1024] {
-            let valid: Vec<u8> = (0..len)
-                .map(|_| {
-                    crate::random(&mut state);
-                    b"ACGTacgt"[(state % 8) as usize]
-                })
-                .collect();
+            let valid = random_of(b"ACGTacgt", len, &mut state);
             let mut ambiguous = valid.clone();
             for base in ambiguous.iter_mut().skip(31).step_by(97) {
                 *base = b'N';
@@ -1108,10 +1086,9 @@ mod tests {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
                 // Grown from the least capacity.
                 let mut counter = Counter::with_capacity(k, strand, 1).unwrap();
-                let mut tsv = Vec::new();
-                counter.write_tsv(&mut tsv).unwrap();
+                let tsv = written(|out| counter.write_tsv(out));
                 assert!(counter.is_empty() && tsv.is_empty());
-                let mut expected = HashMap::new();
+                let mut expected = Table::new();
                 for record in records.iter().chain(&records) {
                     counter.add_record(record).unwrap();
                     for window in record.windows(k) {
@@ -1120,37 +1097,15 @@ mod tests {
                             continue;
                         }
                         if strand.is_canonical() {
-                            let reverse: Vec<u8> = key
-                                .iter()
-                                .rev()
-                                .map(|base| match base {
-                                    b'A' => b'T',
-                                    b'C' => b'G',
-                                    b'G' => b'C',
-                                    b'T' => b'A',
-                                    _ => unreachable!(),
-                                })
-                                .collect();
-                            key = key.min(reverse);
+                            key = key.min(reverse_complement(window));
                         }
                         *expected.entry(key).or_insert(0_u64) += 1;
                     }
-                    assert_eq!(
-                        counter.counts().collect::<HashMap<_, _>>(),
-                        expected,
-                        "k={k}, strand={strand:?}, record length={}",
-                        record.len()
-                    );
+                    let length = record.len();
+                    assert_eq!(table(&counter), expected, "k={k} {strand:?} length={length}");
                 }
-                counter.write_tsv(&mut tsv).unwrap();
-                let mut rows: Vec<_> = tsv.split(|&b| b == b'\n').map(Vec::from).collect();
-                // The last row ends in a newline, after which is nothing.
-                let expected = expected.into_iter();
-                let expected = expected.map(|(key, count)| [key, format!("\t{count}").into_bytes()].concat());
-                let mut expected: Vec<_> = expected.chain([Vec::new()]).collect();
-                rows.sort();
-                expected.sort();
-                assert_eq!(rows, expected, "k={k}, strand={strand:?}");
+                let tsv = written(|out| counter.write_tsv(out));
+                assert_eq!(table_of(&tsv), expected, "k={k}, strand={strand:?}");
             }
         }
     }
@@ -1159,8 +1114,7 @@ mod tests {
     fn overflow_keeps_earlier_windows_and_stops_before_later_ones() {
         for k in [1, 32, 33, 129, 257] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut counter = Counter::new(k, strand).unwrap();
-                counter.add_record(&vec![b'A'; k]).unwrap();
+                let mut counter = counted([&vec![b'A'; k]], k, strand);
                 counter.counts.set_counts(u64::MAX);
                 let mut record = vec![b'C'];
                 record.extend(vec![b'A'; k + 1]);

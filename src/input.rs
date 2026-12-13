@@ -1039,28 +1039,12 @@ fn fastq<R: BufRead>(lines: &mut Lines<R>, counting: &mut Stream<'_, '_>) -> io:
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::io::{BufReader, Cursor, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::io::{BufReader, Cursor};
 
     use crate::{Counter, DiskCounter, ParallelCounter, StrandMode};
 
     use super::*;
-
-    fn counts(counter: &Counter) -> HashMap<Vec<u8>, u64> {
-        counter.counts().collect()
-    }
-
-    fn temp_dir() -> PathBuf {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "merkat-input-test-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir(&path).unwrap();
-        path
-    }
+    use crate::testing::{TempDir, counted, gzip, table, table_of, written};
 
     #[test]
     fn all_chunk_boundaries_match_whole_records_for_all_backends() {
@@ -1099,10 +1083,7 @@ mod tests {
         fasta.truncate(fasta.len() - 2);
         for k in [1, 32, 33, 200] {
             for strand in [StrandMode::Canonical, StrandMode::Forward] {
-                let mut expected = Counter::new(k, strand).unwrap();
-                for record in &records {
-                    expected.add_record(record).unwrap();
-                }
+                let expected = counted(&records, k, strand);
                 for size in [1, 7, 1024] {
                     for fixture in [&fasta, &fastq] {
                         let mut counter = Counter::new(k, strand).unwrap();
@@ -1113,7 +1094,7 @@ mod tests {
                         assert_eq!(counting.bases, records.iter().map(|r| r.len() as u64).sum::<u64>());
                         assert!(counting.serial_buffer().overlap.len() < k);
                         counting.finish().unwrap();
-                        assert_eq!(counts(&counter), counts(&expected), "k={k}, buffer={size}");
+                        assert_eq!(table(&counter), table(&expected), "k={k}, buffer={size}");
                     }
                 }
             }
@@ -1177,10 +1158,7 @@ mod tests {
         fasta.extend_from_slice(b">short\r\nAC\r\n>short2\r\nGT");
         for k in [1, 33, 129] {
             for strand in [StrandMode::Forward, StrandMode::Canonical] {
-                let mut expected = Counter::new(k, strand).unwrap();
-                for record in [sequence.as_slice(), b"AC", b"GT"] {
-                    expected.add_record(record).unwrap();
-                }
+                let expected = counted([sequence.as_slice(), b"AC", b"GT"], k, strand);
                 let mut actual = Counter::new(k, strand).unwrap();
                 let mut counting = Stream::serial(&mut actual);
                 count_reader(Cursor::new(fasta.clone()), &mut counting).unwrap();
@@ -1190,7 +1168,7 @@ mod tests {
                 assert_eq!(counting.records, 3);
                 assert_eq!(counting.bases, sequence.len() as u64 + 4);
                 counting.finish().unwrap();
-                assert_eq!(counts(&actual), counts(&expected), "k={k}, strand={strand:?}");
+                assert_eq!(table(&actual), table(&expected), "k={k}, strand={strand:?}");
             }
         }
     }
@@ -1224,9 +1202,7 @@ mod tests {
                 self.0.read(&mut buffer[..len])
             }
         }
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(b">x\nACGT\n").unwrap();
-        let compressed = encoder.finish().unwrap();
+        let compressed = gzip(b">x\nACGT\n", 1);
         for bytes in [b">x\nACGT\n".as_slice(), compressed.as_slice()] {
             let mut counter = Counter::new(3, StrandMode::Canonical).unwrap();
             let stats = counter
@@ -1251,13 +1227,7 @@ mod tests {
     /// at once by the thread that parses them, or not.
     #[test]
     fn small_and_large_files_are_read_alike_whatever_came_before() {
-        let gzip = |bytes: &[u8]| {
-            let level = flate2::Compression::fast();
-            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
-            encoder.write_all(bytes).unwrap();
-            encoder.finish().unwrap()
-        };
-        let directory = temp_dir();
+        let directory = TempDir::new();
         let mut state = 77_u64;
         let mut fasta = |length: usize| {
             let mut bytes = b">r\n".to_vec();
@@ -1277,19 +1247,15 @@ mod tests {
             // Compressed, below the limit and above it once decompressed;
             // and in two members, split within a record.
             let long = fasta(length.max(1) * 2);
-            files.push(gzip(&long));
-            let mut members = gzip(&long[..long.len() / 3]);
-            members.extend(gzip(&long[long.len() / 3..]));
+            files.push(gzip(&long, 1));
+            let mut members = gzip(&long[..long.len() / 3], 1);
+            members.extend(gzip(&long[long.len() / 3..], 1));
             files.push(members);
         }
         let paths: Vec<PathBuf> = files
             .iter()
             .enumerate()
-            .map(|(index, bytes)| {
-                let path = directory.join(index.to_string());
-                std::fs::write(&path, bytes).unwrap();
-                path
-            })
+            .map(|(index, bytes)| directory.file(&index.to_string(), bytes))
             .collect();
         let k = 17;
         // What the decoding thread and parser make of every file by itself.
@@ -1301,38 +1267,30 @@ mod tests {
         }
         let mut serial = Counter::new(k, StrandMode::Canonical).unwrap();
         let stats = serial.add_files(&paths).unwrap();
-        assert_eq!(counts(&serial), counts(&expected));
+        assert_eq!(table(&serial), table(&expected));
         for readers in [1, 3] {
             let parallel = ParallelCounter::new(k, StrandMode::Canonical, 2).unwrap();
             let read = parallel.add_files(&paths, readers).unwrap();
             assert_eq!(read, stats);
-            assert_eq!(counts(&parallel.finish().unwrap()), counts(&expected));
+            assert_eq!(table(&parallel.finish().unwrap()), table(&expected));
         }
         let parallel = ParallelCounter::new(k, StrandMode::Canonical, 2).unwrap();
         let error = parallel.add_files(&paths, 0).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        let disk = DiskCounter::new(k, StrandMode::Canonical, 2, 64 << 20, &directory).unwrap();
+        let disk = DiskCounter::new(k, StrandMode::Canonical, 2, 64 << 20, &directory.join("")).unwrap();
         assert_eq!(disk.add_files(&paths, 2).unwrap(), stats);
-        let rows = |bytes: Vec<u8>| {
-            let mut rows: Vec<_> = bytes.split(|&b| b == b'\n').map(Vec::from).collect();
-            rows.sort();
-            rows
-        };
-        let (mut disk_tsv, mut expected_tsv) = (Vec::new(), Vec::new());
-        disk.finish().unwrap().write_tsv(&mut disk_tsv).unwrap();
-        expected.write_tsv(&mut expected_tsv).unwrap();
-        assert_eq!(rows(disk_tsv), rows(expected_tsv));
+        let tsv = written(|out| disk.finish().unwrap().write_tsv(out));
+        assert_eq!(table_of(&tsv), table(&expected));
         // Damage is found in small files as in others.
-        let mut damaged = gzip(&fasta(5000));
+        let mut damaged = gzip(&fasta(5000), 1);
         let checksum = damaged.len() - 8;
         damaged[checksum] ^= 1;
-        let truncated = gzip(&fasta(5000));
+        let truncated = gzip(&fasta(5000), 1);
         for bytes in [&damaged[..], &truncated[..truncated.len() - 3], b"ACGT\n"] {
             std::fs::write(&paths[1], bytes).unwrap();
             let mut counter = Counter::new(k, StrandMode::Canonical).unwrap();
             let error = counter.add_files(&paths[..2]).unwrap_err().to_string();
             assert!(error.contains(paths[1].to_str().unwrap()), "{error}");
         }
-        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

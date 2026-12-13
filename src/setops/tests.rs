@@ -1,10 +1,8 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use super::*;
-use crate::database::tests::{opened, random_sequence};
-use crate::{Counter, DiskCounter, Histogram, StrandMode};
-
-type Model = HashMap<Vec<u8>, u64>;
+use crate::testing::{Table, contents, database_of, opened, random, random_sequence};
+use crate::{Histogram, StrandMode};
 
 fn parsed(expression: &str) -> (Node, Vec<String>) {
     let operation = SetOperation::parse(expression).unwrap();
@@ -92,7 +90,7 @@ fn bad_expressions_say_what_and_where() {
 fn records(n: usize, size: usize, seed: u64) -> Records {
     let mut state = seed | 1;
     let mut next = move || {
-        crate::random(&mut state)
+        random(&mut state)
     };
     let mut keys = BTreeMap::new();
     while keys.len() < n {
@@ -214,48 +212,17 @@ fn sample(seed: u64, length: usize) -> Vec<Vec<u8>> {
     reads
 }
 
-/// The bytes of a database of the reads, by values or, with some memory, by
-/// minimizers.
-fn database_of(reads: &[Vec<u8>], k: usize, strand: StrandMode, memory: Option<u64>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    match memory {
-        None => {
-            let mut counter = Counter::new(k, strand).unwrap();
-            reads.iter().for_each(|read| counter.add_record(read).unwrap());
-            counter.write_binary(&mut bytes).unwrap();
-        }
-        Some(memory) => {
-            let counter = DiskCounter::new(k, strand, 2, memory, &std::env::temp_dir()).unwrap();
-            let mut input = counter.input();
-            reads.iter().for_each(|read| input.add_record(read).unwrap());
-            input.finish().unwrap();
-            counter.finish().unwrap().write_binary(&mut bytes).unwrap();
-        }
-    }
-    bytes
-}
-
-fn contents(database: &Database) -> Model {
-    let mut reader = database.reader().unwrap();
-    let mut model = Model::new();
-    while let Some((kmer, count)) = reader.next_entry().unwrap() {
-        assert!(model.insert(kmer.to_vec(), count).is_none());
-    }
-    model
-}
-
 /// What a node makes of the models of the inputs.
-fn evaluate(node: &Node, inputs: &[impl std::borrow::Borrow<Model>]) -> Model {
+fn evaluate(node: &Node, inputs: &[impl std::borrow::Borrow<Table>]) -> Table {
     let (op, rule, operands) = match node {
         Node::Input(index) => return inputs[*index].borrow().clone(),
         Node::Apply(op, rule, operands) => (*op, *rule, operands),
     };
-    let ordered = |model: Model| model.into_iter().collect::<BTreeMap<_, _>>();
-    let mut made = ordered(evaluate(&operands[0], inputs));
+    let mut made = evaluate(&operands[0], inputs);
     for operand in &operands[1..] {
-        made = expected(op, rule, &made, &ordered(evaluate(operand, inputs)));
+        made = expected(op, rule, &made, &evaluate(operand, inputs));
     }
-    made.into_iter().collect()
+    made
 }
 
 /// Every operator, as the merges of each rule agree with a model.
@@ -269,20 +236,20 @@ const EXPRESSIONS: [&str; 6] = [
 ];
 
 /// Databases with these bytes, 'a' and so on, and what each holds.
-fn inputs(databases: &[Vec<u8>]) -> Vec<(Database, Model)> {
-    let opened = databases.iter().map(|bytes| opened(bytes).unwrap());
-    let modelled = opened.map(|database| {
+fn inputs(databases: &[Vec<u8>]) -> Vec<(Database, Table)> {
+    let modelled = |bytes: &Vec<u8>| {
+        let database = opened(bytes).unwrap();
         let model = contents(&database);
         (database, model)
-    });
-    modelled.collect()
+    };
+    databases.iter().map(modelled).collect()
 }
 
 /// An expression on those databases, with the bytes and the summary of the
 /// database that it writes.
-fn written<'a>(
+fn applied<'a>(
     expression: &str,
-    inputs: &'a [(Database, Model)],
+    inputs: &'a [(Database, Table)],
     threads: usize,
 ) -> (SetOperation<'a>, Vec<u8>, Summary) {
     let mut operation = SetOperation::parse(expression).unwrap().threads(threads);
@@ -297,10 +264,10 @@ fn written<'a>(
 
 /// The result of an expression on those databases, which is checked: what it
 /// holds, that it is valid, and that its k-mers are found.
-fn check(expression: &str, inputs: &[(Database, Model)], threads: usize) -> Vec<u8> {
-    let (operation, bytes, summary) = written(expression, inputs, threads);
+fn check(expression: &str, inputs: &[(Database, Table)], threads: usize) -> Vec<u8> {
+    let (operation, bytes, summary) = applied(expression, inputs, threads);
     let models = operation.names().iter();
-    let models: Vec<&Model> =
+    let models: Vec<&Table> =
         models.map(|name| &inputs[(name.as_bytes()[0] - b'a') as usize].1).collect();
     let want = evaluate(&operation.root, &models);
     let result = opened(&bytes).unwrap();
@@ -334,7 +301,7 @@ fn results_agree_with_a_model_for_every_k() {
         let values = inputs(&by_values);
         for expression in EXPRESSIONS {
             let bytes = check(expression, &values, 3);
-            assert_eq!(bytes, written(expression, &values, 1).1, "{expression}");
+            assert_eq!(bytes, applied(expression, &values, 1).1, "{expression}");
         }
         // By minimizers, of which some bins were counted in passes, and
         // the two kinds together.
@@ -365,11 +332,11 @@ fn results_agree_with_a_model_for_every_k() {
 fn inputs_with_more_bins_and_fewer_are_merged() {
     for k in [25, 31, 45] {
         // Enough k-mers for some bins by values, and a few for one.
-        let large = database_of(&sample(1, 120_000), k, StrandMode::Canonical, None);
-        let small = database_of(&sample(2, 6_000), k, StrandMode::Canonical, None);
+        let large = database_of(sample(1, 120_000), k, StrandMode::Canonical, None);
+        let small = database_of(sample(2, 6_000), k, StrandMode::Canonical, None);
         assert!(opened(&large).unwrap().header().bins > 4);
         assert_eq!(opened(&small).unwrap().header().bins, 1);
-        let third = database_of(&sample(3, 60_000), k, StrandMode::Canonical, Some(1 << 30));
+        let third = database_of(sample(3, 60_000), k, StrandMode::Canonical, Some(1 << 30));
         let databases = inputs(&[large, small, third]);
         for expression in ["a + b", "b * a", "a - b", "b ~ a", "(a + c) * b", "c + a"] {
             check(expression, &databases, 4);
@@ -408,7 +375,7 @@ fn inputs_are_limited_and_counts_capped() {
                     let mut bytes = Vec::new();
                     let summary = operation.write_binary(&mut bytes).unwrap();
                     // The model: inputs limited, the result capped and filtered.
-                    let models: Vec<Model> = names
+                    let models: Vec<Table> = names
                         .iter()
                         .map(|name| {
                             let mut model = contents(&databases[index(name)]);
@@ -435,7 +402,7 @@ fn inputs_are_limited_and_counts_capped() {
             }
         }
     }
-    let database = opened(&database_of(&sample(0, 600), 5, StrandMode::Canonical, None)).unwrap();
+    let database = opened(&database_of(sample(0, 600), 5, StrandMode::Canonical, None)).unwrap();
     let operation = SetOperation::parse("a").unwrap().input("a", &database).unwrap();
     let error = operation.input_filter("b", CountFilter::at_least(2)).err().unwrap();
     assert!(error.to_string().contains("no 'b'"));
@@ -443,9 +410,9 @@ fn inputs_are_limited_and_counts_capped() {
 
 #[test]
 fn inputs_must_be_named_and_alike() {
-    let canonical = database_of(&sample(1, 3_000), 21, StrandMode::Canonical, None);
-    let forward = database_of(&sample(1, 3_000), 21, StrandMode::Forward, None);
-    let shorter = database_of(&sample(1, 3_000), 20, StrandMode::Canonical, None);
+    let canonical = database_of(sample(1, 3_000), 21, StrandMode::Canonical, None);
+    let forward = database_of(sample(1, 3_000), 21, StrandMode::Forward, None);
+    let shorter = database_of(sample(1, 3_000), 20, StrandMode::Canonical, None);
     let (a, b, c) = (
         opened(&canonical).unwrap(),
         opened(&forward).unwrap(),
@@ -471,7 +438,7 @@ fn inputs_must_be_named_and_alike() {
 
 #[test]
 fn damaged_inputs_are_found() {
-    let bytes = database_of(&sample(1, 20_000), 21, StrandMode::Canonical, Some(1 << 30));
+    let bytes = database_of(sample(1, 20_000), 21, StrandMode::Canonical, Some(1 << 30));
     let database = opened(&bytes).unwrap();
     let (at, length) = (1..database.header().bins)
         .filter_map(|bin| database.group(bin, 0))
