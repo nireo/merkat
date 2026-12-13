@@ -364,13 +364,15 @@ def main():
         tools = {"merkat": lambda count: merkat_command(default, [reads], count),
                  "kmc": kmc and (lambda count: kmc_command(kmc, [reads], count)),
                  "mkc": mkc and (lambda count: mkc_command(mkc, [reads], count))}
-        for tool, command in tools.items():
-            if not command:
-                continue
-            results = run([(f"{tool} t{count}", command(count), {}) for count in counts],
-                          max(1, args.rounds - 2))
-            save(f"threads-{tool}", results)
-            print_table(f"thread scaling, {tool}", results)
+        # All in one, so that whatever slows the machine down does so for all tools.
+        cases = [(f"{tool} t{count}", command(count), {})
+                 for count in counts for tool, command in tools.items() if command]
+        results = run(cases, max(1, args.rounds - 2))
+        for tool in tools:
+            runs = {label: found for label, found in results.items() if label.startswith(tool)}
+            if runs:
+                save(f"threads-{tool}", runs)
+                print_table(f"thread scaling, {tool}", runs)
 
     if "kmc" in args.experiments and kmc:
         if memory_gib < 24:
