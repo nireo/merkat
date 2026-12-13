@@ -17,7 +17,7 @@ Priorities: **P1** needed to replace KMC, **P2** expected, **P3** goes beyond it
 | 7 | Packages and binaries | P1 | yes | build from source |
 | 8 | Python and R up to date | P1 | Python, compiled by hand | **done** |
 | 9 | Read filtering | P2 | yes | **done** |
-| 10 | BAM input | P2 | yes | no |
+| 10 | BAM input | P2 | yes | **done** |
 | 11 | Command-line gaps | P2 | yes | **done** but bzip2 and zstd |
 | 12 | Counts along reads | P3 | API only, in memory | **done** |
 | 13 | Count matrix over samples | P3 | no; MKMC, a tool of its own | **done** |
@@ -206,7 +206,7 @@ Breaking it again is fine: older versions are no longer read either.
   not; gzip in and out. 10 million reads of 100 bases against a 1.7 GB database
   of 31-mers, on 10 cores: 6.4 s and 2.3 GB (KMC 20.5 s and 4.7 GB); trimmed
   6.4 s (KMC 23.8), masked 6.4 s (KMC 23.7); from gzip into gzip 9.2 s.
-- **Left:** BAM (10).
+- **Left:** writing BAM; reads of BAM files are written as FASTQ.
 
 ### 10. BAM input
 
@@ -215,6 +215,15 @@ Breaking it again is fine: older versions are no longer read either.
   gzip members, which merkat reads already; what is missing is the record parser.
 - **Better:** long reads that work; a stated rule for secondary and supplementary
   alignments, so that no base is counted twice; BAM for filtering (KMC #66).
+- **Done:** every command that reads FASTQ reads BAM, also from a pipe. Secondary
+  and supplementary alignments are left out, and reads of the reverse strand are
+  turned back: what `merkat filter` writes of a BAM file is, byte for byte, what
+  `samtools fastq` does. Its blocks are decompressed on several threads, two at
+  once by each (`src/bgzf.rs`), which FASTQ compressed by `bgzip` gains from too.
+  Counting 10 million reads of 150 bases into a database takes 2.2 s and KMC
+  7.7 s (docs/benchmarks.md).
+- **Left:** CRAM; a warning if a BAM file lacks the block that ends it, and so may
+  have been cut short between two records.
 
 ### 11. Command-line gaps
 
@@ -301,4 +310,5 @@ docs/benchmarks.md).
 7. Packages (7), so that nothing needs compiling.
 8. Read filtering (9), `merkat profile` (12) and the other command-line gaps
    (11): done, but bzip2 and zstd input.
-9. BAM (10), adding to a database (14), transforms (2).
+9. BAM (10): done.
+10. Adding to a database (14), transforms (2).

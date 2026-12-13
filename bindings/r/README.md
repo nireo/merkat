@@ -16,7 +16,7 @@ R CMD INSTALL bindings/r
 ```r
 library(merkat)
 
-# Count directly from FASTA/FASTQ files (plain or gzipped), on every core
+# Count directly from FASTA/FASTQ (plain or gzipped) or BAM files, on every core
 counts <- merkat_count_files(c("R1.fastq.gz", "R2.fastq.gz"), k = 31)
 print(counts)
 length(counts)

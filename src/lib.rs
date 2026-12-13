@@ -5,6 +5,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+mod bam;
+mod bgzf;
 mod block;
 mod convert;
 pub mod database;
@@ -574,7 +576,7 @@ impl Counter {
         self.len() == 0
     }
 
-    /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
+    /// Stream FASTA, FASTQ or BAM records from `reader`, auto-detecting gzip
     /// compression from content, and add their k-mers to this counter.
     pub fn add_reader(&mut self, reader: impl Read + Send + 'static) -> io::Result<InputStats> {
         let mut stream = input::Stream::serial(self);
@@ -582,7 +584,7 @@ impl Counter {
         stream.finish()
     }
 
-    /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
+    /// Stream FASTA, FASTQ or BAM records from the file at `path`, detecting
     /// gzip compression from content, and add their k-mers to this counter.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> io::Result<InputStats> {
         let mut stream = input::Stream::serial(self);
@@ -590,7 +592,7 @@ impl Counter {
         stream.finish()
     }
 
-    /// Stream FASTA or FASTQ records from each file in `paths` in order,
+    /// Stream FASTA, FASTQ or BAM records from each file in `paths` in order,
     /// auto-detecting gzip compression from content, and add their k-mers to
     /// this counter.
     pub fn add_files<P: AsRef<Path>>(

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::invalid;
 use crate::files::about;
-use crate::input::{Newlines, valid_quality, valid_sequence, without_cr};
+use crate::input::{NO_HEADER, Newlines, valid_quality, valid_sequence, without_cr};
 
 /// Bytes read at a time, at least.
 const READ: usize = 64 << 10;
@@ -169,7 +169,7 @@ impl Reader {
                     b'>' => Format::Fasta,
                     b'@' => Format::Fastq,
                     _ => {
-                        return Err(invalid("line 1: expected a FASTA '>' or FASTQ '@' header"));
+                        return Err(invalid(NO_HEADER));
                     }
                 });
             }

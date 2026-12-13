@@ -1,5 +1,11 @@
-//! Streaming FASTA/FASTQ input with automatic gzip detection and concurrent
+//! Streaming FASTA/FASTQ/BAM input with automatic gzip detection and concurrent
 //! decompression.
+//!
+//! What a file is, its first bytes say: gzip or not, and FASTA, FASTQ or BAM
+//! (see [`crate::bam`]) once it is decompressed. Members of BGZF, as BAM files
+//! and `bgzip` have them, are decompressed on several threads also from a pipe
+//! (see [`crate::bgzf`]); another gzip file if it is one that is large enough
+//! (see [`crate::pargz`]), and otherwise on one thread.
 //!
 //! Headers, sequence lines, and quality lines are consumed in buffer-sized
 //! fragments, never accumulated as whole records. The parser accepts LF or
@@ -15,7 +21,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(unix, windows))]
 use crate::pargz;
-use crate::{Counter, ParallelInput, gzip, invalid, refused};
+use crate::{Counter, ParallelInput, bam, bgzf, gzip, invalid, refused};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 /// Input read buffer. Larger reads mean fewer syscalls and fewer FASTQ
@@ -128,7 +134,7 @@ struct SmallFiles {
     chunk: Vec<u8>,
 }
 
-/// Streams one or more FASTA/FASTQ readers or files into a serial [`Counter`]
+/// Streams one or more FASTA/FASTQ/BAM readers or files into a serial [`Counter`]
 /// or a [`ParallelInput`] producer, with optional periodic progress callbacks.
 pub struct Stream<'a, 'p> {
     counter: CountSink<'a>,
@@ -197,14 +203,14 @@ impl<'a, 'p> Stream<'a, 'p> {
         self
     }
 
-    /// Read FASTA or FASTQ input from `reader`, auto-detecting gzip from the
-    /// content rather than a file extension.
+    /// Read FASTA, FASTQ or BAM input from `reader`, auto-detecting it and
+    /// gzip from the content rather than a file extension.
     pub fn add_reader<R: Read + Send + 'static>(&mut self, reader: R) -> io::Result<()> {
         count_reader(reader, self)
     }
 
-    /// Open `path` and read FASTA or FASTQ input from it, auto-detecting gzip
-    /// from content. Errors are prefixed with `path`.
+    /// Open `path` and read FASTA, FASTQ or BAM input from it, auto-detecting
+    /// it and gzip from content. Errors are prefixed with `path`.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         File::open(path)
@@ -293,7 +299,7 @@ fn concurrent_file(path: &Path) -> bool {
     !descriptor_alias(&resolved) && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Count FASTA/FASTQ files into parallel producers created by `input`, using
+/// Count FASTA/FASTQ/BAM files into parallel producers created by `input`, using
 /// up to `readers` concurrent file-reading threads when every path is a regular
 /// file.
 ///
@@ -379,7 +385,8 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
 }
 
 /// The decoded bytes of a large gzip file, decompressed on `decoders` threads,
-/// or else the file, at its start.
+/// or else the file, at its start: also if it is BGZF, which is decompressed on
+/// as many threads without knowing that it is a file.
 #[cfg(any(unix, windows))]
 fn decode_in_parallel(
     file: File,
@@ -390,11 +397,12 @@ fn decode_in_parallel(
     // the threads do not.
     if decoders > 1 && concurrent_file(path) {
         let metadata = file.metadata()?;
-        let mut magic = [0; 2];
+        let mut start = [0; bgzf::HEADER];
         if metadata.is_file()
             && metadata.len() >= pargz::MIN_FILE
-            && pargz::read_at(&file, &mut magic, 0)? == 2
-            && magic == GZIP
+            && pargz::read_full_at(&file, &mut start, 0)? == start.len()
+            && start.starts_with(&GZIP)
+            && bgzf::member_length(&start).is_none()
         {
             let decoder = pargz::ParallelDecoder::new(file, metadata.len(), decoders)?;
             return Ok(Ok(Decoded::new(decoder)));
@@ -449,27 +457,55 @@ fn count_small_file(file: &mut File, counting: &mut Stream<'_, '_>) -> io::Resul
 /// How gzip files start.
 const GZIP: [u8; 2] = [0x1f, 0x8b];
 
-/// Whether a stream is gzip, and the stream. Its bytes say that rather than
+/// How a stream is compressed.
+enum Compression {
+    None,
+    Gzip,
+    Bgzf,
+}
+
+/// How a stream is compressed, and the stream. Its bytes say that rather than
 /// the extension of a name, including for stdin.
-fn sniff_gzip<R: Read + Send + 'static>(
+fn sniff<R: Read + Send + 'static>(
     mut reader: R,
-) -> io::Result<(bool, impl Read + Send + 'static)> {
+) -> io::Result<(Compression, impl Read + Send + 'static)> {
     // Not through a second buffer, which would copy all input twice.
-    let mut magic = Vec::with_capacity(GZIP.len());
-    reader.by_ref().take(GZIP.len() as u64).read_to_end(&mut magic)?;
-    Ok((magic == GZIP, io::Cursor::new(magic).chain(reader)))
+    let mut start = Vec::with_capacity(bgzf::HEADER);
+    reader.by_ref().take(GZIP.len() as u64).read_to_end(&mut start)?;
+    let mut compression = Compression::None;
+    if start == GZIP {
+        // All of gzip is longer than this.
+        let more = (bgzf::HEADER - GZIP.len()) as u64;
+        reader.by_ref().take(more).read_to_end(&mut start)?;
+        compression = match bgzf::member_length(&start) {
+            Some(_) => Compression::Bgzf,
+            None => Compression::Gzip,
+        };
+    }
+    Ok((compression, io::Cursor::new(start).chain(reader)))
 }
 
 fn count_reader<R: Read + Send + 'static>(
     reader: R,
     counting: &mut Stream<'_, '_>,
 ) -> io::Result<()> {
-    let (gzip, reader) = sniff_gzip(reader)?;
-    if gzip {
-        count(decode_on_a_thread(reader)?, counting)
-    } else {
-        count(BufReader::with_capacity(READ_BUFFER_SIZE, reader), counting)
+    let (compression, reader) = sniff(reader)?;
+    match compression {
+        Compression::Bgzf => count(decode_bgzf(reader, counting.decoders)?, counting),
+        Compression::Gzip => count(decode_on_a_thread(reader)?, counting),
+        Compression::None => {
+            count(BufReader::with_capacity(READ_BUFFER_SIZE, reader), counting)
+        }
     }
+}
+
+/// Decompress BGZF on `decoders` threads while its output is consumed.
+fn decode_bgzf<R: Read + Send + 'static>(
+    reader: R,
+    decoders: usize,
+) -> io::Result<Decoded<Members>> {
+    let decoder = bgzf::BgzfDecoder::new(reader, decoders)?;
+    Ok(Decoded::new(Members::Bgzf(decoder)))
 }
 
 /// Decompress `reader` on a thread of its own while its output is consumed.
@@ -527,12 +563,21 @@ fn decode_chunks<R: Read>(
     }
 }
 
-/// The decoded bytes of a FASTA or FASTQ file, or of stdin if `path` is '-',
-/// gzip or not as its first bytes say. A large gzip file is decompressed on up
-/// to `decoders` threads, and a stream on a thread of its own.
+/// The text of a FASTA or FASTQ file, or of stdin if `path` is '-', or that of
+/// a BAM file as FASTQ; gzip or not, all as its first bytes say. BGZF and large
+/// gzip files are decompressed on up to `decoders` threads, and other streams
+/// on a thread of their own.
 pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Send>> {
+    let mut decoded = decompressed(path, decoders)?;
+    Ok(match decoded.fill_buf()?.first() == Some(&bam::MAGIC[0]) {
+        true => Box::new(bam::Fastq::new(decoded)?),
+        false => decoded,
+    })
+}
+
+fn decompressed(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Send>> {
     if path.as_os_str() == "-" {
-        return decoded_stream(io::stdin());
+        return decompressed_stream(io::stdin(), decoders);
     }
     let file = File::open(path)?;
     #[cfg(any(unix, windows))]
@@ -540,17 +585,18 @@ pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRea
         Ok(decoded) => return Ok(Box::new(decoded)),
         Err(file) => file,
     };
-    #[cfg(not(any(unix, windows)))]
-    let _ = decoders;
-    decoded_stream(file)
+    decompressed_stream(file, decoders)
 }
 
-/// The decoded bytes of a stream, as [`decoded`] has them.
-fn decoded_stream<R: Read + Send + 'static>(reader: R) -> io::Result<Box<dyn BufRead + Send>> {
-    let (gzip, reader) = sniff_gzip(reader)?;
-    Ok(match gzip {
-        true => Box::new(decode_on_a_thread(reader)?),
-        false => Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)),
+fn decompressed_stream<R: Read + Send + 'static>(
+    reader: R,
+    decoders: usize,
+) -> io::Result<Box<dyn BufRead + Send>> {
+    let (compression, reader) = sniff(reader)?;
+    Ok(match compression {
+        Compression::Bgzf => Box::new(decode_bgzf(reader, decoders)?),
+        Compression::Gzip => Box::new(decode_on_a_thread(reader)?),
+        Compression::None => Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)),
     })
 }
 
@@ -605,6 +651,28 @@ impl DecodedSource for pargz::ParallelDecoder {
     fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
         self.recycle(used);
         self.next_part()
+    }
+}
+
+/// Decompresses BGZF, and what follows it if that is something else.
+enum Members {
+    Bgzf(bgzf::BgzfDecoder),
+    Rest(DecodingThread),
+}
+
+impl DecodedSource for Members {
+    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        if let Self::Bgzf(decoder) = self {
+            decoder.recycle(used);
+            match decoder.next_part()? {
+                bgzf::Part::Bytes(bytes, length) => return Ok((bytes, 0..length)),
+                bgzf::Part::End => return Ok((Vec::new(), 0..0)),
+                bgzf::Part::Rest(rest) => *self = Self::Rest(decode_on_a_thread(rest)?.source),
+            }
+            return self.next(Vec::new());
+        }
+        let Self::Rest(decoding) = self else { unreachable!("it is the other") };
+        decoding.next(used)
     }
 }
 
@@ -957,13 +1025,20 @@ fn split_fastq_record<'a>(
     })
 }
 
+/// What is wrong with a file that is none of those that are read.
+pub(crate) const NO_HEADER: &str = "line 1: expected a FASTA '>' or FASTQ '@' header, or BAM";
+
 fn count<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()> {
     let mut lines = Lines { reader, number: 0 };
     let result = match lines.peek()? {
         None => Ok(()),
         Some(b'>') => fasta(&mut lines, counting),
         Some(b'@') => fastq(&mut lines, counting),
-        _ => Err(invalid("line 1: expected a FASTA '>' or FASTQ '@' header")),
+        Some(b'B') => bam::Reads::new(lines.reader)?.bases(|bases| {
+            counting.start_record()?;
+            counting.sequence(bases)
+        }),
+        _ => Err(invalid(NO_HEADER)),
     };
     result?;
     counting.flush()

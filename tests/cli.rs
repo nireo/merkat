@@ -801,3 +801,39 @@ fn errors_are_reported_while_stdin_stays_open() {
         assert!(!status.success() && stderr.contains(message), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn bam_files_are_read_as_the_reads_that_were_sequenced() {
+    // A header without references, and reads of ACCGTTN: as it is, aligned to the
+    // reverse strand, and in a secondary alignment.
+    let mut bam = b"BAM\x01\0\0\0\0\0\0\0\0".to_vec();
+    for (name, flags, bases, quality) in [
+        (b'x', 0x41_u16, [0x12, 0x24, 0x88, 0xf0], [0, 1, 2, 3, 4, 5, 6]),
+        (b'y', 0x10, [0xf1, 0x12, 0x44, 0x80], [6, 5, 4, 3, 2, 1, 0]),
+        (b'z', 0x100, [0x11, 0x11, 0x11, 0x10], [9; 7]),
+    ] {
+        let mut record = vec![0; 8];
+        record.extend([2, 0, 0, 0, 0, 0]);
+        record.extend(flags.to_le_bytes());
+        record.extend(7_u32.to_le_bytes());
+        record.extend([0; 12]);
+        record.extend([name, 0]);
+        record.extend(bases);
+        record.extend(quality);
+        bam.extend((record.len() as u32).to_le_bytes());
+        bam.extend(record);
+    }
+    let expected: Table = [("ACC", 2), ("CCG", 2), ("CGT", 2), ("GTT", 2)]
+        .map(|(kmer, count)| (kmer.into(), count))
+        .into();
+    let count = ["count", "-k", "3", "--forward"];
+    assert_eq!(table(&ok(&count, &bam)), expected);
+    assert_eq!(table(&ok(&count, &gzip(&bam))), expected);
+    let temp = TempDir::new();
+    let database = temp.path("reads.merkat");
+    ok(&[&count[..], &["--format", "binary", "-o", &database]].concat(), &bam);
+    let reads = ok(&["filter", &database], &bam);
+    assert_eq!(reads, b"@x/1\nACCGTTN\n+\n!\"#$%&'\n@y\nACCGTTN\n+\n!\"#$%&'\n");
+    let error = fails(&count, &bam[..bam.len() - 1]);
+    assert!(error.contains("BAM record 3: unexpected end of the file"), "{error}");
+}

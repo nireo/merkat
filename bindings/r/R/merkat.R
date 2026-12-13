@@ -108,7 +108,7 @@ merkat_add_records <- function(counter, records) {
   invisible(counter)
 }
 
-#' Stream FASTA/FASTQ files (plain or gzipped) into a counter
+#' Stream FASTA/FASTQ (plain or gzipped) or BAM files into a counter
 #' @export
 merkat_add_files <- function(counter, paths) {
   paths <- path.expand(.check_character_vec(paths, "paths"))
@@ -122,7 +122,7 @@ merkat_merge <- function(target, source) {
   invisible(target)
 }
 
-#' Count k-mers directly from FASTA/FASTQ files (plain or gzipped)
+#' Count k-mers directly from FASTA/FASTQ (plain or gzipped) or BAM files
 #' @export
 merkat_count_files <- function(
   paths,
@@ -607,8 +607,8 @@ merkat_convert <- function(input, output, to = NULL, threads = NULL, memory = NU
 
 #' Write the counts of the k-mers of every read of files
 #'
-#' A line for every read of the FASTA or FASTQ files `inputs`, gzip or not, as
-#' `merkat profile` writes: its name, and then the count in `database` (a
+#' A line for every read of the FASTA, FASTQ or BAM files `inputs`, gzip or not,
+#' as `merkat profile` writes: its name, and then the count in `database` (a
 #' merkat_database, or the path of one) of each of its k-mers from the first
 #' on, separated by tabs. `output` is compressed if its name ends in `.gz`.
 #' Returns what was read, as `c(reads = , bases = , kmers = , found = , ...)`.
@@ -636,7 +636,7 @@ merkat_profile <- function(database, inputs, output, threads = NULL, memory = NU
 #' With `paired_output`, `inputs` are pairs of files, the first reads and the
 #' second, one after the other; the first reads go to `output` and the second
 #' to `paired_output`, and the two reads of a pair are kept or left out
-#' together. Outputs are compressed if their names end in `.gz`. Returns what
+#' together. Reads of BAM files are written as FASTQ. Outputs are compressed if their names end in `.gz`. Returns what
 #' was read and written, as `c(reads = , bases = , kmers = , found = , written
 #' = , written_bases = , masked = )`.
 #' @export

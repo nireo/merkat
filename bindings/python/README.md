@@ -8,7 +8,7 @@ k-mer counter written in Rust.
 ```python
 import merkat
 
-# Count directly from FASTA/FASTQ files (plain or gzipped), on every core
+# Count directly from FASTA/FASTQ (plain or gzipped) or BAM files, on every core
 counts = merkat.count_files(["R1.fastq.gz", "R2.fastq.gz"], k=31)
 
 # Fast lookups directly in Rust memory (no Python dict needed)

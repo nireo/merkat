@@ -370,7 +370,7 @@ impl<B: Backend> Drop for Workers<B> {
 /// The methods of a counter with an `input` of producers that read files.
 macro_rules! add_files {
     () => {
-        /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
+        /// Stream FASTA, FASTQ or BAM records from `reader`, auto-detecting gzip
         /// compression from content, and submit them to this counter's workers.
         pub fn add_reader(
             &self,
@@ -381,7 +381,7 @@ macro_rules! add_files {
             stream.finish()
         }
 
-        /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
+        /// Stream FASTA, FASTQ or BAM records from the file at `path`, detecting
         /// gzip compression from content, and submit them to this counter's
         /// workers.
         pub fn add_file(
@@ -393,7 +393,7 @@ macro_rules! add_files {
             stream.finish()
         }
 
-        /// Stream FASTA or FASTQ records from `paths` using up to `readers`
+        /// Stream FASTA, FASTQ or BAM records from `paths` using up to `readers`
         /// concurrent file-reading threads (when all paths are regular files),
         /// auto-detecting gzip compression from content.
         pub fn add_files<P: AsRef<std::path::Path> + Sync>(

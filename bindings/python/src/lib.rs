@@ -372,7 +372,7 @@ impl<'a, 'py> FromPyObject<'a, 'py> for GetDefault {
     }
 }
 
-/// Record and base counts reported after reading FASTA/FASTQ files.
+/// Record and base counts reported after reading FASTA/FASTQ/BAM files.
 #[pyclass(name = "InputStats", module = "merkat", frozen, eq, hash, get_all)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PyInputStats {
@@ -934,12 +934,12 @@ impl PyCounter {
         })
     }
 
-    /// Stream FASTA/FASTQ records (plain or gzipped) from `path` into this counter.
+    /// Stream FASTA/FASTQ (plain or gzipped) or BAM records from `path` into this counter.
     fn add_file(&mut self, py: Python<'_>, path: PathBuf) -> PyResult<PyInputStats> {
         self.stream_files(py, &[path])
     }
 
-    /// Stream FASTA/FASTQ records (plain or gzipped) from `paths` into this counter.
+    /// Stream FASTA/FASTQ (plain or gzipped) or BAM records from `paths` into this counter.
     fn add_files(&mut self, py: Python<'_>, paths: &Bound<'_, PyAny>) -> PyResult<PyInputStats> {
         self.stream_files(py, &extract_paths(paths)?)
     }
@@ -1214,7 +1214,8 @@ impl PyCounter {
     }
 }
 
-/// Count k-mers directly from one or more FASTA/FASTQ files (plain or gzipped).
+/// Count k-mers directly from one or more FASTA/FASTQ (plain or gzipped) or BAM
+/// files.
 #[pyfunction]
 #[pyo3(signature = (paths, k, *, canonical = true, threads = None, readers = 2, capacity = 0))]
 fn count_files(
@@ -1287,7 +1288,7 @@ fn count_to_disk(
     finish_with_signal(result, interrupted)
 }
 
-/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
+/// Count k-mers from FASTA/FASTQ/BAM files within a memory budget (`k <= 256`) and
 /// write them straight to `output` as `format` says: a merkat database
 /// (`"binary"`), text (`"tsv"`), a KMC database (`"kmc"`, two files named by
 /// `output`) or a KFF file (`"kff"`). Returns the number of k-mers written.
@@ -1374,7 +1375,7 @@ fn convert(
     Ok(converted.map_err(map_io_error)?.entries)
 }
 
-/// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
+/// Count k-mers from FASTA/FASTQ/BAM files within a memory budget (`k <= 256`) and
 /// return only their count spectrum, as sorted `(count, frequency)` pairs.
 #[pyfunction]
 #[pyo3(signature = (paths, k, *, memory = None, canonical = true, threads = None, readers = 2, temp_dir = None))]
@@ -1604,7 +1605,7 @@ fn extract_pairs(inputs: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Write a line for every read of the FASTA or FASTQ files `inputs`, gzip or
+/// Write a line for every read of the FASTA, FASTQ or BAM files `inputs`, gzip or
 /// not, as `merkat profile` does: its name, and the count in `database` of
 /// each of its k-mers from the first on, separated by tabs. `output` is
 /// compressed if its name ends in '.gz'. `database` is a `Database` or a
@@ -1634,8 +1635,8 @@ fn profile(
     Ok(summary.map_err(map_io_error)?.into())
 }
 
-/// Write the reads of the FASTA or FASTQ files `inputs` that their k-mers say
-/// to keep, as `merkat filter` does. A k-mer is found if its count in
+/// Write the reads of the FASTA, FASTQ or BAM files `inputs` that their k-mers
+/// say to keep, as `merkat filter` does (those of BAM files as FASTQ). A k-mer is found if its count in
 /// `database` (a `Database` or a path) is from `min_count` to `max_count`.
 /// Reads are kept if from `min_kmers` to `max_kmers` of their k-mers are
 /// found, each a number (int) or a share of them (float, such as 0.5); or,

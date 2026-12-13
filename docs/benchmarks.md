@@ -40,6 +40,20 @@ Wall time:
 | Same reads, gzipped | 1 | **0.27 s** | 2.38 s | 4.88 s | 6.64 s |
 |  | 8 | **0.09 s** | 0.81 s | 1.94 s | 2.42 s |
 
+## BAM
+
+The first 10 million reads of NA12878 (1.5 Gbp, 852 million distinct 31-mers) in
+an unaligned BAM file of 770 MB that `samtools import` made, counted into a
+database on 10 threads, median of 3 runs. The counts are the same.
+
+| | Wall time | CPU time | Peak memory |
+|---|---:|---:|---:|
+| merkat | **2.2 s** | 18 s | 2.1 GiB |
+| KMC, `-fbam` | 7.7 s | 52 s | 8.5 GiB |
+
+To a histogram, merkat takes 1.7 s, 1.8 s from the same reads as FASTQ compressed
+by `bgzip`, and 1.4 s from uncompressed FASTQ.
+
 ## Looking k-mers up
 
 In a database of 263 million 31-mers (C. elegans), half of them present. KMC

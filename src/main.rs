@@ -24,7 +24,7 @@ const BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Exact DNA k-mer counting with streaming FASTA/FASTQ input"
+    about = "Exact DNA k-mer counting with streaming FASTA/FASTQ/BAM input"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,7 +33,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Count k-mers of FASTA or FASTQ files
+    /// Count k-mers of FASTA, FASTQ or BAM files
     Count(CountArgs),
     /// Write a merkat database as TSV; errors may leave partial output
     Dump(DumpArgs),
@@ -177,8 +177,10 @@ struct CountArgs {
     /// Report periodic progress and a final summary on stderr
     #[arg(long)]
     progress: bool,
-    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
-    /// '@FILE' the files that FILE lists, one per line
+    /// FASTA/FASTQ files, optionally gzip-compressed, or BAM files; '-' means
+    /// stdin, and '@FILE' the files that FILE lists, one per line. Of BAM files,
+    /// secondary and supplementary alignments are left out, so that every read
+    /// is counted once
     #[arg(value_name = "INPUT", default_value = "-")]
     inputs: Vec<PathBuf>,
 }
@@ -446,8 +448,8 @@ other bases than A, C, G and T have a count of 0.")]
 struct ProfileArgs {
     /// Database file
     database: PathBuf,
-    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
-    /// '@FILE' the files that FILE lists, one per line
+    /// FASTA/FASTQ files, optionally gzip-compressed, or BAM files; '-' means
+    /// stdin, and '@FILE' the files that FILE lists, one per line
     #[arg(value_name = "INPUT", default_value = "-")]
     inputs: Vec<PathBuf>,
     /// Output file; '-' means stdout. It is compressed with gzip if its name
@@ -468,13 +470,14 @@ A k-mer is found if its count in the database is from --min-count to
 --max-count. Reads are kept, without --trim or --mask, if from --min-kmers to
 --max-kmers of their k-mers are found; the two reads of a pair count as one, and
 are kept or left out together. Reads are written in their format, as they were
-read if they are kept whole.")]
+read if they are kept whole. Those of BAM files are written as FASTQ, each once
+and as it was sequenced, like 'samtools fastq' does.")]
 struct ReadFilterArgs {
     /// Database file
     database: PathBuf,
-    /// FASTA/FASTQ files, optionally gzip-compressed; '-' means stdin, and
-    /// '@FILE' the files that FILE lists, one per line. With --paired-output,
-    /// pairs of files, the first reads and the second
+    /// FASTA/FASTQ files, optionally gzip-compressed, or BAM files; '-' means
+    /// stdin, and '@FILE' the files that FILE lists, one per line. With
+    /// --paired-output, pairs of files, the first reads and the second
     #[arg(value_name = "INPUT", default_value = "-")]
     inputs: Vec<PathBuf>,
     /// Output file of the reads, or of the first reads of pairs; '-' means

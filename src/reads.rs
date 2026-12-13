@@ -211,8 +211,8 @@ impl<'a> Profile<'a> {
 
     options!();
 
-    /// Write a line for every read of the FASTA or FASTQ files `inputs` ('-'
-    /// is stdin), gzip or not, in order: its name, the first word of its
+    /// Write a line for every read of the FASTA, FASTQ or BAM files `inputs`
+    /// ('-' is stdin), gzip or not, in order: its name, the first word of its
     /// header, and then the count of each of its k-mers from the first on,
     /// all separated by tabs. A k-mer with other bases than A, C, G and T has
     /// a count of 0.
@@ -282,8 +282,9 @@ impl<'a> Filter<'a> {
         self
     }
 
-    /// Write the reads of the FASTA or FASTQ files `inputs` ('-' is stdin),
-    /// gzip or not, that the action keeps, in order and in their format. Reads
+    /// Write the reads of the FASTA, FASTQ or BAM files `inputs` ('-' is stdin),
+    /// gzip or not, that the action keeps, in order and in their format, or
+    /// those of BAM files as FASTQ, as `samtools fastq` writes them. Reads
     /// that are kept as they are are written as they were read; others with
     /// the first line of their header, their sequence on one line, and for
     /// FASTQ a line of only '+'.
