@@ -181,6 +181,34 @@ impl<T> Buckets<T> {
         Self::zeroed_with(len, true)
     }
 
+    /// Let go of the buckets from `len` on, and of their memory if it was
+    /// mapped and what is left is enough to be: else all of it is kept until
+    /// the rest is let go of.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        #[cfg(unix)]
+        if len < self.len && Self::mapped(len) {
+            // SAFETY: sysconf has no preconditions.
+            let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+                .ok()
+                .filter(|page| page.is_power_of_two())
+                .unwrap_or(16 << 10);
+            let bytes = |len: usize| (len * std::mem::size_of::<T>()).next_multiple_of(page);
+            let (kept, mapped) = (bytes(len), bytes(self.len));
+            if kept < mapped {
+                // SAFETY: whole pages of the mapping made in `zeroed`, after
+                // those of the buckets that are kept, which nothing refers
+                // to: `drop` unmaps the pages before them and no more.
+                unsafe {
+                    let rest = self.pointer.as_ptr().cast::<u8>().add(kept);
+                    libc::munmap(rest.cast(), mapped - kept);
+                }
+            }
+            self.len = len;
+        }
+        #[cfg(not(unix))]
+        let _ = len;
+    }
+
     fn zeroed_with(len: usize, huge: bool) -> Result<Self, Error> {
         if len == 0 {
             return Ok(Self::new());
@@ -1604,6 +1632,28 @@ mod tests {
             assert_eq!(counts.len(), expected.len());
             let actual: HashMap<_, _> = counts.entries().collect();
             assert_eq!(actual, expected, "k={k}");
+        }
+    }
+
+    #[test]
+    fn truncated_buckets_keep_what_is_before_the_cut() {
+        // Mapped, with whole pages after the cut and without; and too few
+        // buckets to be mapped, before or after, which stay as they are.
+        for (len, cuts) in [(1 << 20, &[900_000, 899_999, 70_000, 4096, 5000][..]), (100, &[50, 0])] {
+            let mut buckets = Buckets::<u64>::zeroed(len).unwrap();
+            for (index, bucket) in buckets.iter_mut().enumerate() {
+                *bucket = index as u64;
+            }
+            for &cut in cuts {
+                let before = buckets.len();
+                buckets.truncate(cut);
+                assert!(buckets.len() == cut.min(before) || buckets.len() == before);
+                assert!(buckets.iter().enumerate().all(|(index, &bucket)| bucket == index as u64));
+                // What is left can be written, up to its end.
+                let last = buckets.len() - 1;
+                buckets[last] = last as u64;
+            }
+            assert!(buckets.len() < len || len == 100);
         }
     }
 

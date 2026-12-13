@@ -59,7 +59,7 @@ const AHEAD: usize = 16;
 const MINIMIZER_BITS: u64 = 4;
 /// K-mers of the panel for every group of minimizers, at least. Tests have
 /// few k-mers, and groups of many.
-const GROUP_KMERS: u64 = if cfg!(test) { 32 } else { 4 };
+const GROUP_KMERS: u64 = if cfg!(test) { 32 } else { 16 };
 /// A group of this many k-mers or more is not kept together: its k-mers are
 /// looked up in tables. Tests have groups of both kinds.
 const LARGE_GROUP: u32 = if cfg!(test) { 48 } else { 1024 };
@@ -72,6 +72,9 @@ const IN_TABLES: u32 = 1 << 31;
 const RUNS: usize = 512;
 /// K-mers of a table that wait to be added to those of the others.
 const ROUTED: usize = 256;
+/// Parts that the k-mers are added to tables in at the end, each let go of
+/// once it has been.
+const ROUTED_PARTS: usize = 16;
 
 /// A hash spread over 32 bits. The hash of a minimizer is small, as the
 /// least of some: its low bits say the most.
@@ -725,43 +728,27 @@ impl Panel {
     }
 
     /// Add the k-mers that were seen to `routes`, with their counts, and
-    /// return those that were not if they are wanted.
-    fn route(&self, routes: &Routes, threads: usize, unseen: bool) -> Result<Vec<u64>, Error> {
-        let layout = self.tables.layout();
-        let wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
-        let count = |at: u32| {
-            let count = u64::from(self.counts[at as usize].load(Ordering::Relaxed));
-            match wrapped.get(&at) {
+    /// return those that were not if they are wanted. The k-mers and their
+    /// counts are let go of as they are added, so that the routes take their
+    /// place rather than adding to them.
+    fn route(&mut self, routes: &Routes, threads: usize, unseen: bool) -> Result<Vec<u64>, Error> {
+        let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
+        let wrapped = self.wrapped.get_mut().map_err(|_| Error::WorkerFailed)?;
+        let wrapped = std::mem::take(wrapped);
+        let count = |counts: &[AtomicU16], at: usize| {
+            let count = u64::from(counts[at].load(Ordering::Relaxed));
+            match wrapped.get(&(at as u32)) {
                 Some(&times) if !wrapped.is_empty() => count + (times << 16),
                 _ => count,
             }
         };
-        // The k-mers that are together, some of them to each thread.
-        let together = self.kmers.len().saturating_sub(WINDOW);
-        let each = together.div_ceil(threads.max(1) * 4).max(1 << 12);
-        let shares: Vec<Range<usize>> = (0..together)
-            .step_by(each)
-            .map(|start| start..(start + each).min(together))
-            .collect();
-        let mut missed = on_threads(threads, shares, |_, share| {
-            let mut routed = routes.routed();
-            let mut missed = Vec::new();
-            for at in share {
-                let mixed = self.kmers[at].load(Ordering::Relaxed);
-                match count(at as u32) {
-                    0 if unseen => missed.push(mixed),
-                    0 => {}
-                    count => routed.push(mixed, count)?,
-                }
-            }
-            routed.finish()?;
-            Ok(missed)
-        });
+        // The k-mers of the tables, whose counts are the last.
         let tables: Vec<&CompactTable> = self.tables.tables().iter().collect();
-        missed.extend(on_threads(threads, tables, |index, table| {
+        let (first, counts) = (&self.first, &self.counts);
+        let mut missed = on_threads(threads, tables, |index, table| {
             let (mut remainders, mut seen, mut missed) = (Vec::new(), Vec::new(), Vec::new());
             for (slot, remainder) in table.remainders() {
-                match count(self.first[index] + slot as u32) {
+                match count(counts, first[index] as usize + slot) {
                     0 if unseen => missed.push(((index as u64) << layout.remainder_bits) | remainder),
                     0 => {}
                     count => {
@@ -772,7 +759,38 @@ impl Panel {
             }
             routes.extend(index, &remainders, &seen)?;
             Ok(missed)
-        }));
+        });
+        self.tables = PackedCounts::from_tables(mixer, layout, Vec::new());
+        // Then those that are together, from the last: a part of them at a
+        // time, some of it to each thread.
+        let mut end = self.kmers.len().saturating_sub(WINDOW);
+        let part = end.div_ceil(ROUTED_PARTS).max(1 << 16);
+        while end > 0 {
+            let start = end.saturating_sub(part);
+            let each = (end - start).div_ceil(threads.max(1)).max(1 << 12);
+            let shares: Vec<Range<usize>> = (start..end)
+                .step_by(each)
+                .map(|from| from..(from + each).min(end))
+                .collect();
+            let (kmers, counts) = (&self.kmers, &self.counts);
+            missed.extend(on_threads(threads, shares, |_, share| {
+                let mut routed = routes.routed();
+                let mut missed = Vec::new();
+                for at in share {
+                    let mixed = kmers[at].load(Ordering::Relaxed);
+                    match count(counts, at) {
+                        0 if unseen => missed.push(mixed),
+                        0 => {}
+                        count => routed.push(mixed, count)?,
+                    }
+                }
+                routed.finish()?;
+                Ok(missed)
+            }));
+            self.kmers.truncate(start);
+            self.counts.truncate(start);
+            end = start;
+        }
         let missed: Result<Vec<Vec<u64>>, Error> = missed.into_iter().collect();
         Ok(missed?.concat())
     }
