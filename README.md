@@ -46,6 +46,11 @@ merkat count -k 31 --memory 4G --format binary reads.fastq.gz -o counts.merkat
 merkat dump --min-count 2 --sorted counts.merkat > counts.tsv
 merkat histogram counts.merkat > counts.hist
 
+# Count only the k-mers of a panel, such as those of a pangenome graph: a
+# row for each, in the memory of the panel
+merkat count -k 31 --format binary panel.fa -o panel.merkat
+merkat count -k 31 --only panel.merkat reads.fastq.gz -o panel-counts.tsv
+
 # Look k-mers up in a database, which need not fit in memory
 merkat query counts.merkat -f kmers.txt > found.tsv
 

@@ -143,9 +143,30 @@ Mbp). The histograms are the same as KMC's.
 |  | 200 | **0.58 s**, 0.4 GiB | 3.45 s, 3.6 GiB |
 |  | 256 | **0.35 s**, 0.3 GiB | 2.55 s, 3.8 GiB |
 
+## Only a panel's k-mers
+
+A pangenome genotyper such as PanGenie wants the counts of the k-mers of its
+graph in the reads of a sample, and nothing else. `merkat count --only` counts
+only those of a database; Jellyfish does with `--if`, and KMC counts everything
+and keeps the panel's. The panel is 1 kb of every 60 kb of CHM13 (45.0M
+31-mers), the reads a quarter of NA12878 (7.2 Gbp, gzip), on 10 threads of an
+Apple M5.
+
+| | Time | Memory |
+|---|---:|---:|
+| merkat `count --only` | **6.7 s** | **0.7 GiB** |
+| merkat `count`, then `ops` | 17.6 s | 6.5 GiB, and 17 GB on disk |
+| KMC, then `kmc_tools` | 103.7 s | 7.9 GiB |
+| Jellyfish `--if` | 132.9 s | 1.6 GiB |
+
+All have the same counts of the 28.6M k-mers that the reads have, and merkat
+and Jellyfish a count of zero for each of the others. Reading the reads and
+finding their minimizers alone takes 3.4 s.
+
 ## Running them
 
 The scripts are in `benches/`: `reads.py` for the read sets, `compare.py` for
 the small inputs, `lookups.py` for lookups, `setops.py` and `convert.py` for
-set operations and conversions against KMC's, and `ab.py` to compare two builds
-of merkat.
+set operations and conversions against KMC's, `panel.sh` for a panel's k-mers
+(with `make_panel.py` for the panel), and `ab.py` to compare two builds of
+merkat.

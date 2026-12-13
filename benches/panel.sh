@@ -1,8 +1,8 @@
 #!/bin/bash
 # Count only a panel's k-mers in reads, as a pangenome genotyper needs:
 # PanGenie counts read k-mers that are in its graph with Jellyfish. Here
-# Jellyfish counts only the panel's k-mers (--if), and merkat and KMC count
-# every k-mer and then keep the panel's. All three must agree.
+# Jellyfish (--if) and merkat (--only) count only the panel's k-mers, and
+# merkat and KMC count every k-mer and then keep the panel's. All must agree.
 #
 #   python3 benches/make_panel.py CHM13.fa.gz target/panel/panel.fa   # once
 #   benches/panel.sh R1.fq.gz R2.fq.gz LABEL
@@ -13,11 +13,13 @@
 # since on 7 Gbp of reads merkat's and KMC's alone take 45 GB.
 #
 # NA12878, a quarter of run SRR8848156 (7.2 Gbp, data/na12878_q), k = 31,
-# Apple M5, 10 threads, 2026-12-12:
-#   jellyfish --if panel.fa (-s 256M)       117.7 s wall  1098.8 s cpu  1.58 GB
-#   merkat count all + ops intersect          14.3 s wall    97.6 s cpu  5.77 GB
-#   KMC count all + kmc_tools intersect       97.7 s wall   360.1 s cpu  7.80 GB
-# All agree on the counts of the 28,581,157 panel k-mers in the reads.
+# Apple M5, 10 threads, 2026-12-13:
+#   jellyfish --if panel.fa (-s 256M)       132.9 s wall  1131.6 s cpu  1.58 GB
+#   merkat count --only panel.db               6.7 s wall    58.0 s cpu  0.69 GB
+#   merkat count all + ops intersect          17.6 s wall    98.3 s cpu  6.53 GB
+#   KMC count all + kmc_tools intersect      103.7 s wall   376.3 s cpu  7.89 GB
+# All agree on the counts of the 28,581,157 panel k-mers in the reads, and
+# Jellyfish and merkat --only on all 44,972,305 of the panel, zeros included.
 # Decompressing one of the two files with gzip -dc takes 6 s.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -46,6 +48,9 @@ printf 'gzip -dc %s\ngzip -dc %s\n' "$R1" "$R2" > "$OUT/generators"
 measure jellyfish-only-panel jellyfish count -m 31 -C -s 256M -t $T --if panel.fa \
   -G 2 -g "$OUT/generators" -o "$OUT/jf.jf"
 
+# merkat: only the panel's, with a row for those that no read has
+measure merkat-only-panel "$MERKAT" count -k 31 --only panel.db -t $T "$R1" "$R2" -o "$OUT/only.tsv"
+
 # merkat: everything, then the panel's
 measure merkat-count-all "$MERKAT" count -k 31 --format binary -t $T "$R1" "$R2" -o "$OUT/reads.db"
 measure merkat-intersect "$MERKAT" ops 'r *[left] p' r="$OUT/reads.db" p=panel.db -o "$OUT/hits.db" -t $T
@@ -56,11 +61,17 @@ measure kmc-count-all "$KMC/kmc" -k31 -ci1 -cs4294967295 -fq -t$T @"$OUT/inputs"
 measure kmc-intersect "$KMC/kmc_tools" -t$T simple "$OUT/reads_kmc" -ci1 panel_kmc -ci1 \
   intersect "$OUT/hits_kmc" -ocleft
 
-# The same counts from each
-jellyfish dump -c -t -L 1 "$OUT/jf.jf" | sort > "$OUT/jf.tsv"
+# The same counts from each: of every k-mer of the panel from those that
+# count only them, and of the k-mers that the reads have from all
+export LC_ALL=C
+jellyfish dump -c -t "$OUT/jf.jf" | sort > "$OUT/jf-all.tsv"
+sort "$OUT/only.tsv" -o "$OUT/only-all.tsv"
+awk '$2 > 0' "$OUT/jf-all.tsv" > "$OUT/jf.tsv"
 "$MERKAT" dump "$OUT/hits.db" | sort > "$OUT/merkat.tsv"
 "$KMC/kmc_dump" "$OUT/hits_kmc" /dev/stdout | sort > "$OUT/kmc.tsv"
+wc -l < "$OUT/jf-all.tsv" | xargs echo "panel k-mers:"
 wc -l < "$OUT/jf.tsv" | xargs echo "panel k-mers seen in the reads:"
+cmp -s "$OUT/jf-all.tsv" "$OUT/only-all.tsv" && echo "merkat --only = jellyfish" || echo "merkat --only DIFFERS from jellyfish"
 cmp -s "$OUT/jf.tsv" "$OUT/merkat.tsv" && echo "merkat = jellyfish" || echo "merkat DIFFERS from jellyfish"
 cmp -s "$OUT/jf.tsv" "$OUT/kmc.tsv" && echo "kmc = jellyfish" || echo "kmc DIFFERS from jellyfish"
 rm -f "$OUT"/reads.db "$OUT"/reads_kmc.* "$OUT"/jf.jf "$OUT"/*.tsv "$OUT"/hits.db "$OUT"/hits_kmc.*
