@@ -209,7 +209,7 @@ fn for_each_record<const R: usize>(
             let bases = block.as_ptr().add(at + 1 + 8 * index);
             u64::from_be(bases.cast::<u64>().read_unaligned())
         });
-        visit(kmers, &words).map_err(io::Error::other)?;
+        visit(kmers, &words)?;
         at = next;
     }
     Ok(())
@@ -560,7 +560,7 @@ impl<const N: usize, const W: usize, const R: usize> LongUpdates<N, W, R> {
     #[inline(never)]
     fn overflow(&mut self, group: usize, update: [u64; W]) -> Result<(), Error> {
         let overflow = &mut self.overflow[group];
-        overflow.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+        overflow.try_reserve(1)?;
         overflow.push(update);
         self.overflowed = true;
         Ok(())

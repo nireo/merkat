@@ -7,19 +7,19 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use merkat::database::{DatabaseInfo, Summary};
+use merkat::files::{self, OutputFormat, about, all_cores, gzip_level, parse_size};
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
     Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format, Histogram,
     Limit, Matrix, PanelCounter, ParallelCounter, ParallelInput, Profile, ReadsSummary,
-    SetOperation, StrandMode, kmc_paths,
+    SetOperation, StrandMode,
 };
 use output::OutputFile;
 
 const BUFFER_SIZE: usize = 64 * 1024;
-/// The level of gzip of reads and profiles that are written compressed.
-const GZIP_LEVEL: u32 = 4;
 
 #[derive(Parser)]
 #[command(
@@ -62,33 +62,6 @@ enum Command {
     Filter(ReadFilterArgs),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum FormatArg {
-    Merkat,
-    Kmc,
-    Kff,
-}
-
-impl From<FormatArg> for Format {
-    fn from(format: FormatArg) -> Self {
-        match format {
-            FormatArg::Merkat => Format::Merkat,
-            FormatArg::Kmc => Format::Kmc,
-            FormatArg::Kff => Format::Kff,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum OutputFormat {
-    Tsv,
-    Binary,
-    /// A KMC database, of two files: '.kmc_pre' and '.kmc_suf'
-    Kmc,
-    /// A KFF file
-    Kff,
-}
-
 /// Which k-mers to write, by how often they were seen.
 #[derive(Args)]
 struct FilterArgs {
@@ -107,6 +80,14 @@ impl FilterArgs {
             max_count: self.max_count,
         }
     }
+}
+
+#[derive(Args)]
+struct ThreadsArgs {
+    /// Threads [default: all cores]
+    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
+          hide_default_value = true)]
+    threads: usize,
 }
 
 /// What to do the work with.
@@ -130,8 +111,7 @@ struct ResourceArgs {
 
 impl ResourceArgs {
     fn memory(&self) -> u64 {
-        self.memory
-            .unwrap_or_else(|| (merkat::total_memory() / 4 * 3).max(MIN_MEMORY))
+        self.memory.unwrap_or_else(files::default_memory)
     }
 
     fn directory(&self) -> PathBuf {
@@ -239,10 +219,8 @@ struct QueryArgs {
     /// database; '-' means stdout
     #[arg(short, long, default_value = "-")]
     output: PathBuf,
-    /// Threads [default: all cores]
-    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
-          hide_default_value = true)]
-    threads: usize,
+    #[command(flatten)]
+    threads: ThreadsArgs,
     /// Look up as many k-mers at a time as about this much memory is enough
     /// for. More is faster if the database does not fit in memory
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size, default_value = "1G")]
@@ -336,10 +314,8 @@ struct OpsArgs {
     /// counts leave out
     #[arg(long, value_name = "FILE")]
     histogram: Option<PathBuf>,
-    /// Threads [default: all cores]
-    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
-          hide_default_value = true)]
-    threads: usize,
+    #[command(flatten)]
+    threads: ThreadsArgs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -390,10 +366,8 @@ struct MatrixArgs {
     /// than their bases
     #[arg(long)]
     packed: bool,
-    /// Threads [default: all cores]
-    #[arg(short = 't', long, value_parser = parse_threads, default_value_t = all_cores(),
-          hide_default_value = true)]
-    threads: usize,
+    #[command(flatten)]
+    threads: ThreadsArgs,
 }
 
 #[derive(Args)]
@@ -411,8 +385,9 @@ struct ConvertArgs {
     output: PathBuf,
     /// What to convert to [default: what the extension of the output says:
     /// .merkat, .kmc_pre or .kmc_suf, or .kff]
-    #[arg(long, value_enum)]
-    to: Option<FormatArg>,
+    #[arg(long, value_parser = PossibleValuesParser::new(["merkat", "kmc", "kff"])
+          .try_map(|name| OutputFormat::parse(&name)))]
+    to: Option<OutputFormat>,
     #[command(flatten)]
     filter: FilterArgs,
     #[command(flatten)]
@@ -550,10 +525,6 @@ fn parse_limit(value: &str) -> Result<Limit, String> {
     }
 }
 
-fn all_cores() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
-}
-
 fn parse_samples(value: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
@@ -569,28 +540,6 @@ fn parse_threads(value: &str) -> Result<usize, String> {
         .filter(|&n| n > 0 && n <= usize::MAX / 2)
         .ok_or_else(|| "threads must be a positive, representable worker count".to_owned())
 }
-
-/// Parse a byte count with an optional K, M, G or T suffix (powers of 1024).
-fn parse_size(value: &str) -> Result<u64, String> {
-    let digits = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let shift = match value[digits.len()..].to_ascii_uppercase().as_str() {
-        "" | "B" => 0,
-        "K" | "KB" | "KIB" => 10,
-        "M" | "MB" | "MIB" => 20,
-        "G" | "GB" | "GIB" => 30,
-        "T" | "TB" | "TIB" => 40,
-        _ => return Err("expected a size such as 4G or 500M".to_owned()),
-    };
-    digits
-        .parse::<u64>()
-        .ok()
-        .and_then(|size| size.checked_mul(1 << shift))
-        .filter(|&size| size >= MIN_MEMORY)
-        .ok_or_else(|| "expected a size of at least 64M, such as 4G or 500M".to_owned())
-}
-
-/// The smallest --memory accepted: below it, fixed buffers dominate.
-const MIN_MEMORY: u64 = 64 << 20;
 
 fn report_progress(progress: Progress<'_>) -> io::Result<()> {
     let mut stderr = io::stderr().lock();
@@ -620,9 +569,7 @@ fn count_files<'a>(
         }
         for path in inputs {
             if path.as_os_str() == "-" {
-                stream
-                    .add_reader(io::stdin())
-                    .map_err(|error| io::Error::new(error.kind(), format!("-: {error}")))?;
+                stream.add_reader(io::stdin()).map_err(about(path))?;
             } else {
                 stream.add_file(path)?;
             }
@@ -684,44 +631,26 @@ fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
     Ok(())
 }
 
-/// The files that `path` names: itself, or the two of a KMC database, which
-/// cannot be stdout.
-fn files(path: &Path, kmc: bool) -> io::Result<Vec<PathBuf>> {
-    if !kmc {
-        return Ok(vec![path.to_owned()]);
-    }
-    if is_stdio(path) {
+/// The files that an output at `path` is, which are not stdout if it is two.
+fn output_files(path: &Path, format: OutputFormat) -> io::Result<Vec<PathBuf>> {
+    if format == OutputFormat::Kmc && is_stdio(path) {
         return Err(io::Error::other(
             "a KMC database is two files: name them with --output, not '-'",
         ));
     }
-    let (prefixes, suffixes) = kmc_paths(path);
-    Ok(vec![prefixes, suffixes])
+    Ok(format.files(path))
 }
 
 /// Write the file at `path` as `write` does, creating it only once something
 /// is written or all of it has been.
 fn write_to<T>(
     path: &Path,
-    write: impl FnOnce(&mut LazyOutput<'_>) -> io::Result<T>,
+    write: impl FnOnce(&mut LazyOutput) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut writer = LazyOutput::new(path);
+    let mut writer = LazyOutput::new(path)?;
     let written = write(&mut writer)?;
     writer.flush()?;
     Ok(written)
-}
-
-/// Write a KMC database, of which `stem` names the files, as `write` does.
-fn write_kmc(
-    stem: &Path,
-    write: impl FnOnce(&mut dyn Write, &mut dyn Write) -> io::Result<Summary>,
-) -> io::Result<Summary> {
-    let (prefixes, suffixes) = kmc_paths(stem);
-    let (mut prefixes, mut suffixes) = (LazyOutput::new(&prefixes), LazyOutput::new(&suffixes));
-    let summary = write(&mut prefixes, &mut suffixes)?;
-    prefixes.flush()?;
-    suffixes.flush()?;
-    Ok(summary)
 }
 
 fn output_writer(output: &Path) -> io::Result<Box<dyn Write + Send>> {
@@ -730,11 +659,6 @@ fn output_writer(output: &Path) -> io::Result<Box<dyn Write + Send>> {
     }
     let file = File::create(output).map_err(about(output))?;
     Ok(Box::new(OutputFile::new(file)))
-}
-
-/// An error about the file at `path`.
-fn about(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
-    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
 /// A file that can be read in any order, or only from start to end.
@@ -762,6 +686,15 @@ fn open_database(path: &Path, why: &str) -> io::Result<Database> {
         return Err(about(path)(io::Error::other(why)));
     };
     Database::of_file(file).map_err(about(path))
+}
+
+fn open_to_look_up(path: &Path) -> io::Result<Database> {
+    open_database(path, "k-mers can only be looked up in a file")
+}
+
+fn open_databases(paths: &[PathBuf]) -> io::Result<Vec<Database>> {
+    let why = "databases are read in any order, so must be files";
+    paths.iter().map(|path| open_database(path, why)).collect()
 }
 
 /// What the merkat database at `path` says of itself.
@@ -796,9 +729,8 @@ fn query(args: QueryArgs) -> io::Result<()> {
         inputs.push(args.file.clone());
     }
     check_outputs(&inputs, &[&args.output])?;
-    let why = "k-mers can only be looked up in a file";
-    let database = open_database(&args.database, why)?.with_threads(args.threads);
-    let mut writer = LazyOutput::new(&args.output);
+    let database = open_to_look_up(&args.database)?.with_threads(args.threads.threads);
+    let mut writer = LazyOutput::new(&args.output)?;
     if args.kmers.is_empty() {
         let kmers: Box<dyn Read + Send> = match open(&args.file)? {
             Source::File(file) => Box::new(file),
@@ -833,18 +765,11 @@ fn read_inputs(database: &Path, inputs: Vec<PathBuf>) -> io::Result<(Vec<PathBuf
     Ok((inputs, all))
 }
 
-/// The level of gzip that an output is written in, if any.
-fn gzip_level(path: &Path) -> Option<u32> {
-    let compressed = path.extension().is_some_and(|extension| extension == "gz");
-    compressed.then_some(GZIP_LEVEL)
-}
-
 fn profile(args: ProfileArgs) -> io::Result<()> {
     let started = Instant::now();
     let (inputs, all) = read_inputs(&args.database, args.inputs)?;
     check_outputs(&all, &[&args.output])?;
-    let why = "k-mers can only be looked up in a file";
-    let database = open_database(&args.database, why)?;
+    let database = open_to_look_up(&args.database)?;
     let profile = Profile::new(&database)
         .threads(args.lookup.threads)
         .memory(args.lookup.memory)
@@ -864,30 +789,10 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
         .collect();
     check_outputs(&all, &outputs)?;
     if let Some(second) = &args.paired_output {
-        if inputs.len() % 2 != 0 {
-            return Err(io::Error::other(
-                "with --paired-output, give the inputs in pairs: the first reads and the second",
-            ));
-        }
-        if gzip_level(&args.output) != gzip_level(second) {
-            return Err(io::Error::other(
-                "compress both outputs, with names that end in '.gz', or neither",
-            ));
-        }
+        files::check_pairs(&inputs, &args.output, second)?;
     }
-    let why = "k-mers can only be looked up in a file";
-    let database = open_database(&args.database, why)?;
-    let action = match (args.trim, args.mask) {
-        (true, _) => Action::Trim,
-        (_, true) => Action::Mask,
-        _ => {
-            let least = Limit::Kmers(u64::from(args.max_kmers.is_none()));
-            Action::Keep {
-                min: args.min_kmers.unwrap_or(least),
-                max: args.max_kmers.unwrap_or(Limit::Share(1.0)),
-            }
-        }
-    };
+    let database = open_to_look_up(&args.database)?;
+    let action = Action::of(args.trim, args.mask, args.min_kmers, args.max_kmers)?;
     let filter = Filter::new(&database)
         .threads(args.lookup.threads)
         .memory(args.lookup.memory)
@@ -909,25 +814,25 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
 
 /// An output that is opened when something is written to it: errors found
 /// before that leave what is there untouched.
-struct LazyOutput<'a> {
-    path: &'a Path,
+struct LazyOutput {
+    path: PathBuf,
     writer: Option<Box<dyn Write + Send>>,
 }
 
-impl<'a> LazyOutput<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self { path, writer: None }
+impl LazyOutput {
+    fn new(path: &Path) -> io::Result<Self> {
+        Ok(Self { path: path.to_owned(), writer: None })
     }
 
     fn open(&mut self) -> io::Result<&mut Box<dyn Write + Send>> {
         if self.writer.is_none() {
-            self.writer = Some(output_writer(self.path)?);
+            self.writer = Some(output_writer(&self.path)?);
         }
         Ok(self.writer.as_mut().expect("it has just been opened"))
     }
 }
 
-impl Write for LazyOutput<'_> {
+impl Write for LazyOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.open()?.write(bytes)
     }
@@ -1021,7 +926,7 @@ fn ops(args: OpsArgs) -> io::Result<()> {
     let outputs: Vec<&Path> = outputs.into_iter().flatten().map(PathBuf::as_path).collect();
     check_outputs(&paths, &outputs)?;
     let mut operation = SetOperation::parse(&args.expression)?
-        .threads(args.threads)
+        .threads(args.threads.threads)
         .filter(args.filter.filter())
         .cap(args.count_cap);
     let names: Vec<&str> = named.iter().map(|&(name, _)| name).collect();
@@ -1036,11 +941,7 @@ fn ops(args: OpsArgs) -> io::Result<()> {
             operation = operation.input_filter(name, filter)?;
         }
     }
-    let mut databases = Vec::with_capacity(named.len());
-    for (_, path) in &named {
-        let why = "databases are read in any order, so must be files";
-        databases.push(open_database(path, why)?);
-    }
+    let databases = open_databases(&paths)?;
     for ((name, _), database) in named.iter().zip(&databases) {
         operation = operation.input(name, database)?;
     }
@@ -1108,13 +1009,9 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
     let paths: Vec<PathBuf> = samples.iter().map(|(_, path)| path.clone()).collect();
     check_outputs(&paths, &[&args.output])?;
     allow_open_files(samples.len());
-    let mut databases = Vec::with_capacity(samples.len());
-    for (_, path) in &samples {
-        let why = "databases are read in any order, so must be files";
-        databases.push(open_database(path, why)?);
-    }
+    let databases = open_databases(&paths)?;
     let mut matrix = Matrix::new()
-        .threads(args.threads)
+        .threads(args.threads.threads)
         .min_count(args.min_count)
         .min_samples(args.min_samples)
         .max_samples(args.max_samples.unwrap_or(usize::MAX))
@@ -1167,30 +1064,18 @@ fn allow_open_files(databases: usize) {
 }
 
 fn convert(args: ConvertArgs) -> io::Result<()> {
-    let to = match args.to {
-        Some(format) => Format::from(format),
-        None => Format::of_name(&args.output).ok_or_else(|| {
-            io::Error::other("say what to convert to with --to, or by the output's extension")
-        })?,
-    };
     if is_stdio(&args.input) {
         return Err(io::Error::other("only a file can be converted, not '-'"));
     }
-    let convert = Convert::open(&args.input).map_err(about(&args.input))?;
+    let (convert, to) = files::open_conversion(&args.input, &args.output, args.to, "--to")?;
     let convert = args.resources.convert(convert).filter(args.filter.filter());
-    if convert.format() == to {
-        return Err(io::Error::other("the input is of that format already"));
-    }
-    let inputs = files(&args.input, convert.format() == Format::Kmc)?;
-    let outputs = files(&args.output, to == Format::Kmc)?;
+    let inputs = OutputFormat::from(convert.format()).files(&args.input);
+    let outputs = output_files(&args.output, to)?;
     let outputs: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
     check_outputs(&inputs, &outputs)?;
-    let written = match to {
-        Format::Merkat => write_to(&args.output, |writer| convert.write_merkat(writer)),
-        Format::Kmc => write_kmc(&args.output, |prefixes, suffixes| convert.write_kmc(prefixes, suffixes)),
-        Format::Kff => write_to(&args.output, |writer| convert.write_kff(writer)),
-    };
-    written.map(drop).map_err(about(&args.input))
+    files::write_converted(&convert, to, &args.output, LazyOutput::new)
+        .map(drop)
+        .map_err(about(&args.input))
 }
 
 fn write_histogram(
@@ -1246,13 +1131,12 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
-    let kmc = args.format == OutputFormat::Kmc;
+    if args.format == OutputFormat::Kmc {
+        Format::Kmc.check_k(args.k)?;
+    }
     let written = match &args.output {
-        Some(output) if kmc => {
-            Format::Kmc.check_k(args.k)?;
-            files(output, true)?
-        }
-        output => output.iter().cloned().collect(),
+        Some(output) => output_files(output, args.format)?,
+        None => Vec::new(),
     };
     let others = [&args.histogram, &args.summary].into_iter().flatten();
     let outputs: Vec<&Path> = written.iter().chain(others).map(PathBuf::as_path).collect();
@@ -1317,11 +1201,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
 
 impl CountArgs {
     fn strand(&self) -> StrandMode {
-        if self.forward {
-            StrandMode::Forward
-        } else {
-            StrandMode::Canonical
-        }
+        StrandMode::of(!self.forward)
     }
 }
 
@@ -1363,16 +1243,9 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
         .ordered(args.resources.memory.is_none());
     let splitting = started.elapsed();
     let temporary_bytes = bins.temporary_bytes();
-    let summary = match (&args.output, args.format) {
-        (None, _) => Summary::of(bins.histogram()?, filter),
-        (Some(output), OutputFormat::Kmc) => {
-            write_kmc(output, |prefixes, suffixes| bins.write_kmc(prefixes, suffixes))?
-        }
-        (Some(output), format) => write_to(output, |writer| match format {
-            OutputFormat::Tsv => bins.write_tsv(writer),
-            OutputFormat::Binary => bins.write_binary(writer),
-            _ => bins.write_kff(writer),
-        })?,
+    let summary = match &args.output {
+        None => Summary::of(bins.histogram()?, filter),
+        Some(output) => files::write_counts(bins, args.format, output, LazyOutput::new)?,
     };
     let counting = started.elapsed() - splitting;
     Ok(Counted {
@@ -1392,10 +1265,9 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
         let most = DiskCounter::MAX_K;
         return Err(io::Error::other(format!("--memory supports k from 1 to {most}")));
     }
-    let counter = ParallelCounter::new(args.k, args.strand(), args.resources.threads)
-        .map_err(io::Error::other)?;
+    let counter = ParallelCounter::new(args.k, args.strand(), args.resources.threads)?;
     let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
-    let (counter, phases) = counter.finish_with_stats().map_err(io::Error::other)?;
+    let (counter, phases) = counter.finish_with_stats()?;
     let output_started = Instant::now();
     let summary = write_counter(args, counter)?;
     Ok(Counted {
@@ -1416,10 +1288,8 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
         return Err(io::Error::other("--only keeps the panel in memory, and nothing else: leave out --memory"));
     }
     let started = Instant::now();
-    let file = File::open(panel)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", panel.display())))?;
-    let counter = PanelCounter::new(&file, args.resources.threads)
-        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", panel.display())))?;
+    let file = File::open(panel).map_err(about(panel))?;
+    let counter = PanelCounter::new(&file, args.resources.threads).map_err(about(panel))?;
     if counter.k() != args.k || counter.strand() != args.strand() {
         let strand = |strand| match strand {
             StrandMode::Canonical => "canonical",
@@ -1478,21 +1348,18 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
 /// Write the k-mers of a counter as the arguments say.
 fn write_counter(args: &CountArgs, counter: Counter) -> io::Result<Summary> {
     let filter = args.filter.filter();
-    let convert = |counter| args.resources.convert(Convert::from(counter)).filter(filter);
-    let summary = match &args.output {
-        None => counter.summary(filter),
-        Some(output) if args.format == OutputFormat::Kmc => {
-            let convert = convert(counter);
-            write_kmc(output, |prefixes, suffixes| convert.write_kmc(prefixes, suffixes))?
-        }
-        Some(output) => write_to(output, |writer| match (args.format, args.sorted) {
-            (OutputFormat::Tsv, false) => counter.write_tsv_filtered(filter, writer),
-            (OutputFormat::Tsv, true) => counter.write_tsv_sorted(filter, writer),
-            (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, writer),
-            _ => convert(counter).write_kff(writer),
-        })?,
+    let Some(output) = &args.output else {
+        return Ok(counter.summary(filter));
     };
-    Ok(summary)
+    if matches!(args.format, OutputFormat::Kmc | OutputFormat::Kff) {
+        let convert = args.resources.convert(Convert::from(counter)).filter(filter);
+        return files::write_converted(&convert, args.format, output, LazyOutput::new);
+    }
+    write_to(output, |writer| match (args.format, args.sorted) {
+        (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, writer),
+        (_, false) => counter.write_tsv_filtered(filter, writer),
+        (_, true) => counter.write_tsv_sorted(filter, writer),
+    })
 }
 
 /// Print the instruction-set extensions this binary was compiled to use that

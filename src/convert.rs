@@ -25,18 +25,17 @@ pub(crate) use words::LongKeys;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::block::SLACK;
 use crate::database::{
-    Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, MAGIC, PART_HEADER,
-    PartHeader, Positioned, Records, Section, SectionWriter, Summary, invalid,
+    Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, MAGIC, PART_HEADER, PartHeader,
+    Positioned, Records, Section, SectionWriter, Summary,
 };
-use crate::histogram::{Tallies, Tally};
+use crate::histogram::{Pool, Tallies, Tally};
 use crate::sink::{Output, write_ordered};
 use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter, poisoned};
-use crate::{CountFilter, Database, StrandMode};
+use crate::{CountFilter, Database, StrandMode, refused, invalid};
 use words::words_of;
 
 /// The kinds of files of k-mers that are converted.
@@ -89,10 +88,7 @@ impl Format {
     /// KMC holds up to 256.
     pub fn check_k(self, k: usize) -> io::Result<()> {
         match self {
-            Self::Kmc if k > kmc::MAX_K => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "KMC holds k-mers of up to 256 bases",
-            )),
+            Self::Kmc if k > kmc::MAX_K => Err(refused("KMC holds k-mers of up to 256 bases")),
             _ => Ok(()),
         }
     }
@@ -515,14 +511,13 @@ fn write_chunks(
     writer: &mut dyn Write,
     encode: impl Fn(usize, &mut Chunk, &mut Output<'_>) -> io::Result<()> + Sync,
 ) -> io::Result<()> {
-    let pool = Mutex::new(Vec::new());
+    let pool = Pool::<Chunk>::default();
     write_ordered(threads, source.chunks(), writer, |index, output| {
-        let mut chunk: Chunk = pool.lock().map_err(poisoned)?.pop().unwrap_or_default();
-        chunk.clear();
-        let read = source.read(index, &mut chunk);
-        let result = read.and_then(|()| encode(index, &mut chunk, output));
-        pool.lock().map_err(poisoned)?.push(chunk);
-        result
+        pool.with(|chunk| {
+            chunk.clear();
+            source.read(index, chunk)?;
+            encode(index, chunk, output)
+        })
     })
 }
 
@@ -580,7 +575,7 @@ impl Source for Merkat {
         let part = PartHeader::read(chunk.bytes[..PART_HEADER].try_into().unwrap())?;
         part.check(&chunk.bytes[PART_HEADER..length])?;
         let mut section = Section::new(&header, part, &chunk.bytes[PART_HEADER..])?;
-        let decoded = chunk.decoded.get_or_insert_with(Decoded::new);
+        let decoded = chunk.decoded.get_or_insert_default();
         let (size, mixer) = (header.extra(), header.mixer());
         while let Some((block, base)) = section.next()? {
             let n = decoded.decode(&block, base)?;

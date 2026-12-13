@@ -38,6 +38,7 @@
 //! Concatenated members are decoded as one stream, and each member's CRC-32
 //! and length are verified.
 
+use crate::invalid;
 use std::io::{self, Read};
 
 /// Bytes a match may reach back, and the room at the start of every chunk.
@@ -554,10 +555,6 @@ impl Unit for u16 {
 
 pub(crate) const BAD_CHECKSUM: &str = "corrupt gzip stream does not have a matching checksum";
 pub(crate) const BAD_DISTANCE: &str = "invalid distance too far back";
-
-pub(crate) fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
 
 /// The length of the gzip member header at the start of `bytes`, or `None`
 /// if more bytes are needed to tell.

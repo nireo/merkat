@@ -9,6 +9,8 @@ use std::io::{self, BufRead};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use crate::invalid;
+use crate::files::about;
 use crate::input::{Newlines, valid_quality, valid_sequence, without_cr};
 
 /// Bytes read at a time, at least.
@@ -214,15 +216,6 @@ impl Reader {
         }
         Ok(())
     }
-}
-
-/// An error about the file at `path`.
-fn about(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
-    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 /// An error about the line that is `line` lines after the `lines` before.

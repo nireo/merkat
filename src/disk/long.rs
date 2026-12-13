@@ -315,7 +315,7 @@ fn wide<const N: usize, const W: usize, const R: usize, H: HighKey>(
     let failed = || io::Error::other(Error::WorkerFailed);
     let add = |table: usize, staged: &mut Staged<H>| -> io::Result<()> {
         let mut slots = slots[table].lock().map_err(|_| failed())?;
-        slots.extend(layout, staged).map_err(io::Error::other)?;
+        slots.extend(layout, staged)?;
         staged.clear();
         Ok(())
     };

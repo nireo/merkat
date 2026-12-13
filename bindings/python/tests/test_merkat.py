@@ -913,6 +913,8 @@ def test_reads_are_profiled_and_filtered(tmp_path: Path, k: int) -> None:
             merkat.filter_reads(db, [first, second, mates, first], outs)
 
         # Mistakes.
+        with pytest.raises(ValueError, match="pair of them"):
+            merkat.filter_reads(db, inputs, [])
         with pytest.raises(ValueError, match="share"):
             merkat.filter_reads(db, inputs, out, min_kmers=1.5)
         with pytest.raises(TypeError):

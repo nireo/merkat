@@ -73,19 +73,8 @@ impl Source {
     }
 
     /// Read at `offset`, up to the end of the file.
-    fn read(&self, mut target: &mut [u8], mut offset: u64) -> io::Result<()> {
-        while !target.is_empty() {
-            match crate::pargz::read_at(&self.file, target, offset) {
-                Ok(0) => break,
-                Ok(length) => {
-                    target = &mut target[length..];
-                    offset += length as u64;
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+    fn read(&self, target: &mut [u8], offset: u64) -> io::Result<()> {
+        crate::pargz::read_full_at(&self.file, target, offset).map(drop)
     }
 }
 

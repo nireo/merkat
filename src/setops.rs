@@ -24,19 +24,18 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hint::select_unpredictable;
 use std::io::{self, Write};
-use std::sync::{Mutex, PoisonError};
 
 use crate::block::{Block, SLACK, TARGET_RECORDS, mask};
 use crate::database::{
     Binning, DatabaseHeader, DatabaseWriter, Decoded, Group, Keys, Kind, PART_HEADER, PartHeader,
-    Positioned, Records, SectionWriter, Summary, compare, damaged, invalid, value_bin_bits,
+    Positioned, Records, SectionWriter, Summary, compare, damaged, value_bin_bits,
 };
-use crate::histogram::Tally;
+use crate::histogram::{Pool, Tally};
 use crate::lookup;
 use crate::sink::{Output, write_ordered_sized};
 use crate::sortcount::sort_updates;
 use crate::superkmer::BINS;
-use crate::{CountFilter, Database};
+use crate::{CountFilter, Database, refused, invalid};
 
 /// Records of all inputs together that a range of values is made to have.
 const SLICE_RECORDS: u64 = 1 << 16;
@@ -145,8 +144,7 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn error(&self, what: impl fmt::Display) -> io::Error {
-        let message = format!("expression: {what} at position {}", self.at + 1);
-        io::Error::new(io::ErrorKind::InvalidInput, message)
+        refused(format!("expression: {what} at position {}", self.at + 1))
     }
 
     /// The next character that is not space.
@@ -713,6 +711,7 @@ impl<'a> Run<'a> {
 }
 
 /// What a thread makes ranges of bins with, and the histogram of what it made.
+#[derive(Default)]
 struct Scratch {
     decoded: Box<Decoded>,
     /// The records of every input, and others that are made of them.
@@ -721,19 +720,6 @@ struct Scratch {
     kept: Records,
     sorting: Sorting,
     tally: Tally,
-}
-
-impl Scratch {
-    fn new() -> Self {
-        Self {
-            decoded: Decoded::new(),
-            inputs: Vec::new(),
-            pool: Vec::new(),
-            kept: Records::default(),
-            sorting: Sorting::default(),
-            tally: Tally::default(),
-        }
-    }
 }
 
 /// The inputs of an operation, which are alike, and the header of its result.
@@ -747,7 +733,7 @@ impl<'a> Plan<'a> {
     /// the same k, and both or neither canonical k-mers.
     pub(crate) fn new(inputs: Vec<&'a Database>, names: &[String]) -> io::Result<Self> {
         let Some(first) = inputs.first().map(|input| input.header()) else {
-            return Err(invalid_input("no databases".to_owned()));
+            return Err(refused("no databases".to_owned()));
         };
         for (index, input) in inputs.iter().enumerate().skip(1) {
             let header = input.header();
@@ -763,7 +749,7 @@ impl<'a> Plan<'a> {
             } else {
                 continue;
             };
-            return Err(invalid_input(message));
+            return Err(refused(message));
         }
         let header = if inputs.iter().all(|input| input.header().binning == Binning::Minimizer) {
             DatabaseHeader {
@@ -913,10 +899,6 @@ impl Slices<'_> {
     }
 }
 
-fn invalid_input(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
 /// A set operation on databases: unions, intersections and differences, as
 /// an expression says. The databases are read through once, on several
 /// threads, and none is loaded.
@@ -998,7 +980,7 @@ impl<'a> SetOperation<'a> {
     /// Have `name` stand for `database`.
     pub fn input(mut self, name: &str, database: &'a Database) -> io::Result<Self> {
         let Some(index) = self.names.iter().position(|known| known == name) else {
-            return Err(invalid_input(format!("the expression has no '{name}'")));
+            return Err(refused(format!("the expression has no '{name}'")));
         };
         self.inputs[index] = Some(database);
         Ok(self)
@@ -1008,7 +990,7 @@ impl<'a> SetOperation<'a> {
     /// `filter`, as if it had no others [default: all of them].
     pub fn input_filter(mut self, name: &str, filter: CountFilter) -> io::Result<Self> {
         let Some(index) = self.names.iter().position(|known| known == name) else {
-            return Err(invalid_input(format!("the expression has no '{name}'")));
+            return Err(refused(format!("the expression has no '{name}'")));
         };
         self.taken[index] = filter;
         Ok(self)
@@ -1053,7 +1035,7 @@ impl<'a> SetOperation<'a> {
     fn plan(&self) -> io::Result<Plan<'a>> {
         let mut inputs = Vec::with_capacity(self.names.len());
         for (name, input) in self.names.iter().zip(&self.inputs) {
-            let input = input.ok_or_else(|| invalid_input(format!("no database for '{name}'")))?;
+            let input = input.ok_or_else(|| refused(format!("no database for '{name}'")))?;
             inputs.push(input);
         }
         Plan::new(inputs, &self.names)
@@ -1061,7 +1043,7 @@ impl<'a> SetOperation<'a> {
 
     /// Make every bin, and write it to `writer` if there is one.
     fn run(&self, plan: &Plan<'a>, writer: Option<&mut DatabaseWriter<'_>>) -> io::Result<Summary> {
-        let scratches = Mutex::new(Vec::new());
+        let scratches = Pool::<Scratch>::default();
         let bins = plan.header.bins as usize;
         let written = writer.is_some();
         let mut sink = io::sink();
@@ -1072,15 +1054,11 @@ impl<'a> SetOperation<'a> {
         // What the inputs have in a bin is more than the result has.
         let bytes = plan.bytes()?;
         write_ordered_sized(self.threads, bins, bytes / bins as u64, writer, |bin, output| {
-            let lock = || scratches.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut scratch = lock().pop().unwrap_or_else(Scratch::new);
-            let result = self.bin(plan, bin as u32, written, &mut scratch, output);
-            lock().push(scratch);
-            result
+            scratches.with(|scratch| self.bin(plan, bin as u32, written, scratch, output))
         })?;
         let mut tally = Tally::default();
-        let scratches = scratches.into_inner().unwrap_or_else(PoisonError::into_inner);
-        scratches.into_iter().for_each(|scratch| tally.merge(scratch.tally));
+        let scratches = scratches.gather().into_iter();
+        scratches.for_each(|scratch| tally.merge(scratch.tally));
         Ok(Summary::of(tally.finish(), self.filter))
     }
 

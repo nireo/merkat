@@ -28,10 +28,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::words::{self, words_of};
 use super::{About, Chunk, Convert, Format, Source, bytes_for, largest};
-use crate::database::{Positioned, Summary, invalid};
+use crate::database::{Positioned, Summary};
 use crate::query::revcomp64;
 use crate::sink::Output;
-use crate::{CountFilter, StrandMode};
+use crate::{CountFilter, StrandMode, invalid};
 
 /// The longest k-mers KMC holds.
 pub(super) const MAX_K: usize = 256;

@@ -474,9 +474,7 @@ impl<H: HighKey> CompactTableWide<H> {
             .ok_or(Error::ReserveFailed)?
             / 16;
         let mut filled = Vec::new();
-        filled
-            .try_reserve_exact(buckets)
-            .map_err(|_| Error::ReserveFailed)?;
+        filled.try_reserve_exact(buckets)?;
         filled.resize(buckets, 0_u8);
         let old = std::mem::replace(&mut self.buckets, Buckets::zeroed_table(buckets)?);
         self.grow_at = grow_at;
@@ -641,9 +639,7 @@ impl<H: HighKey> CompactTableWide<H> {
             None if mode == Overflow::Saturate => (u64::MAX, Err(Error::CountOverflow)),
             None => return Err(Error::CountOverflow),
         };
-        self.overflow
-            .try_reserve(1)
-            .map_err(|_| Error::ReserveFailed)?;
+        self.overflow.try_reserve(1)?;
         self.overflow.insert((l_rem, h), count);
         // SAFETY: as above.
         let bucket = unsafe { self.buckets.get_unchecked_mut(b) };
@@ -861,9 +857,7 @@ impl<H: HighKey> PackedCountsWide<H> {
         let layout = LayoutWide::new(partition_bits);
         let partitions = 1_usize << partition_bits;
         let mut tables = Vec::new();
-        tables
-            .try_reserve_exact(partitions)
-            .map_err(|_| Error::ReserveFailed)?;
+        tables.try_reserve_exact(partitions)?;
         for index in 0..partitions {
             let mut table = CompactTableWide::staggered(layout, load, index, partitions);
             let share = capacity / partitions + usize::from(index < capacity % partitions);

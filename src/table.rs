@@ -397,7 +397,7 @@ impl<T: Copy> Blocks<T> {
         while items.len() > 0 {
             if self.blocks.last().is_none_or(|block| self.last == block.len()) {
                 let bytes = (4 << 10 << self.blocks.len().min(6)).max(std::mem::size_of::<T>());
-                self.blocks.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+                self.blocks.try_reserve(1)?;
                 self.blocks.push(Buckets::zeroed(bytes / std::mem::size_of::<T>())?);
                 self.before += self.last;
                 self.last = 0;
@@ -834,9 +834,7 @@ impl CompactTable {
 
     fn filled(buckets: usize) -> Result<Vec<u8>, Error> {
         let mut filled = Vec::new();
-        filled
-            .try_reserve_exact(buckets)
-            .map_err(|_| Error::ReserveFailed)?;
+        filled.try_reserve_exact(buckets)?;
         filled.resize(buckets, 0);
         Ok(filled)
     }
@@ -970,9 +968,7 @@ impl CompactTable {
             None if mode == Overflow::Saturate => (u64::MAX, Err(Error::CountOverflow)),
             None => return Err(Error::CountOverflow),
         };
-        self.overflow
-            .try_reserve(1)
-            .map_err(|_| Error::ReserveFailed)?;
+        self.overflow.try_reserve(1)?;
         self.overflow.insert(remainder, count);
         // SAFETY: as above.
         unsafe { *self.slot_mut(index) = (remainder << self.layout.count_bits) | marker };
@@ -1246,9 +1242,7 @@ impl PackedCounts {
     ) -> Result<Self, Error> {
         let (mixer, layout, partitions) = Self::shape(k, desired_partition_bits);
         let mut tables = Vec::new();
-        tables
-            .try_reserve_exact(partitions)
-            .map_err(|_| Error::ReserveFailed)?;
+        tables.try_reserve_exact(partitions)?;
         for index in 0..partitions {
             let mut table = CompactTable::staggered(layout, index, partitions);
             let share = capacity / partitions + usize::from(index < capacity % partitions);

@@ -48,7 +48,7 @@ use std::io::{self, Write};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::convert::{KffFile, KmcWriter, Sections};
 use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWriter, Summary};
@@ -61,7 +61,7 @@ use crate::superkmer::{
     BINS, Cutter, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
 };
 use crate::table::{Buckets, PackedCounts, TableSlots, key_bits};
-use crate::{CountFilter, Error, StrandMode};
+use crate::{CountFilter, Error, StrandMode, lock, refused};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
@@ -126,10 +126,7 @@ impl Spill {
         if let Some(file) = self.file.get() {
             return Ok(file);
         }
-        let _creating = self
-            .creating
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let _creating = lock(&self.creating);
         if self.file.get().is_none() {
             let file = TemporaryFile::create(&self.directory)?;
             return Ok(self.file.get_or_init(|| file));
@@ -193,7 +190,7 @@ impl Spill {
         if buffer.len() < written + RECORD_SLACK {
             *buffer = Buckets::new();
             let bytes = (written + RECORD_SLACK).next_multiple_of(PAGE);
-            *buffer = Buckets::zeroed(bytes).map_err(io::Error::other)?;
+            *buffer = Buckets::zeroed(bytes)?;
         }
         self.read(&mut buffer[..written], offset)
     }
@@ -588,11 +585,7 @@ impl Bins {
                 Ok(())
             }
             Err(error) => {
-                let mut failure = self
-                    .failure
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
-                failure.get_or_insert(error);
+                lock(&self.failure).get_or_insert(error);
                 Err(Error::TemporaryFile)
             }
         }
@@ -634,6 +627,8 @@ struct Lease<'a, U: BinCounter> {
     budget: &'a Budget<U>,
     updates: Option<U>,
     reserved: u64,
+    /// Bytes of a bin in memory that were freed meanwhile.
+    freed: u64,
 }
 
 impl<U: BinCounter> Budget<U> {
@@ -663,10 +658,7 @@ impl<U: BinCounter> Budget<U> {
         needed: u64,
         mut free: impl FnMut() -> io::Result<bool>,
     ) -> io::Result<Lease<'_, U>> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut state = lock(&self.state);
         let mut can_free = true;
         let (reused, reserved) = loop {
             let total_pool: u64 = state.pool.iter().map(U::bytes).sum();
@@ -722,10 +714,7 @@ impl<U: BinCounter> Budget<U> {
                 let evicted = state.pool.swap_remove(evict);
                 drop(state);
                 drop(evicted);
-                state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                state = lock(&self.state);
                 continue;
             }
             if can_free {
@@ -733,16 +722,13 @@ impl<U: BinCounter> Budget<U> {
                 // lock: a worker may have released its updates meanwhile.
                 drop(state);
                 can_free = free()?;
-                state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                state = lock(&self.state);
                 continue;
             }
             state = self
                 .released
                 .wait(state)
-                .unwrap_or_else(|poison| poison.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         };
         drop(state);
         let updates = match reused {
@@ -753,16 +739,14 @@ impl<U: BinCounter> Budget<U> {
             budget: self,
             updates: Some(updates),
             reserved,
+            freed: 0,
         })
     }
 
     fn release_raw(&self, updates: Option<U>, reserved: u64, freed_bin_bytes: u64) {
         let mut evicted = None;
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = lock(&self.state);
             state.reserved = state.reserved.saturating_sub(reserved);
             state.limit = state
                 .limit
@@ -784,18 +768,9 @@ impl<U: BinCounter> Budget<U> {
     }
 
     fn credit_bin_bytes(&self, freed_bin_bytes: u64) {
-        if freed_bin_bytes == 0 {
-            return;
+        if freed_bin_bytes > 0 {
+            self.release_raw(None, 0, freed_bin_bytes);
         }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        state.limit = state
-            .limit
-            .saturating_add(freed_bin_bytes)
-            .min(self.max_limit);
-        self.released.notify_all();
     }
 }
 
@@ -807,19 +782,14 @@ impl<U: BinCounter> Lease<'_, U> {
     /// Return the updates to the pool (or drop them if over budget) and
     /// credit any freed in-memory bin bytes to the budget limit.
     fn release(mut self, freed_bin_bytes: u64) {
-        let updates = self.updates.take();
-        let reserved = std::mem::replace(&mut self.reserved, 0);
-        self.budget.release_raw(updates, reserved, freed_bin_bytes);
+        self.freed = freed_bin_bytes;
     }
 }
 
 impl<U: BinCounter> Drop for Lease<'_, U> {
     fn drop(&mut self) {
-        if self.reserved > 0 || self.updates.is_some() {
-            let updates = self.updates.take();
-            let reserved = std::mem::replace(&mut self.reserved, 0);
-            self.budget.release_raw(updates, reserved, 0);
-        }
+        self.budget
+            .release_raw(self.updates.take(), self.reserved, self.freed);
     }
 }
 
@@ -853,16 +823,11 @@ impl DiskCounter {
         directory: &Path,
     ) -> io::Result<Self> {
         if !(1..=MAX_K).contains(&k) || threads == 0 {
-            return Err(io::Error::other(if threads == 0 {
-                Error::InvalidThreads
-            } else {
-                Error::InvalidK
-            }));
+            return Err(if threads == 0 { Error::InvalidThreads } else { Error::InvalidK }.into());
         }
         let bins = Bins::new(k, strand, memory, directory)?;
         let failure = Arc::clone(&bins.failure);
-        let parallel =
-            ParallelCounter::with_bins(k, strand, threads, bins).map_err(io::Error::other)?;
+        let parallel = ParallelCounter::with_bins(k, strand, threads, bins)?;
         Ok(Self { parallel, failure })
     }
 
@@ -906,12 +871,7 @@ impl DiskCounter {
         let (strand, threads) = self.parallel.shape();
         match self.parallel.into_bins() {
             Ok(bins) => Ok(bins.into_counts(strand, threads)),
-            Err(error) => Err(self
-                .failure
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .take()
-                .unwrap_or_else(|| io::Error::other(error))),
+            Err(error) => Err(lock(&self.failure).take().unwrap_or(error.into())),
         }
     }
 }
@@ -1019,10 +979,7 @@ impl DiskCounts {
     /// their own, so this fails after [`DiskCounts::sorted`].
     pub fn write_binary(self, mut writer: impl Write) -> io::Result<Summary> {
         if self.sorted {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "databases are not sorted; dump them sorted instead",
-            ));
+            return Err(refused("databases are not sorted; dump them sorted instead"));
         }
         if self.k > 32 {
             return long::write_binary(self, &mut writer);
@@ -1244,9 +1201,7 @@ impl DiskCounts {
                     let table = table_of(first);
                     let end = rest + keys[rest..].partition_point(|&key| table_of(key) == table);
                     let mut slots = slots[table].lock().map_err(|_| failed())?;
-                    slots
-                        .extend(layout, &keys[rest..end], &counts[rest..end])
-                        .map_err(io::Error::other)?;
+                    slots.extend(layout, &keys[rest..end], &counts[rest..end])?;
                     rest = end;
                 }
                 Ok(())
@@ -1491,10 +1446,10 @@ impl DiskCounts {
                 updates_per_pass
             };
             for pass in 0..passes {
-                updates.reserve(expected).map_err(io::Error::other)?;
+                updates.reserve(expected)?;
                 updates.set_pass(pass, passes);
                 if merging {
-                    merger.reserve(bin.records).map_err(io::Error::other)?;
+                    merger.reserve(bin.records)?;
                 }
                 let mut read = |block: &[u8]| {
                     if merging {
@@ -1512,7 +1467,7 @@ impl DiskCounts {
                     read(&block[..len + RECORD_SLACK])?;
                 }
                 if merging {
-                    updates.finish_merging(&mut merger).map_err(io::Error::other)?;
+                    updates.finish_merging(&mut merger)?;
                     share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
                 }
                 encode(index, updates, &mut output)?;
@@ -1574,17 +1529,17 @@ struct Progress {
 impl Progress {
     /// Wait until no more than `ahead` bins are written before this one.
     fn wait_turn(&self, position: usize, ahead: usize) {
-        let mut turn = self.turn.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut turn = lock(&self.turn);
         while position > turn.saturating_add(ahead) {
             turn = self
                 .turned
                 .wait(turn)
-                .unwrap_or_else(|poison| poison.into_inner());
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
     fn next_turn(&self, position: usize) {
-        *self.turn.lock().unwrap_or_else(|poison| poison.into_inner()) = position;
+        *lock(&self.turn) = position;
         self.turned.notify_all();
     }
 }

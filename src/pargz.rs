@@ -35,9 +35,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use crate::invalid;
+use crate::lock;
 use crate::gzip::{self, GzDecoder, Member, SLACK, Step, Unit, WINDOW};
 
 /// Compressed bytes per chunk.
@@ -157,6 +159,21 @@ pub(crate) fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result
     return std::os::windows::fs::FileExt::seek_read(file, buffer, offset);
 }
 
+/// Read from `file` at `offset` until the buffer is full or the file ends, and
+/// return how much that was.
+pub(crate) fn read_full_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match read_at(file, &mut buffer[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
 /// The file from some byte on.
 struct Source {
     shared: Arc<Shared>,
@@ -183,13 +200,13 @@ enum Job {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        lock(&self.state)
     }
 
     fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
         self.changed
             .wait(state)
-            .unwrap_or_else(|poison| poison.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn close(&self) {
@@ -375,15 +392,7 @@ impl Shared {
             buffer.clear();
             // Zeros follow the end of the file.
             buffer.resize(searched + HEADER, 0);
-            let mut filled = 0;
-            while filled < buffer.len() {
-                match read_at(&self.file, &mut buffer[filled..], offset + filled as u64) {
-                    Ok(0) => break,
-                    Ok(read) => filled += read,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error),
-                }
-            }
+            read_full_at(&self.file, buffer, offset)?;
             if let Some(bit) = find_block(buffer, 8 * searched) {
                 return Ok(Some(offset * 8 + bit as u64));
             }
@@ -499,7 +508,7 @@ impl Shared {
         let too_far =
             |&unit: &u16| unit >= MARKER && usize::from(unit - MARKER) < missing;
         if missing > 0 && units.iter().any(too_far) {
-            return self.fail(&mut self.lock(), gzip::invalid(gzip::BAD_DISTANCE));
+            return self.fail(&mut self.lock(), invalid(gzip::BAD_DISTANCE));
         }
         // The window after it, so that another thread can go on.
         let mut next = Window::empty();
@@ -747,7 +756,7 @@ impl ParallelDecoder {
                 if let Some(trailer) = check.trailer {
                     let checksum = std::mem::take(&mut self.checksum).finalize();
                     if (checksum, std::mem::take(&mut self.length)) != trailer {
-                        return Err(gzip::invalid(gzip::BAD_CHECKSUM));
+                        return Err(invalid(gzip::BAD_CHECKSUM));
                     }
                 }
             }

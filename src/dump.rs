@@ -14,15 +14,15 @@ use crossbeam_channel as channel;
 
 use crate::block::{MAX_RECORDS, SLACK};
 use crate::database::{
-    DatabaseHeader, Decoded, HEADER_BYTES, Keys, Kind, PART_HEADER, PartHeader, Positioned,
-    Section, Sections, Summary, Tail, invalid, unpack_bases,
+    DatabaseHeader, Decoded, HEADER_BYTES, Keys, Kind, PART_HEADER, PartHeader, Positioned, Section,
+    Sections, Summary, Tail, unpack_bases,
 };
 use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row, push_word_rows};
 use crate::convert::LongKeys;
 use crate::sorted::{self, Batch, LongBatch, LongSorter, Sorter};
 use crate::table::{Mixer, key_bits};
 use crate::table_wide::{HighKey, unmix_lo};
-use crate::{CountFilter, Error, OUTPUT_CHUNK};
+use crate::{CountFilter, Error, OUTPUT_CHUNK, refused, invalid};
 
 /// Bytes of sections that a thread reads at a time.
 const READ: usize = 256 * 1024;
@@ -201,6 +201,11 @@ impl Dump {
         self
     }
 
+    /// Refuse a prefix that no k-mer of a database can have.
+    pub(crate) fn check_prefix(&self, header: DatabaseHeader) -> io::Result<()> {
+        Prefix::new(&self.prefix, header).map(drop)
+    }
+
     /// Write k-mers in ascending order (A < C < G < T). They are sorted for
     /// that in about the memory that [`Self::memory`] allows, with the rest in
     /// a temporary file: of 8 bytes per k-mer for k <= 32, and 8 more for every
@@ -337,7 +342,7 @@ impl Dump {
                         let thread = || -> io::Result<()> {
                             let mut own = state();
                             let mut run = Run::default();
-                            let mut decoded = Decoded::new();
+                            let mut decoded = <Box<Decoded>>::default();
                             let mut chosen = Chosen::default();
                             // (Disconnected tickets: the writer has stopped.)
                             while tickets.recv().is_ok() {
@@ -512,14 +517,14 @@ impl Prefix {
         let k = header.k;
         if prefix.len() > k {
             let message = format!("the prefix has {} bases, more than k = {k}", prefix.len());
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            return Err(refused(message));
         }
         let n = k.div_ceil(32);
         let mut words: Vec<(usize, u64, u64)> = Vec::new();
         for (at, &base) in prefix.iter().enumerate() {
             let Some(code) = b"ACGT".iter().position(|&known| known == base) else {
                 let message = "the prefix must be of A, C, G and T";
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+                return Err(refused(message));
             };
             // The first base is the highest of the highest word.
             let bit = 2 * (k - 1 - at);

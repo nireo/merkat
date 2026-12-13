@@ -29,7 +29,7 @@ use crate::histogram::Tallies;
 use crate::sink::{Output, push_row, push_rows, push_wide_row, write_ordered};
 use crate::table::{self, Buckets, PackedCounts};
 use crate::table_wide::{self, HighKey, PackedCountsWide};
-use crate::{CountFilter, Counter, Counts, MAX_WIDE_K, dispatch_wide};
+use crate::{CountFilter, Counter, Counts, MAX_WIDE_K, dispatch_wide, lock};
 
 mod long;
 
@@ -442,9 +442,9 @@ impl Sorter {
                     // Back disk-sort buffers with `Buckets` so large buckets
                     // are unmapped as soon as they finish, before `_admitted`
                     // releases their budget.
-                    let mut words = Buckets::<u64>::zeroed(len).map_err(io::Error::other)?;
+                    let mut words = Buckets::<u64>::zeroed(len)?;
                     let mut scratch = if len >= RADIX_VALUES {
-                        Buckets::<u64>::zeroed(len).map_err(io::Error::other)?
+                        Buckets::<u64>::zeroed(len)?
                     } else {
                         Buckets::new()
                     };
@@ -606,21 +606,14 @@ impl Admission {
 
     /// Stop letting buckets in, and release the threads waiting to enter.
     fn fail(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .2 = true;
+        lock(&self.state).2 = true;
         self.changed.notify_all();
     }
 }
 
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .1 += self.1;
+        lock(&self.0.state).1 += self.1;
         self.0.changed.notify_all();
     }
 }

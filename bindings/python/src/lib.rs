@@ -1,14 +1,14 @@
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Cursor, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::io::{BufReader, Cursor};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use merkat::database::{DatabaseReader, Positioned};
+use merkat::files::{self, OutputFormat};
 use merkat::input::{self, Progress};
 use merkat::{
-    Action, Convert, CountFilter, Counter, CountsAlong, Database, DiskCounter, Dump, Filter,
-    Format, InputStats, Limit, Matrix, ParallelCounter, Profile, ReadsSummary, SetOperation,
-    StrandMode, Summary, kmc_paths,
+    Action, CountFilter, Counter, CountsAlong, Database, DiskCounter, DiskCounts, Dump, Filter,
+    InputStats, Limit, Matrix, ParallelCounter, Profile, ReadsSummary, SetOperation, StrandMode,
 };
 use pyo3::buffer::PyUntypedBuffer;
 use pyo3::exceptions::{
@@ -24,9 +24,6 @@ const IO_BUFFER_SIZE: usize = 64 * 1024;
 const RECORD_BATCH_BYTES: usize = 1024 * 1024;
 const QUERY_BATCH_ITEMS: usize = 4096;
 const SIGNAL_CHECK_STRIDE: usize = 65_536;
-const MIN_DISK_MEMORY: u64 = 64 << 20;
-/// The gzip level of outputs whose names end in '.gz', as `merkat` writes.
-const GZIP_LEVEL: u32 = 4;
 
 fn map_error(error: merkat::Error) -> PyErr {
     match error {
@@ -53,19 +50,18 @@ fn map_io_error(error: std::io::Error) -> PyErr {
     PyErr::from(error)
 }
 
-fn strand_mode(canonical: bool) -> StrandMode {
-    if canonical {
-        StrandMode::Canonical
-    } else {
-        StrandMode::Forward
-    }
+fn make_filter(min_count: u64, max_count: Option<u64>) -> CountFilter {
+    CountFilter { min_count, max_count }
 }
 
-fn make_filter(min_count: u64, max_count: Option<u64>) -> CountFilter {
-    CountFilter {
-        min_count,
-        max_count,
-    }
+/// An error about what was given.
+fn wrong<T>(message: impl Into<String>) -> PyResult<T> {
+    Err(PyValueError::new_err(message.into()))
+}
+
+/// `path` itself rather than an iterable of paths.
+fn is_path(path: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(path.is_instance_of::<PyString>() || path.hasattr("__fspath__")?)
 }
 
 enum SeqBytes<'a> {
@@ -139,7 +135,7 @@ fn reject_single_sequence(obj: &Bound<'_, PyAny>, fn_name: &str) -> PyResult<()>
 }
 
 fn extract_paths(paths: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
-    if paths.is_instance_of::<PyString>() || paths.hasattr("__fspath__")? {
+    if is_path(paths)? {
         return Ok(vec![paths.extract::<PathBuf>()?]);
     }
     if paths.is_instance_of::<PyBytes>() || paths.is_instance_of::<PyByteArray>() {
@@ -147,17 +143,12 @@ fn extract_paths(paths: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
             "paths must be str, os.PathLike, or an iterable of them",
         ));
     }
-    let mut out = Vec::new();
-    for item in paths.try_iter()? {
-        out.push(item?.extract::<PathBuf>()?);
-    }
-    Ok(out)
+    paths.try_iter()?.map(|path| path?.extract()).collect()
 }
 
 #[derive(Clone, Copy)]
 enum PackedBufKind {
-    U64 { big_endian: Option<bool> },
-    I64 { big_endian: Option<bool> },
+    Words { signed: bool, big_endian: Option<bool> },
     Bytes,
 }
 
@@ -170,8 +161,8 @@ fn classify_packed_format(fmt: &str, item_size: usize) -> Option<PackedBufKind> 
         _ => return None,
     };
     match code {
-        b'Q' | b'L' if item_size == 8 => Some(PackedBufKind::U64 { big_endian }),
-        b'q' | b'l' if item_size == 8 => Some(PackedBufKind::I64 { big_endian }),
+        b'Q' | b'L' if item_size == 8 => Some(PackedBufKind::Words { signed: false, big_endian }),
+        b'q' | b'l' if item_size == 8 => Some(PackedBufKind::Words { signed: true, big_endian }),
         b'B' if item_size == 1 => Some(PackedBufKind::Bytes),
         _ => None,
     }
@@ -224,8 +215,9 @@ fn extract_packed_keys(keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
                 }
                 Ok(out)
             }
-            PackedBufKind::U64 { big_endian } => {
+            PackedBufKind::Words { signed, big_endian } => {
                 let stride = buf.strides()[0];
+                let negative = if signed { 1 << 63 } else { 0 };
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
                     // SAFETY: `i < shape[0]` with `item_size == 8` and no suboffsets.
@@ -237,27 +229,10 @@ fn extract_packed_keys(keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
                         Some(false) => u64::from_le_bytes(raw),
                         Some(true) => u64::from_be_bytes(raw),
                     };
-                    out.push(val);
-                }
-                Ok(out)
-            }
-            PackedBufKind::I64 { big_endian } => {
-                let stride = buf.strides()[0];
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    // SAFETY: `i < shape[0]` with `item_size == 8` and no suboffsets.
-                    let raw = unsafe {
-                        std::ptr::read_unaligned(base.offset(i as isize * stride).cast::<[u8; 8]>())
-                    };
-                    let val = match big_endian {
-                        None => i64::from_ne_bytes(raw),
-                        Some(false) => i64::from_le_bytes(raw),
-                        Some(true) => i64::from_be_bytes(raw),
-                    };
-                    if val < 0 {
-                        return Err(PyValueError::new_err("packed keys must be non-negative"));
+                    if val & negative != 0 {
+                        return wrong("packed keys must be non-negative");
                     }
-                    out.push(val as u64);
+                    out.push(val);
                 }
                 Ok(out)
             }
@@ -269,66 +244,19 @@ fn extract_packed_keys(keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
             "expected a uint64 buffer or iterable of ints, not str",
         ));
     }
-    let mut vec = Vec::new();
-    for item in keys.try_iter()? {
-        vec.push(item?.extract::<u64>()?);
-    }
-    Ok(vec)
-}
-
-fn check_output_path(inputs: &[PathBuf], output: &Path) -> PyResult<()> {
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::metadata(parent).map_err(map_io_error)?;
-    }
-    let output_canonical = match std::fs::canonicalize(output) {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(map_io_error(error)),
-    };
-    for input in inputs {
-        if let Ok(input_canonical) = std::fs::canonicalize(input)
-            && input_canonical == output_canonical
-        {
-            return Err(PyValueError::new_err("output must not be an input file"));
-        }
-    }
-    Ok(())
+    keys.try_iter()?.map(|key| key?.extract()).collect()
 }
 
 fn parse_memory_size(value: &Bound<'_, PyAny>) -> PyResult<u64> {
-    if let Ok(int_val) = value.cast::<PyInt>() {
-        let size: u64 = int_val.extract()?;
-        if size < MIN_DISK_MEMORY {
-            return Err(PyValueError::new_err(
-                "memory must be at least 64 MiB (67108864 bytes)",
-            ));
+    if value.is_instance_of::<PyInt>() {
+        let size: u64 = value.extract()?;
+        if size < files::MIN_MEMORY {
+            return wrong("memory must be at least 64 MiB (67108864 bytes)");
         }
         return Ok(size);
     }
-    if let Ok(str_val) = value.cast::<PyString>() {
-        let s = str_val.to_str()?;
-        let digits = s.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let shift = match s[digits.len()..].to_ascii_uppercase().as_str() {
-            "" | "B" => 0,
-            "K" | "KB" | "KIB" => 10,
-            "M" | "MB" | "MIB" => 20,
-            "G" | "GB" | "GIB" => 30,
-            "T" | "TB" | "TIB" => 40,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "expected a byte count or size string such as '4G' or '500M'",
-                ));
-            }
-        };
-        let size = digits
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| n.checked_mul(1 << shift))
-            .filter(|&n| n >= MIN_DISK_MEMORY)
-            .ok_or_else(|| {
-                PyValueError::new_err("expected a memory size of at least 64M, such as '4G'")
-            })?;
-        return Ok(size);
+    if let Ok(value) = value.cast::<PyString>() {
+        return files::parse_size(value.to_str()?).or_else(wrong);
     }
     Err(PyTypeError::new_err(
         "memory must be an int (bytes) or str (such as '4G' or '500M')",
@@ -339,18 +267,14 @@ fn parse_memory_size(value: &Bound<'_, PyAny>) -> PyResult<u64> {
 fn threads_or_all(threads: Option<usize>) -> PyResult<usize> {
     match threads {
         Some(0) => Err(map_error(merkat::Error::InvalidThreads)),
-        Some(threads) => Ok(threads),
-        None => Ok(std::thread::available_parallelism().map_or(1, usize::from)),
+        threads => Ok(threads.unwrap_or_else(files::all_cores)),
     }
 }
 
 /// The bytes of `memory`, or three quarters of the machine's if it is `None`,
 /// as `merkat count` takes.
 fn memory_or_default(memory: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
-    match memory {
-        Some(memory) => parse_memory_size(memory),
-        None => Ok((merkat::total_memory() / 4 * 3).max(MIN_DISK_MEMORY)),
-    }
+    memory.map_or_else(|| Ok(files::default_memory()), parse_memory_size)
 }
 
 fn py_bool(value: bool) -> &'static str {
@@ -365,10 +289,8 @@ fn signal_progress_callback(
     move |_| {
         let err = Python::attach(|py| py.check_signals().err());
         if let Some(py_err) = err {
-            let mut slot = interrupted.lock().unwrap_or_else(|p| p.into_inner());
-            if slot.is_none() {
-                *slot = Some(py_err);
-            }
+            let mut slot = interrupted.lock().unwrap_or_else(PoisonError::into_inner);
+            slot.get_or_insert(py_err);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Interrupted,
                 "interrupted by signal",
@@ -382,10 +304,57 @@ fn finish_with_signal<T>(
     result: std::io::Result<T>,
     interrupted: Mutex<Option<PyErr>>,
 ) -> PyResult<T> {
-    if let Some(py_err) = interrupted.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        return Err(py_err);
+    match interrupted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        Some(error) => Err(error),
+        None => result.map_err(map_io_error),
     }
-    result.map_err(map_io_error)
+}
+
+/// The count of a k-mer, or `default` if there is none.
+fn count_or_default(py: Python<'_>, count: u64, default: GetDefault) -> PyResult<Py<PyAny>> {
+    match (count, default) {
+        (0, GetDefault::Value(value)) => Ok(value),
+        (count, _) => Ok(count.into_pyobject(py)?.into_any().unbind()),
+    }
+}
+
+/// A k-mer, as a `str`.
+fn py_kmer<'py>(py: Python<'py>, kmer: &[u8]) -> Bound<'py, PyString> {
+    PyString::new(py, std::str::from_utf8(kmer).expect("k-mers are ASCII"))
+}
+
+/// Refuse packed k-mers of more bases than a word has.
+fn check_packed(k: usize, what: &str) -> PyResult<()> {
+    match k {
+        ..=32 => Ok(()),
+        _ => wrong(format!("packed {what} require k <= 32")),
+    }
+}
+
+fn out_of_range(k: usize) -> PyErr {
+    PyValueError::new_err(format!("packed key out of range for k={k}"))
+}
+
+/// Two bytearrays of `n` pieces each, of `key` bytes and of eight, which
+/// `fill` writes without the GIL.
+fn export_buffers<'py>(
+    py: Python<'py>,
+    n: usize,
+    key: usize,
+    fill: impl FnOnce(std::slice::ChunksExactMut<'_, u8>, std::slice::ChunksExactMut<'_, u8>) + Send,
+) -> PyResult<(Bound<'py, PyByteArray>, Bound<'py, PyByteArray>)> {
+    let buffer = |size: usize| {
+        let bytes = n.checked_mul(size);
+        let bytes = bytes.ok_or_else(|| PyMemoryError::new_err("export buffer size overflow"))?;
+        PyByteArray::new_with(py, bytes, |_| Ok(()))
+    };
+    let (keys, counts) = (buffer(key)?, buffer(8)?);
+    // SAFETY: Both bytearrays are freshly created, not GC-tracked,
+    // exclusively owned by this stack frame (unreachable from Python),
+    // and kept alive across `detach`.
+    let (key_bytes, count_bytes) = unsafe { (keys.as_bytes_mut(), counts.as_bytes_mut()) };
+    py.detach(|| fill(key_bytes.chunks_exact_mut(key), count_bytes.chunks_exact_mut(8)));
+    Ok((keys, counts))
 }
 
 /// Sentinel allowing `Counter.get(kmer, default=0)` to distinguish an omitted
@@ -428,11 +397,7 @@ impl PyInputStats {
 }
 
 /// The bytes of `counts`, as native-endian `uint64`.
-fn counts_buffer<'py>(
-    py: Python<'py>,
-    counts: PyResult<Vec<u64>>,
-) -> PyResult<Bound<'py, PyByteArray>> {
-    let counts = counts?;
+fn counts_buffer<'py>(py: Python<'py>, counts: Vec<u64>) -> PyResult<Bound<'py, PyByteArray>> {
     let length = counts
         .len()
         .checked_mul(8)
@@ -445,42 +410,51 @@ fn counts_buffer<'py>(
     })
 }
 
-/// The k-mers of an iterable, one after the other, and where each ends.
-fn extract_kmers(
-    py: Python<'_>,
-    kmers: &Bound<'_, PyAny>,
-    batch: usize,
-    mut look_up: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
-) -> PyResult<()> {
-    extract_sequences(py, kmers, "get_many()", batch, &mut look_up)
+/// How many of the sequences of an iterable are taken at a time.
+struct Batch {
+    items: usize,
+    bytes: usize,
 }
 
-/// The sequences of an iterable, one after the other, and where each ends,
-/// `batch` of them at a time.
+const ALL: Batch = Batch { items: usize::MAX, bytes: usize::MAX };
+const RECORDS: Batch = Batch { items: usize::MAX, bytes: RECORD_BATCH_BYTES };
+const QUERIES: Batch = Batch { items: QUERY_BATCH_ITEMS, bytes: usize::MAX };
+
+/// Hand the sequences of an iterable, one after the other, and where each
+/// ends to `take`, a batch of them at a time.
 fn extract_sequences(
     py: Python<'_>,
-    kmers: &Bound<'_, PyAny>,
+    sequences: &Bound<'_, PyAny>,
     name: &str,
-    batch: usize,
-    mut look_up: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
+    batch: Batch,
+    mut take: impl FnMut(&[u8], &[usize]) -> PyResult<()>,
 ) -> PyResult<()> {
-    reject_single_sequence(kmers, name)?;
+    reject_single_sequence(sequences, name)?;
     let (mut bytes, mut ends) = (Vec::new(), Vec::new());
-    for (index, item) in kmers.try_iter()?.enumerate() {
+    for (index, item) in sequences.try_iter()?.enumerate() {
         if index.is_multiple_of(SIGNAL_CHECK_STRIDE) {
             py.check_signals()?;
         }
         let item = item?;
-        bytes.extend_from_slice(extract_seq_bytes(&item)?.as_slice());
-        ends.push(bytes.len());
-        if ends.len() >= batch {
-            look_up(&bytes, &ends)?;
+        let sequence = extract_seq_bytes(&item)?;
+        let sequence = sequence.as_slice();
+        // Not worth a copy, if it is a batch of its own.
+        let alone = sequence.len() >= batch.bytes;
+        if !alone {
+            bytes.extend_from_slice(sequence);
+            ends.push(bytes.len());
+        }
+        if !ends.is_empty() && (alone || ends.len() >= batch.items || bytes.len() >= batch.bytes) {
+            take(&bytes, &ends)?;
             bytes.clear();
             ends.clear();
         }
+        if alone {
+            take(sequence, &[sequence.len()])?;
+        }
     }
     if !ends.is_empty() {
-        look_up(&bytes, &ends)?;
+        take(&bytes, &ends)?;
     }
     Ok(())
 }
@@ -506,10 +480,8 @@ struct PyDatabase {
 
 impl PyDatabase {
     fn get_open(&self) -> PyResult<Arc<Database>> {
-        let inner = self.inner.lock().unwrap_or_else(|poison| poison.into_inner());
-        inner
-            .clone()
-            .ok_or_else(|| PyValueError::new_err("database is closed"))
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.clone().map_or_else(|| wrong("database is closed"), Ok)
     }
 
     fn count(&self, kmer: &Bound<'_, PyAny>) -> PyResult<u64> {
@@ -519,9 +491,7 @@ impl PyDatabase {
 
     fn get_open_packed(&self) -> PyResult<Arc<Database>> {
         let database = self.get_open()?;
-        if database.k() > 32 {
-            return Err(PyValueError::new_err("packed queries require k <= 32"));
-        }
+        check_packed(database.k(), "queries")?;
         Ok(database)
     }
 
@@ -543,7 +513,7 @@ impl PyDatabase {
         let database = self.get_open()?;
         let mut along = None;
         let name = "counts_along_many()";
-        extract_sequences(py, sequences, name, usize::MAX, |bytes, ends| {
+        extract_sequences(py, sequences, name, ALL, |bytes, ends| {
             let counts = py.detach(|| database.counts_along_many(pieces(bytes, ends)));
             along = Some(counts.map_err(map_io_error)?);
             Ok(())
@@ -584,7 +554,7 @@ impl PyDatabase {
 
     #[getter]
     fn canonical(&self) -> PyResult<bool> {
-        Ok(self.get_open()?.header().strand == StrandMode::Canonical)
+        Ok(self.get_open()?.header().strand.is_canonical())
     }
 
     /// The least count of the k-mers that were kept.
@@ -624,10 +594,7 @@ impl PyDatabase {
         kmer: &Bound<'_, PyAny>,
         default: GetDefault,
     ) -> PyResult<Py<PyAny>> {
-        match (self.count(kmer)?, default) {
-            (0, GetDefault::Value(value)) => Ok(value),
-            (count, _) => Ok(count.into_pyobject(py)?.into_any().unbind()),
-        }
+        count_or_default(py, self.count(kmer)?, default)
     }
 
     /// Look up many k-mers at once, returning a `list[int]` in input order.
@@ -636,7 +603,7 @@ impl PyDatabase {
     fn get_many(&self, py: Python<'_>, kmers: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
         let database = self.get_open()?;
         let mut results = Vec::new();
-        extract_kmers(py, kmers, usize::MAX, |bytes, ends| {
+        extract_sequences(py, kmers, "get_many()", ALL, |bytes, ends| {
             results = py
                 .detach(|| database.get_many(pieces(bytes, ends)))
                 .map_err(map_io_error)?;
@@ -650,8 +617,7 @@ impl PyDatabase {
     fn get_packed(&self, key: u64) -> PyResult<u64> {
         let database = self.get_open_packed()?;
         if database.k() < 32 && key >> (2 * database.k()) != 0 {
-            let message = format!("packed key out of range for k={}", database.k());
-            return Err(PyValueError::new_err(message));
+            return Err(out_of_range(database.k()));
         }
         database.get_packed(key).map_err(map_io_error)
     }
@@ -668,7 +634,7 @@ impl PyDatabase {
         py: Python<'py>,
         keys: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyByteArray>> {
-        counts_buffer(py, self.many_packed(py, keys))
+        counts_buffer(py, self.many_packed(py, keys)?)
     }
 
     /// The counts of all k-mers of a sequence, from its first on. K-mers with
@@ -684,7 +650,7 @@ impl PyDatabase {
         py: Python<'py>,
         sequence: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyByteArray>> {
-        counts_buffer(py, self.along(py, sequence))
+        counts_buffer(py, self.along(py, sequence)?)
     }
 
     /// The counts of all k-mers of every sequence of an iterable, a list for
@@ -713,7 +679,7 @@ impl PyDatabase {
     ) -> PyResult<(Bound<'py, PyByteArray>, Bound<'py, PyByteArray>)> {
         let (counts, ends) = self.along_many(py, sequences)?.into_parts();
         let ends = ends.into_iter().map(|end| end as u64).collect();
-        Ok((counts_buffer(py, Ok(counts))?, counts_buffer(py, Ok(ends))?))
+        Ok((counts_buffer(py, counts)?, counts_buffer(py, ends)?))
     }
 
     /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs,
@@ -755,26 +721,12 @@ impl PyDatabase {
         prefix: Option<&str>,
     ) -> PyResult<()> {
         let database = self.get_open()?;
-        check_output_path(std::slice::from_ref(&self.path), &path)?;
-        let prefix = prefix.unwrap_or_default();
-        let (bases, k) = (prefix.len(), database.k());
-        if bases > k {
-            let message = format!("the prefix has {bases} bases, more than k = {k}");
-            return Err(PyValueError::new_err(message));
-        }
-        if !prefix.bytes().all(|base| b"ACGTacgt".contains(&base)) {
-            return Err(PyValueError::new_err("the prefix must be of A, C, G and T"));
-        }
         let dump = Dump::new(self.threads)
             .filter(make_filter(min_count, max_count))
-            .prefix(prefix.as_bytes())
+            .prefix(prefix.unwrap_or_default().as_bytes())
             .sorted(sorted);
-        py.detach(|| -> std::io::Result<()> {
-            let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path)?);
-            dump.write_file_tsv(database.file(), &mut writer)?;
-            writer.flush()
-        })
-        .map_err(map_io_error)
+        py.detach(|| files::write_dump(&database, &dump, &self.path, &path))
+            .map_err(map_io_error)
     }
 
     /// Verify the checksums of everything, which takes reading all of it.
@@ -785,7 +737,7 @@ impl PyDatabase {
     }
 
     fn close(&self) {
-        *self.inner.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -807,7 +759,7 @@ impl PyDatabase {
             Ok(database) => format!(
                 "Database(k={}, canonical={}, len={})",
                 database.k(),
-                py_bool(database.header().strand == StrandMode::Canonical),
+                py_bool(database.header().strand.is_canonical()),
                 database.len()
             ),
             Err(_) => "Database(closed)".to_owned(),
@@ -834,8 +786,7 @@ impl PyDatabaseIterator {
         };
         match reader.next_entry() {
             Ok(Some((kmer, count))) => {
-                let kmer = std::str::from_utf8(kmer).expect("k-mers are ASCII");
-                let kmer = PyString::new(py, kmer);
+                let kmer = py_kmer(py, kmer);
                 Ok(Some(if self.with_counts {
                     (kmer, count).into_pyobject(py)?.into_any().unbind()
                 } else {
@@ -860,12 +811,45 @@ struct PyCounter {
     inner: Counter,
 }
 
+impl PyCounter {
+    fn count(&self, kmer: &Bound<'_, PyAny>) -> PyResult<u64> {
+        Ok(self.inner.get(extract_seq_bytes(kmer)?.as_slice()))
+    }
+
+    fn stream_files(&mut self, py: Python<'_>, paths: &[PathBuf]) -> PyResult<PyInputStats> {
+        let interrupted = Mutex::new(None);
+        let result = py.detach(|| {
+            let cb = signal_progress_callback(&interrupted);
+            let mut stream = input::Stream::serial(&mut self.inner).with_progress(&cb);
+            paths.iter().try_for_each(|path| stream.add_file(path))?;
+            stream.finish()
+        });
+        Ok(finish_with_signal(result, interrupted)?.into())
+    }
+
+    /// Hand every k-mer within the limits, and its count, to `take`.
+    fn each<'py>(
+        &self,
+        py: Python<'py>,
+        filter: CountFilter,
+        mut take: impl FnMut(Bound<'py, PyString>, u64) -> PyResult<()>,
+    ) -> PyResult<()> {
+        for (i, (kmer, count)) in self.inner.counts_filtered(filter).enumerate() {
+            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
+                py.check_signals()?;
+            }
+            take(py_kmer(py, &kmer), count)?;
+        }
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl PyCounter {
     #[new]
     #[pyo3(signature = (k, *, canonical = true, capacity = 0))]
     fn new(k: usize, canonical: bool, capacity: usize) -> PyResult<Self> {
-        let inner = Counter::with_capacity(k, strand_mode(canonical), capacity).map_err(map_error)?;
+        let inner = Counter::with_capacity(k, StrandMode::of(canonical), capacity).map_err(map_error)?;
         Ok(Self { inner })
     }
 
@@ -876,7 +860,7 @@ impl PyCounter {
 
     #[getter]
     fn canonical(&self) -> bool {
-        self.inner.strand() == StrandMode::Canonical
+        self.inner.strand().is_canonical()
     }
 
     fn __len__(&self) -> usize {
@@ -888,13 +872,11 @@ impl PyCounter {
     }
 
     fn __contains__(&self, kmer: &Bound<'_, PyAny>) -> PyResult<bool> {
-        let bytes = extract_seq_bytes(kmer)?;
-        Ok(self.inner.get(bytes.as_slice()) > 0)
+        Ok(self.count(kmer)? > 0)
     }
 
     fn __getitem__(&self, kmer: &Bound<'_, PyAny>) -> PyResult<u64> {
-        let bytes = extract_seq_bytes(kmer)?;
-        Ok(self.inner.get(bytes.as_slice()))
+        self.count(kmer)
     }
 
     /// Iterate over all k-mer strings. Note: materializes the key list in
@@ -908,7 +890,7 @@ impl PyCounter {
         format!(
             "Counter(k={}, canonical={}, distinct={})",
             self.inner.k(),
-            py_bool(self.inner.strand() == StrandMode::Canonical),
+            py_bool(self.inner.strand().is_canonical()),
             self.inner.len()
         )
     }
@@ -946,75 +928,20 @@ impl PyCounter {
 
     /// Count all valid k-mers across an iterable of DNA records.
     fn add_records(&mut self, py: Python<'_>, records: &Bound<'_, PyAny>) -> PyResult<()> {
-        reject_single_sequence(records, "add_records()")?;
-        let mut buf = Vec::with_capacity(RECORD_BATCH_BYTES);
-        let mut ends = Vec::new();
-        let flush =
-            |counter: &mut Counter, buf: &mut Vec<u8>, ends: &mut Vec<usize>| -> PyResult<()> {
-                if ends.is_empty() {
-                    return Ok(());
-                }
-                let result = py.detach(|| {
-                    let mut start = 0;
-                    let slices = ends.iter().map(|&end| {
-                        let slice = &buf[start..end];
-                        start = end;
-                        slice
-                    });
-                    counter.add_records(slices)
-                });
-                buf.clear();
-                ends.clear();
-                result.map_err(map_error)
-            };
-
-        for (i, item) in records.try_iter()?.enumerate() {
-            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-                py.check_signals()?;
-            }
-            let item = item?;
-            let bytes = extract_seq_bytes(&item)?;
-            let slice = bytes.as_slice();
-            if slice.len() >= RECORD_BATCH_BYTES {
-                flush(&mut self.inner, &mut buf, &mut ends)?;
-                py.detach(|| self.inner.add_record(slice))
-                    .map_err(map_error)?;
-                continue;
-            }
-            buf.extend_from_slice(slice);
-            ends.push(buf.len());
-            if buf.len() >= RECORD_BATCH_BYTES {
-                flush(&mut self.inner, &mut buf, &mut ends)?;
-            }
-        }
-        flush(&mut self.inner, &mut buf, &mut ends)
+        extract_sequences(py, records, "add_records()", RECORDS, |bytes, ends| {
+            py.detach(|| self.inner.add_records(pieces(bytes, ends)))
+                .map_err(map_error)
+        })
     }
 
     /// Stream FASTA/FASTQ records (plain or gzipped) from `path` into this counter.
     fn add_file(&mut self, py: Python<'_>, path: PathBuf) -> PyResult<PyInputStats> {
-        let interrupted = Mutex::new(None);
-        let result = py.detach(|| {
-            let cb = signal_progress_callback(&interrupted);
-            let mut stream = input::Stream::serial(&mut self.inner).with_progress(&cb);
-            stream.add_file(&path)?;
-            stream.finish()
-        });
-        Ok(finish_with_signal(result, interrupted)?.into())
+        self.stream_files(py, &[path])
     }
 
     /// Stream FASTA/FASTQ records (plain or gzipped) from `paths` into this counter.
     fn add_files(&mut self, py: Python<'_>, paths: &Bound<'_, PyAny>) -> PyResult<PyInputStats> {
-        let paths = extract_paths(paths)?;
-        let interrupted = Mutex::new(None);
-        let result = py.detach(|| {
-            let cb = signal_progress_callback(&interrupted);
-            let mut stream = input::Stream::serial(&mut self.inner).with_progress(&cb);
-            for path in &paths {
-                stream.add_file(path)?;
-            }
-            stream.finish()
-        });
-        Ok(finish_with_signal(result, interrupted)?.into())
+        self.stream_files(py, &extract_paths(paths)?)
     }
 
     /// Merge all counts from `other` into this counter, leaving `other` empty.
@@ -1027,7 +954,7 @@ impl PyCounter {
         other: &Bound<'_, PyCounter>,
     ) -> PyResult<()> {
         if slf.as_ptr() == other.as_ptr() {
-            return Err(PyValueError::new_err("cannot merge a Counter into itself"));
+            return wrong("cannot merge a Counter into itself");
         }
         let mut this = slf.try_borrow_mut()?;
         let mut other_ref = other.try_borrow_mut()?;
@@ -1054,21 +981,13 @@ impl PyCounter {
         kmer: &Bound<'_, PyAny>,
         default: GetDefault,
     ) -> PyResult<Py<PyAny>> {
-        let bytes = extract_seq_bytes(kmer)?;
-        let count = self.inner.get(bytes.as_slice());
-        if count > 0 {
-            return Ok(count.into_pyobject(py)?.into_any().unbind());
-        }
-        match default {
-            GetDefault::Zero => Ok(0_u64.into_pyobject(py)?.into_any().unbind()),
-            GetDefault::Value(value) => Ok(value),
-        }
+        count_or_default(py, self.count(kmer)?, default)
     }
 
     /// Look up many k-mers at once, returning a `list[int]` in input order.
     fn get_many(&self, py: Python<'_>, kmers: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
         let mut results = Vec::new();
-        extract_kmers(py, kmers, QUERY_BATCH_ITEMS, |bytes, ends| {
+        extract_sequences(py, kmers, "get_many()", QUERIES, |bytes, ends| {
             results.extend(py.detach(|| self.inner.get_many(pieces(bytes, ends))));
             Ok(())
         })?;
@@ -1078,15 +997,10 @@ impl PyCounter {
     /// Look up a 2-bit packed k-mer (`k <= 32`). Raises `ValueError` if
     /// `k > 32` or if `key` has nonzero bits above `2 * k`.
     fn get_packed(&self, key: u64) -> PyResult<u64> {
-        if self.inner.k() > 32 {
-            return Err(PyValueError::new_err("packed queries require k <= 32"));
-        }
-        self.inner.get_packed(key).ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "packed key out of range for k={}",
-                self.inner.k()
-            ))
-        })
+        check_packed(self.inner.k(), "queries")?;
+        self.inner
+            .get_packed(key)
+            .ok_or_else(|| out_of_range(self.inner.k()))
     }
 
     /// Look up many 2-bit packed k-mers (`k <= 32`), returning a `list[int]`.
@@ -1096,9 +1010,7 @@ impl PyCounter {
     /// (such as from `to_packed_buffers()`), or an iterable of ints. Out-of-range
     /// keys yield `0`.
     fn get_packed_many(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-        if self.inner.k() > 32 {
-            return Err(PyValueError::new_err("packed queries require k <= 32"));
-        }
+        check_packed(self.inner.k(), "queries")?;
         let key_vec = extract_packed_keys(keys)?;
         Ok(py
             .detach(|| self.inner.get_packed_many(&key_vec))
@@ -1112,29 +1024,7 @@ impl PyCounter {
         py: Python<'py>,
         keys: &Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyByteArray>> {
-        if self.inner.k() > 32 {
-            return Err(PyValueError::new_err("packed queries require k <= 32"));
-        }
-        let key_vec = extract_packed_keys(keys)?;
-        let byte_len = key_vec
-            .len()
-            .checked_mul(8)
-            .ok_or_else(|| PyMemoryError::new_err("query result buffer size overflow"))?;
-        let out_ba = PyByteArray::new_with(py, byte_len, |_| Ok(()))?;
-        // SAFETY: `out_ba` is freshly created, not GC-tracked, exclusively owned
-        // by this stack frame, and kept alive across `detach`.
-        let out_buf = unsafe { out_ba.as_bytes_mut() };
-        py.detach(|| {
-            let counts = self
-                .inner
-                .get_packed_many(&key_vec)
-                .expect("k <= 32 verified");
-            for (i, count) in counts.into_iter().enumerate() {
-                let offset = i * 8;
-                out_buf[offset..offset + 8].copy_from_slice(&count.to_ne_bytes());
-            }
-        });
-        Ok(out_ba)
+        counts_buffer(py, self.get_packed_many(py, keys)?)
     }
 
     /// Return the k-mer count spectrum as sorted `(count, frequency)` pairs.
@@ -1146,12 +1036,8 @@ impl PyCounter {
     /// ties broken alphabetically).
     fn top_k<'py>(&self, py: Python<'py>, n: usize) -> PyResult<Bound<'py, PyList>> {
         let entries = py.detach(|| self.inner.top_k(n));
-        let mut items = Vec::with_capacity(entries.len());
-        for (kmer, count) in entries {
-            let s = std::str::from_utf8(&kmer).expect("k-mers are ASCII");
-            items.push((PyString::new(py, s), count));
-        }
-        PyList::new(py, items)
+        let items = entries.iter().map(|(kmer, count)| (py_kmer(py, kmer), *count));
+        PyList::new(py, items.collect::<Vec<_>>())
     }
 
     /// Count distinct k-mers whose count falls within `[min_count, max_count]`.
@@ -1171,13 +1057,7 @@ impl PyCounter {
     ) -> PyResult<Bound<'py, PyList>> {
         let filter = make_filter(min_count, max_count);
         let list = PyList::empty(py);
-        for (i, (kmer, count)) in self.inner.counts_filtered(filter).enumerate() {
-            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-                py.check_signals()?;
-            }
-            let s = std::str::from_utf8(&kmer).expect("k-mers are ASCII");
-            list.append((PyString::new(py, s), count))?;
-        }
+        self.each(py, filter, |kmer, count| list.append((kmer, count)))?;
         Ok(list)
     }
 
@@ -1191,13 +1071,7 @@ impl PyCounter {
     ) -> PyResult<Bound<'py, PyList>> {
         let filter = make_filter(min_count, max_count);
         let list = PyList::empty(py);
-        for (i, (kmer, _)) in self.inner.counts_filtered(filter).enumerate() {
-            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-                py.check_signals()?;
-            }
-            let s = std::str::from_utf8(&kmer).expect("k-mers are ASCII");
-            list.append(PyString::new(py, s))?;
-        }
+        self.each(py, filter, |kmer, _| list.append(kmer))?;
         Ok(list)
     }
 
@@ -1223,13 +1097,7 @@ impl PyCounter {
     ) -> PyResult<Bound<'py, PyDict>> {
         let filter = make_filter(min_count, max_count);
         let dict = PyDict::new(py);
-        for (i, (kmer, count)) in self.inner.counts_filtered(filter).enumerate() {
-            if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-                py.check_signals()?;
-            }
-            let s = std::str::from_utf8(&kmer).expect("k-mers are ASCII");
-            dict.set_item(PyString::new(py, s), count)?;
-        }
+        self.each(py, filter, |kmer, count| dict.set_item(kmer, count))?;
         Ok(dict)
     }
 
@@ -1242,33 +1110,17 @@ impl PyCounter {
         min_count: u64,
         max_count: Option<u64>,
     ) -> PyResult<(Bound<'py, PyByteArray>, Bound<'py, PyByteArray>)> {
-        if self.inner.k() > 32 {
-            return Err(PyValueError::new_err("packed export requires k <= 32"));
-        }
+        check_packed(self.inner.k(), "exports")?;
         let filter = make_filter(min_count, max_count);
         let n = py.detach(|| self.inner.len_filtered(filter));
-        let byte_len = n
-            .checked_mul(8)
-            .ok_or_else(|| PyMemoryError::new_err("export buffer size overflow"))?;
-        let keys_ba = PyByteArray::new_with(py, byte_len, |_| Ok(()))?;
-        let counts_ba = PyByteArray::new_with(py, byte_len, |_| Ok(()))?;
-        // SAFETY: Both bytearrays are freshly created, not GC-tracked,
-        // exclusively owned by this stack frame (unreachable from Python),
-        // and kept alive across `detach`.
-        let (keys_buf, counts_buf) =
-            unsafe { (keys_ba.as_bytes_mut(), counts_ba.as_bytes_mut()) };
-        py.detach(|| {
-            let iter = self
-                .inner
-                .packed_counts_filtered(filter)
-                .expect("k <= 32 verified");
-            for (i, (key, count)) in iter.enumerate() {
-                let offset = i * 8;
-                keys_buf[offset..offset + 8].copy_from_slice(&key.to_ne_bytes());
-                counts_buf[offset..offset + 8].copy_from_slice(&count.to_ne_bytes());
+        export_buffers(py, n, 8, |keys, counts| {
+            let entries = self.inner.packed_counts_filtered(filter);
+            let entries = entries.expect("k <= 32 verified");
+            for (((key, count), to), counted) in entries.zip(keys).zip(counts) {
+                to.copy_from_slice(&key.to_ne_bytes());
+                counted.copy_from_slice(&count.to_ne_bytes());
             }
-        });
-        Ok((keys_ba, counts_ba))
+        })
     }
 
     /// Export matching entries (any `k`) as a `(keys, counts)` pair of raw
@@ -1281,29 +1133,15 @@ impl PyCounter {
         min_count: u64,
         max_count: Option<u64>,
     ) -> PyResult<(Bound<'py, PyByteArray>, Bound<'py, PyByteArray>)> {
-        let k = self.inner.k();
         let filter = make_filter(min_count, max_count);
         let n = py.detach(|| self.inner.len_filtered(filter));
-        let keys_len = n
-            .checked_mul(k)
-            .ok_or_else(|| PyMemoryError::new_err("export buffer size overflow"))?;
-        let counts_len = n
-            .checked_mul(8)
-            .ok_or_else(|| PyMemoryError::new_err("export buffer size overflow"))?;
-        let keys_ba = PyByteArray::new_with(py, keys_len, |_| Ok(()))?;
-        let counts_ba = PyByteArray::new_with(py, counts_len, |_| Ok(()))?;
-        // SAFETY: Freshly created, non-GC-tracked, unshared bytearrays kept alive across `detach`.
-        let (keys_buf, counts_buf) =
-            unsafe { (keys_ba.as_bytes_mut(), counts_ba.as_bytes_mut()) };
-        py.detach(|| {
-            for (i, (kmer, count)) in self.inner.counts_filtered(filter).enumerate() {
-                let k_off = i * k;
-                let c_off = i * 8;
-                keys_buf[k_off..k_off + k].copy_from_slice(&kmer);
-                counts_buf[c_off..c_off + 8].copy_from_slice(&count.to_ne_bytes());
+        export_buffers(py, n, self.inner.k(), |keys, counts| {
+            let entries = self.inner.counts_filtered(filter);
+            for (((kmer, count), to), counted) in entries.zip(keys).zip(counts) {
+                to.copy_from_slice(&kmer);
+                counted.copy_from_slice(&count.to_ne_bytes());
             }
-        });
-        Ok((keys_ba, counts_ba))
+        })
     }
 
     /// Export matching entries as NumPy arrays `(keys, counts)` backed directly
@@ -1343,12 +1181,8 @@ impl PyCounter {
         max_count: Option<u64>,
     ) -> PyResult<()> {
         let filter = make_filter(min_count, max_count);
-        py.detach(|| -> std::io::Result<()> {
-            let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path)?);
-            self.inner.write_tsv_filtered(filter, &mut writer)?;
-            writer.flush()
-        })
-        .map_err(map_io_error)?;
+        let write = || files::write_file(&path, |file| self.inner.write_tsv_filtered(filter, file));
+        py.detach(write).map_err(map_io_error)?;
         Ok(())
     }
 
@@ -1362,12 +1196,8 @@ impl PyCounter {
         max_count: Option<u64>,
     ) -> PyResult<()> {
         let filter = make_filter(min_count, max_count);
-        py.detach(|| -> std::io::Result<()> {
-            let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(&path)?);
-            self.inner.write_binary_filtered(filter, &mut writer)?;
-            writer.flush()
-        })
-        .map_err(map_io_error)?;
+        let write = || files::write_file(&path, |file| self.inner.write_binary_filtered(filter, file));
+        py.detach(write).map_err(map_io_error)?;
         Ok(())
     }
 
@@ -1397,94 +1227,64 @@ fn count_files(
     capacity: usize,
 ) -> PyResult<PyCounter> {
     let threads = threads_or_all(threads)?;
-    if readers == 0 {
-        return Err(PyValueError::new_err("readers must be greater than zero"));
-    }
+    check_readers(readers)?;
     let paths = extract_paths(paths)?;
-    let strand = strand_mode(canonical);
+    let strand = StrandMode::of(canonical);
     let interrupted = Mutex::new(None);
-    let inner = py.detach(|| -> PyResult<Counter> {
+    let result = py.detach(|| -> std::io::Result<Counter> {
         let cb = signal_progress_callback(&interrupted);
         if threads == 1 {
-            let mut counter = Counter::with_capacity(k, strand, capacity).map_err(map_error)?;
+            let mut counter = Counter::with_capacity(k, strand, capacity)?;
             let mut stream = input::Stream::serial(&mut counter).with_progress(&cb);
-            for path in &paths {
-                stream.add_file(path).map_err(map_io_error)?;
-            }
-            stream.finish().map_err(map_io_error)?;
+            paths.iter().try_for_each(|path| stream.add_file(path))?;
+            stream.finish()?;
             Ok(counter)
         } else {
-            let parallel =
-                ParallelCounter::with_capacity(k, strand, threads, capacity).map_err(map_error)?;
-            input::count_parallel_files(|| parallel.input(), &paths, readers, Some(&cb))
-                .map_err(map_io_error)?;
-            parallel.finish().map_err(map_error)
+            let parallel = ParallelCounter::with_capacity(k, strand, threads, capacity)?;
+            input::count_parallel_files(|| parallel.input(), &paths, readers, Some(&cb))?;
+            Ok(parallel.finish()?)
         }
     });
-    if let Some(py_err) = interrupted.into_inner().unwrap_or_else(|p| p.into_inner()) {
-        return Err(py_err);
-    }
-    Ok(PyCounter { inner: inner? })
+    let inner = finish_with_signal(result, interrupted)?;
+    Ok(PyCounter { inner })
 }
 
-/// What an output is written as: a merkat database, text, a KMC database or a
-/// KFF file.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OutputFormat {
-    Binary,
-    Tsv,
-    Kmc,
-    Kff,
-}
-
-impl OutputFormat {
-    fn parse(format: &str) -> PyResult<Self> {
-        match format {
-            "binary" | "merkat" => Ok(Self::Binary),
-            "tsv" => Ok(Self::Tsv),
-            "kmc" => Ok(Self::Kmc),
-            "kff" => Ok(Self::Kff),
-            _ => Err(PyValueError::new_err(
-                "format must be 'binary', 'tsv', 'kmc' or 'kff'",
-            )),
-        }
-    }
-
-    /// The files that an output at `path` is: two for a KMC database, named
-    /// by `path` with `.kmc_pre` and `.kmc_suf` (less either extension).
-    fn files(self, path: &Path) -> Vec<PathBuf> {
-        match self {
-            Self::Kmc => {
-                let (prefixes, suffixes) = kmc_paths(path);
-                vec![prefixes, suffixes]
-            }
-            _ => vec![path.to_owned()],
-        }
+fn check_readers(readers: usize) -> PyResult<()> {
+    match readers {
+        0 => wrong("readers must be greater than zero"),
+        _ => Ok(()),
     }
 }
 
-/// Write the file at `path`, or both of a KMC database, as `write` does.
-fn write_files(
-    format: OutputFormat,
-    path: &Path,
-    write: impl FnOnce(&mut dyn Write, Option<&mut dyn Write>) -> std::io::Result<Summary>,
-) -> std::io::Result<Summary> {
-    let create = |path: &Path| -> std::io::Result<BufWriter<File>> {
-        Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, File::create(path)?))
-    };
-    let files = format.files(path);
-    let mut first = create(&files[0])?;
-    let summary = match files.get(1) {
-        Some(second) => {
-            let mut second = create(second)?;
-            let summary = write(&mut first, Some(&mut second))?;
-            second.flush()?;
-            summary
-        }
-        None => write(&mut first, None)?,
-    };
-    first.flush()?;
-    Ok(summary)
+/// Count the k-mers of `paths` for `function`, within `memory`.
+#[allow(clippy::too_many_arguments)]
+fn count_to_disk(
+    py: Python<'_>,
+    function: &str,
+    paths: &[PathBuf],
+    k: usize,
+    memory: u64,
+    canonical: bool,
+    threads: usize,
+    readers: usize,
+    temp_dir: Option<PathBuf>,
+) -> PyResult<DiskCounts> {
+    check_readers(readers)?;
+    if !(1..=DiskCounter::MAX_K).contains(&k) {
+        let most = DiskCounter::MAX_K;
+        return wrong(format!("{function} supports k from 1 to {most}"));
+    }
+    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
+    let interrupted = Mutex::new(None);
+    let result = py.detach(|| {
+        let cb = signal_progress_callback(&interrupted);
+        let counter = DiskCounter::new(k, StrandMode::of(canonical), threads, memory, &directory)?;
+        input::count_parallel_files(|| counter.input(), paths, readers, Some(&cb))?;
+        Ok(counter
+            .finish()?
+            .with_threads(threads + readers.min(paths.len())))
+    });
+    finish_with_signal(result, interrupted)
 }
 
 /// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
@@ -1510,53 +1310,28 @@ fn count_files_to_disk(
     max_count: Option<u64>,
 ) -> PyResult<u64> {
     let threads = threads_or_all(threads)?;
-    if readers == 0 {
-        return Err(PyValueError::new_err("readers must be greater than zero"));
-    }
-    if !(1..=DiskCounter::MAX_K).contains(&k) {
-        return Err(PyValueError::new_err(format!(
-            "count_files_to_disk supports k from 1 to {}",
-            DiskCounter::MAX_K
-        )));
-    }
-    let format = OutputFormat::parse(format)?;
+    let format = OutputFormat::parse(format).map_err(map_io_error)?;
     if sorted && format != OutputFormat::Tsv {
-        return Err(PyValueError::new_err(match format {
+        return wrong(match format {
             OutputFormat::Kmc => "KMC databases are sorted: leave out sorted",
             OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out sorted",
             _ => "databases are not sorted; use Database.write_tsv(..., sorted=True)",
-        }));
+        });
     }
     let ordered = memory.is_none();
-    let memory_bytes = memory_or_default(memory)?;
+    let memory = memory_or_default(memory)?;
     let paths = extract_paths(paths)?;
     for file in format.files(&output) {
-        check_output_path(&paths, &file)?;
+        files::check_output(&paths, &file).map_err(map_io_error)?;
     }
-    let strand = strand_mode(canonical);
-    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
-    let interrupted = Mutex::new(None);
-
-    let result = py.detach(|| -> std::io::Result<u64> {
-        let cb = signal_progress_callback(&interrupted);
-        let counter = DiskCounter::new(k, strand, threads, memory_bytes, &directory)?;
-        input::count_parallel_files(|| counter.input(), &paths, readers, Some(&cb))?;
-        let bins = counter
-            .finish()?
-            .with_threads(threads + readers.min(paths.len()))
-            .sorted(sorted)
-            .filter(make_filter(min_count, max_count))
-            // Without a limit there is room to keep the output in order.
-            .ordered(ordered);
-        let summary = write_files(format, &output, |writer, suffixes| match format {
-            OutputFormat::Binary => bins.write_binary(writer),
-            OutputFormat::Tsv => bins.write_tsv(writer),
-            OutputFormat::Kmc => bins.write_kmc(writer, suffixes.expect("two files")),
-            OutputFormat::Kff => bins.write_kff(writer),
-        })?;
-        Ok(summary.entries)
-    });
-    finish_with_signal(result, interrupted)
+    let name = "count_files_to_disk";
+    let counts = count_to_disk(py, name, &paths, k, memory, canonical, threads, readers, temp_dir)?
+        .sorted(sorted)
+        .filter(make_filter(min_count, max_count))
+        // Without a limit there is room to keep the output in order.
+        .ordered(ordered);
+    let summary = py.detach(|| files::write_counts(counts, format, &output, files::create));
+    Ok(summary.map_err(map_io_error)?.entries)
 }
 
 /// Convert a merkat database, KMC database or KFF file at `input` to another of
@@ -1581,59 +1356,22 @@ fn convert(
     max_count: Option<u64>,
 ) -> PyResult<u64> {
     let threads = threads_or_all(threads)?;
-    let format = match to {
-        Some(to) => OutputFormat::parse(to)?,
-        None => match Format::of_name(&output) {
-            Some(Format::Merkat) => OutputFormat::Binary,
-            Some(Format::Kmc) => OutputFormat::Kmc,
-            Some(Format::Kff) => OutputFormat::Kff,
-            None => {
-                return Err(PyValueError::new_err(
-                    "say what to convert to with to=, or by the output's extension",
-                ));
-            }
-        },
-    };
-    if format == OutputFormat::Tsv {
-        return Err(PyValueError::new_err(
-            "convert writes 'merkat', 'kmc' or 'kff'; open_database(...).write_tsv() writes text",
-        ));
-    }
+    let to = to.map(OutputFormat::parse).transpose().map_err(map_io_error)?;
     let memory = memory_or_default(memory)?;
-    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
-    let convert = py.detach(|| Convert::open(&input)).map_err(map_io_error)?;
-    let same = matches!(
-        (convert.format(), format),
-        (Format::Merkat, OutputFormat::Binary)
-            | (Format::Kmc, OutputFormat::Kmc)
-            | (Format::Kff, OutputFormat::Kff)
-    );
-    if same {
-        return Err(PyValueError::new_err("the input is of that format already"));
-    }
-    if format == OutputFormat::Kmc {
-        Format::Kmc.check_k(convert.k()).map_err(map_io_error)?;
-    }
-    let inputs = match convert.format() {
-        Format::Kmc => OutputFormat::Kmc.files(&input),
-        _ => vec![input.clone()],
-    };
-    for file in format.files(&output) {
-        check_output_path(&inputs, &file)?;
-    }
-    let convert = convert
-        .threads(threads)
-        .memory(memory)
-        .directory(directory)
-        .filter(make_filter(min_count, max_count));
-    let result = py.detach(|| {
-        write_files(format, &output, |writer, suffixes| match format {
-            OutputFormat::Kmc => convert.write_kmc(writer, suffixes.expect("two files")),
-            OutputFormat::Kff => convert.write_kff(writer),
-            _ => convert.write_merkat(writer),
-        })
+    let converted = py.detach(|| {
+        let (convert, format) = files::open_conversion(&input, &output, to, "to=")?;
+        let inputs = OutputFormat::from(convert.format()).files(&input);
+        for file in format.files(&output) {
+            files::check_output(&inputs, &file)?;
+        }
+        let convert = convert
+            .threads(threads)
+            .memory(memory)
+            .directory(temp_dir.unwrap_or_else(std::env::temp_dir))
+            .filter(make_filter(min_count, max_count));
+        files::write_converted(&convert, format, &output, files::create)
     });
-    Ok(result.map_err(map_io_error)?.entries)
+    Ok(converted.map_err(map_io_error)?.entries)
 }
 
 /// Count k-mers from FASTA/FASTQ files within a memory budget (`k <= 256`) and
@@ -1652,30 +1390,12 @@ fn count_files_histogram(
     temp_dir: Option<PathBuf>,
 ) -> PyResult<Vec<(u64, u64)>> {
     let threads = threads_or_all(threads)?;
-    if readers == 0 {
-        return Err(PyValueError::new_err("readers must be greater than zero"));
-    }
-    if !(1..=DiskCounter::MAX_K).contains(&k) {
-        return Err(PyValueError::new_err(format!(
-            "count_files_histogram supports k from 1 to {}",
-            DiskCounter::MAX_K
-        )));
-    }
-    let memory_bytes = memory_or_default(memory)?;
+    let memory = memory_or_default(memory)?;
     let paths = extract_paths(paths)?;
-    let directory = temp_dir.unwrap_or_else(std::env::temp_dir);
-    let interrupted = Mutex::new(None);
-    let result = py.detach(|| -> std::io::Result<_> {
-        let cb = signal_progress_callback(&interrupted);
-        let strand = strand_mode(canonical);
-        let counter = DiskCounter::new(k, strand, threads, memory_bytes, &directory)?;
-        input::count_parallel_files(|| counter.input(), &paths, readers, Some(&cb))?;
-        let bins = counter
-            .finish()?
-            .with_threads(threads + readers.min(paths.len()));
-        Ok(bins.histogram()?.rows().to_vec())
-    });
-    finish_with_signal(result, interrupted)
+    let name = "count_files_histogram";
+    let counts = count_to_disk(py, name, &paths, k, memory, canonical, threads, readers, temp_dir)?;
+    let histogram = py.detach(|| counts.histogram()).map_err(map_io_error)?;
+    Ok(histogram.rows().to_vec())
 }
 
 /// Count k-mers across an iterable of DNA records (`str`, `bytes`, or 1-D byte buffers).
@@ -1690,57 +1410,18 @@ fn count_records(
     capacity: usize,
 ) -> PyResult<PyCounter> {
     let threads = threads_or_all(threads)?;
-    reject_single_sequence(records, "count_records()")?;
-    let strand = strand_mode(canonical);
     if threads == 1 {
         let mut counter = PyCounter::new(k, canonical, capacity)?;
         counter.add_records(py, records)?;
         return Ok(counter);
     }
+    let strand = StrandMode::of(canonical);
     let mut parallel =
         ParallelCounter::with_capacity(k, strand, threads, capacity).map_err(map_error)?;
-    let mut buf = Vec::with_capacity(RECORD_BATCH_BYTES);
-    let mut ends = Vec::new();
-    let flush = |parallel: &mut ParallelCounter,
-                 buf: &mut Vec<u8>,
-                 ends: &mut Vec<usize>|
-     -> PyResult<()> {
-        if ends.is_empty() {
-            return Ok(());
-        }
-        let result = py.detach(|| {
-            let mut start = 0;
-            for &end in ends.iter() {
-                parallel.add_record(&buf[start..end])?;
-                start = end;
-            }
-            Ok::<_, merkat::Error>(())
-        });
-        buf.clear();
-        ends.clear();
-        result.map_err(map_error)
-    };
-
-    for (i, item) in records.try_iter()?.enumerate() {
-        if i.is_multiple_of(SIGNAL_CHECK_STRIDE) {
-            py.check_signals()?;
-        }
-        let item = item?;
-        let bytes = extract_seq_bytes(&item)?;
-        let slice = bytes.as_slice();
-        if slice.len() >= RECORD_BATCH_BYTES {
-            flush(&mut parallel, &mut buf, &mut ends)?;
-            py.detach(|| parallel.add_record(slice))
-                .map_err(map_error)?;
-            continue;
-        }
-        buf.extend_from_slice(slice);
-        ends.push(buf.len());
-        if buf.len() >= RECORD_BATCH_BYTES {
-            flush(&mut parallel, &mut buf, &mut ends)?;
-        }
-    }
-    flush(&mut parallel, &mut buf, &mut ends)?;
+    extract_sequences(py, records, "count_records()", RECORDS, |bytes, ends| {
+        py.detach(|| pieces(bytes, ends).try_for_each(|record| parallel.add_record(record)))
+            .map_err(map_error)
+    })?;
     let inner = py.detach(|| parallel.finish()).map_err(map_error)?;
     Ok(PyCounter { inner })
 }
@@ -1787,7 +1468,7 @@ fn ops(
 ) -> PyResult<Vec<(u64, u64)>> {
     let threads = threads_or_all(threads)?;
     if count_cap == Some(0) {
-        return Err(PyValueError::new_err("count_cap must be at least 1"));
+        return wrong("count_cap must be at least 1");
     }
     let mut operation = SetOperation::parse(expression)
         .map_err(map_io_error)?
@@ -1819,20 +1500,14 @@ fn ops(
         named.push((name, opened));
     }
     if let Some(output) = &output {
-        check_output_path(&paths, output)?;
+        files::check_output(&paths, output).map_err(map_io_error)?;
     }
     for (name, database) in &named {
         operation = operation.input(name, database).map_err(map_io_error)?;
     }
     let result = py.detach(|| -> std::io::Result<_> {
         let summary = match &output {
-            Some(output) => {
-                let file = File::create(output)?;
-                let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
-                let summary = operation.write_binary(&mut writer)?;
-                writer.flush()?;
-                summary
-            }
+            Some(output) => files::write_file(output, |writer| operation.write_binary(writer))?,
             None => operation.summary()?,
         };
         Ok(summary.histogram.rows().to_vec())
@@ -1888,21 +1563,6 @@ impl PyReadsSummary {
     }
 }
 
-/// The gzip level of an output: compressed if its name ends in '.gz'.
-fn gzip_level(path: &Path) -> Option<u32> {
-    path.extension()
-        .is_some_and(|extension| extension == "gz")
-        .then_some(GZIP_LEVEL)
-}
-
-/// A file created for writing reads to.
-fn reads_output(path: &Path) -> std::io::Result<BufWriter<File>> {
-    let file = File::create(path).map_err(|error| {
-        std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-    })?;
-    Ok(BufWriter::with_capacity(IO_BUFFER_SIZE, file))
-}
-
 /// The memory to look up k-mers in, or 1 GiB.
 fn lookup_memory(memory: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
     memory.map_or(Ok(1 << 30), parse_memory_size)
@@ -1917,7 +1577,7 @@ fn extract_limit(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Limit> {
         let share: f64 = value.extract()?;
         if !(0.0..=1.0).contains(&share) {
             let message = format!("{name} as a share is from 0.0 to 1.0");
-            return Err(PyValueError::new_err(message));
+            return wrong(message);
         }
         return Ok(Limit::Share(share));
     }
@@ -1925,31 +1585,23 @@ fn extract_limit(value: &Bound<'_, PyAny>, name: &str) -> PyResult<Limit> {
     Err(PyTypeError::new_err(message))
 }
 
-/// Paths, given one by one or as pairs, as pairs.
-fn extract_pairs(inputs: &Bound<'_, PyAny>) -> PyResult<Vec<(PathBuf, PathBuf)>> {
+/// Paths, given one by one or as pairs, one by one.
+fn extract_pairs(inputs: &Bound<'_, PyAny>) -> PyResult<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let wrong = || PyTypeError::new_err("inputs are pairs of paths, or paths two by two");
-    if inputs.is_instance_of::<PyString>() || inputs.hasattr("__fspath__")? {
+    if is_path(inputs)? {
         return Err(wrong());
     }
     for item in inputs.try_iter()? {
         let item = item?;
-        if item.is_instance_of::<PyString>() || item.hasattr("__fspath__")? {
-            paths.push(item.extract::<PathBuf>()?);
+        if is_path(&item)? {
+            paths.push(item.extract()?);
             continue;
         }
-        let pair: Vec<PathBuf> = item.extract().map_err(|_| wrong())?;
-        if pair.len() != 2 {
-            return Err(wrong());
-        }
+        let pair: [PathBuf; 2] = item.extract().map_err(|_| wrong())?;
         paths.extend(pair);
     }
-    if paths.len() % 2 != 0 {
-        let message = "inputs of pairs are an even number of files, the first reads and the second";
-        return Err(PyValueError::new_err(message));
-    }
-    let mut paths = paths.into_iter();
-    Ok(std::iter::from_fn(|| Some((paths.next()?, paths.next()?))).collect())
+    Ok(paths)
 }
 
 /// Write a line for every read of the FASTA or FASTQ files `inputs`, gzip or
@@ -1971,16 +1623,13 @@ fn profile(
     let memory = lookup_memory(memory)?;
     let inputs = extract_paths(inputs)?;
     let (path, database) = database_or_path(py, database)?;
-    check_output_path(&[&inputs[..], &[path]].concat(), &output)?;
-    let profile = Profile::new(&database)
-        .threads(threads)
-        .memory(memory)
-        .gzip(gzip_level(&output));
-    let summary = py.detach(|| -> std::io::Result<_> {
-        let mut writer = reads_output(&output)?;
-        let summary = profile.write_tsv(&inputs, &mut writer)?;
-        writer.flush()?;
-        Ok(summary)
+    let summary = py.detach(|| {
+        files::check_output(&[&inputs[..], &[path]].concat(), &output)?;
+        let profile = Profile::new(&database)
+            .threads(threads)
+            .memory(memory)
+            .gzip(files::gzip_level(&output));
+        files::write_file(&output, |writer| profile.write_tsv(&inputs, writer))
     });
     Ok(summary.map_err(map_io_error)?.into())
 }
@@ -2020,82 +1669,34 @@ fn filter_reads(
     let memory = lookup_memory(memory)?;
     if min_count == 0 || max_count.is_some_and(|most| most < min_count) {
         let message = "min_count is at least 1, and max_count at least min_count";
-        return Err(PyValueError::new_err(message));
+        return wrong(message);
     }
-    let limits = min_kmers.is_some() || max_kmers.is_some();
-    let action = match (trim, mask) {
-        (true, true) => return Err(PyValueError::new_err("trim or mask, not both")),
-        _ if (trim || mask) && limits => {
-            let message = "min_kmers and max_kmers are of keeping reads, not of trim or mask";
-            return Err(PyValueError::new_err(message));
-        }
-        (true, false) => Action::Trim,
-        (false, true) => Action::Mask,
-        (false, false) => Action::Keep {
-            min: match min_kmers {
-                Some(least) => extract_limit(least, "min_kmers")?,
-                None => Limit::Kmers(u64::from(max_kmers.is_none())),
-            },
-            max: match max_kmers {
-                Some(most) => extract_limit(most, "max_kmers")?,
-                None => Limit::Share(1.0),
-            },
-        },
+    let limit = |value: Option<&Bound<'_, PyAny>>, name| {
+        value.map(|value| extract_limit(value, name)).transpose()
     };
-    let single = output.is_instance_of::<PyString>() || output.hasattr("__fspath__")?;
-    let outputs: Vec<PathBuf> = match single {
+    let (least, most) = (limit(min_kmers, "min_kmers")?, limit(max_kmers, "max_kmers")?);
+    let action = Action::of(trim, mask, least, most).map_err(map_io_error)?;
+    let message = "output is a path, or a pair of them for pairs of reads";
+    let outputs: Vec<PathBuf> = match is_path(output)? {
         true => vec![output.extract()?],
-        false => output.extract().map_err(|_| {
-            PyTypeError::new_err("output is a path, or a pair of them for pairs of reads")
-        })?,
+        false => output.extract().map_err(|_| PyTypeError::new_err(message))?,
+    };
+    let (first, second) = match &outputs[..] {
+        [first] => (first, None),
+        [first, second] => (first, Some(second.as_path())),
+        _ => return wrong(message),
+    };
+    let inputs = match second {
+        None => extract_paths(inputs)?,
+        Some(_) => extract_pairs(inputs)?,
     };
     let (path, database) = database_or_path(py, database)?;
     let filter = Filter::new(&database)
         .threads(threads)
         .memory(memory)
-        .gzip(gzip_level(&outputs[0]))
         .found(make_filter(min_count, max_count))
         .action(action);
-    let summary = match &outputs[..] {
-        [output] => {
-            let inputs = extract_paths(inputs)?;
-            check_output_path(&[&inputs[..], &[path]].concat(), output)?;
-            py.detach(|| -> std::io::Result<_> {
-                let mut writer = reads_output(output)?;
-                let summary = filter.write(&inputs, &mut writer)?;
-                writer.flush()?;
-                Ok(summary)
-            })
-        }
-        [first, second] => {
-            let pairs = extract_pairs(inputs)?;
-            if gzip_level(first) != gzip_level(second) {
-                let message = "compress both outputs, with names that end in '.gz', or neither";
-                return Err(PyValueError::new_err(message));
-            }
-            if first == second {
-                return Err(PyValueError::new_err("the two outputs must differ"));
-            }
-            let mut all: Vec<PathBuf> = pairs
-                .iter()
-                .flat_map(|(first, second)| [first.clone(), second.clone()])
-                .collect();
-            all.push(path);
-            check_output_path(&all, first)?;
-            check_output_path(&all, second)?;
-            py.detach(|| -> std::io::Result<_> {
-                let (mut first, mut second) = (reads_output(first)?, reads_output(second)?);
-                let summary = filter.write_pairs(&pairs, &mut first, &mut second)?;
-                first.flush()?;
-                second.flush()?;
-                Ok(summary)
-            })
-        }
-        _ => {
-            let message = "output is a path, or a pair of them for pairs of reads";
-            return Err(PyValueError::new_err(message));
-        }
-    };
+    let summary = py.detach(|| files::write_reads(filter, &path, &inputs, first, second));
     Ok(summary.map_err(map_io_error)?.into())
 }
 
@@ -2115,7 +1716,7 @@ fn input_limits(
             let name: String = name.extract()?;
             let Some(index) = names.iter().position(|known| *known == name) else {
                 let message = format!("{what} names '{name}', which is not a database");
-                return Err(PyValueError::new_err(message));
+                return wrong(message);
             };
             limits[index] = Some(limit.extract()?);
         }
@@ -2224,9 +1825,8 @@ fn _matrix<'py>(
             samples.push((name, path, opened));
         }
     } else {
-        let one = databases.is_instance_of::<PyString>()
+        let one = is_path(databases)?
             || databases.is_instance_of::<PyBytes>()
-            || databases.hasattr("__fspath__")?
             || databases.cast::<PyDatabase>().is_ok();
         if one {
             let message = "databases are a mapping of names to Database objects or paths, \
@@ -2242,18 +1842,18 @@ fn _matrix<'py>(
     let npy = match (format, &output) {
         (Some("npy"), Some(_)) => true,
         (Some("tsv"), Some(_)) => false,
-        (Some(_), Some(_)) => return Err(PyValueError::new_err("format is 'tsv' or 'npy'")),
-        (Some(_), None) => return Err(PyValueError::new_err("format is that of an output")),
+        (Some(_), Some(_)) => return wrong("format is 'tsv' or 'npy'"),
+        (Some(_), None) => return wrong("format is that of an output"),
         (None, output) => output
             .as_ref()
             .is_some_and(|output| output.extension().is_some_and(|extension| extension == "npy")),
     };
     if max_samples.is_some_and(|most| most < min_samples) {
-        return Err(PyValueError::new_err("max_samples is less than min_samples"));
+        return wrong("max_samples is less than min_samples");
     }
     if let Some(output) = &output {
         let paths: Vec<PathBuf> = samples.iter().map(|(_, path, _)| path.clone()).collect();
-        check_output_path(&paths, output)?;
+        files::check_output(&paths, output).map_err(map_io_error)?;
     }
     let mut matrix = Matrix::new()
         .threads(threads)
@@ -2268,15 +1868,11 @@ fn _matrix<'py>(
     match output {
         Some(output) => {
             let summary = py
-                .detach(|| -> std::io::Result<_> {
-                    let file = File::create(&output)?;
-                    let mut writer = BufWriter::with_capacity(IO_BUFFER_SIZE, file);
-                    let summary = match npy {
-                        true => matrix.write_npy(&mut writer)?,
-                        false => matrix.write_tsv(&mut writer)?,
-                    };
-                    writer.flush()?;
-                    Ok(summary)
+                .detach(|| {
+                    files::write_file(&output, |writer| match npy {
+                        true => matrix.write_npy(writer),
+                        false => matrix.write_tsv(writer),
+                    })
                 })
                 .map_err(map_io_error)?;
             (summary.rows, summary.kmers).into_pyobject(py)

@@ -4,13 +4,13 @@ use std::io::{self, Read, Write};
 
 use super::{
     DatabaseHeader, END_BYTES, END_MAGIC, Keys, Kind, PART_HEADER, PartHeader, Summary,
-    hash_whole, invalid, unpack_bases,
+    hash_whole, unpack_bases,
 };
 use crate::block::{Block, MAX_RECORDS, SLACK};
 use crate::sink::{Output, push_row};
 use crate::table::{Mixer, PackedCounts};
 use crate::table_wide::{HighKey, PackedCountsWide, unmix_lo};
-use crate::{Counter, Counts, StrandMode, decode_packed32, dispatch_wide};
+use crate::{Counter, Counts, StrandMode, decode_packed32, dispatch_wide, invalid};
 
 /// Reads the sections of a database one after the other.
 pub(crate) struct Sections<R> {
@@ -216,14 +216,16 @@ pub(crate) struct Decoded {
     pub(crate) counts: [u64; MAX_RECORDS],
 }
 
-impl Decoded {
-    pub(crate) fn new() -> Box<Self> {
-        Box::new(Self {
+impl Default for Box<Decoded> {
+    fn default() -> Self {
+        Self::new(Decoded {
             values: [0; MAX_RECORDS],
             counts: [0; MAX_RECORDS],
         })
     }
+}
 
+impl Decoded {
     /// Decode a block, and return how many records it has.
     #[inline(always)]
     pub(crate) fn decode(&mut self, block: &Block<'_>, base: u64) -> io::Result<usize> {
@@ -268,7 +270,7 @@ impl<R: Read> DatabaseReader<R> {
             extra: Vec::new(),
             position: 0,
             bytes: Vec::new(),
-            decoded: Decoded::new(),
+            decoded: Box::default(),
             sequence: Vec::new(),
         }
     }
@@ -424,7 +426,7 @@ fn load<R: Read, T, K>(
         let count = reader.next_entry()?.map(|(_, count)| count);
         let next = count.map(|count| (key(reader, tables), count));
         if next.as_ref().is_none_or(|((to, _), _)| *to != table) {
-            if !insert(tables, table, &held).map_err(io::Error::other)? {
+            if !insert(tables, table, &held)? {
                 return Err(invalid("duplicate key in database"));
             }
             held.clear();
@@ -475,7 +477,7 @@ impl Counter {
     ) -> io::Result<(Self, Summary)> {
         let mut reader = DatabaseReader::with_sections(sections);
         let header = reader.header();
-        let mut counter = Self::new(header.k, header.strand).map_err(io::Error::other)?;
+        let mut counter = Self::new(header.k, header.strand)?;
         match &mut counter.counts {
             Counts::Packed(counts) => {
                 let key = |reader: &DatabaseReader<R>, counts: &PackedCounts| {
@@ -488,7 +490,7 @@ impl Counter {
             }
             Counts::Bytes(counts) => {
                 while let Some((key, count)) = reader.next_entry()? {
-                    if !counts.insert_new(key, count).map_err(io::Error::other)? {
+                    if !counts.insert_new(key, count)? {
                         return Err(invalid("duplicate key in database"));
                     }
                 }

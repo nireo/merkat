@@ -3,12 +3,15 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod block;
 mod convert;
 pub mod database;
 mod disk;
 mod dump;
+#[doc(hidden)]
+pub mod files;
 mod gzip;
 mod histogram;
 pub mod input;
@@ -77,6 +80,37 @@ pub enum StrandMode {
     Forward,
 }
 
+impl StrandMode {
+    #[doc(hidden)]
+    pub fn of(canonical: bool) -> Self {
+        if canonical { Self::Canonical } else { Self::Forward }
+    }
+
+    #[doc(hidden)]
+    pub fn is_canonical(self) -> bool {
+        self == Self::Canonical
+    }
+}
+
+/// An error of data that is not what it must be.
+#[cold]
+#[inline(never)]
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// An error of what was asked for.
+#[cold]
+pub(crate) fn refused(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+/// What a mutex guards, also after a thread that held it panicked: the panic is
+/// reported when that thread is joined.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     InvalidK,
@@ -109,6 +143,19 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<Error> for io::Error {
+    #[cold]
+    fn from(error: Error) -> Self {
+        Self::other(error)
+    }
+}
+
+impl From<std::collections::TryReserveError> for Error {
+    fn from(_: std::collections::TryReserveError) -> Self {
+        Self::ReserveFailed
+    }
+}
 
 pub(crate) enum WideCounts {
     /// k = 33..=40: 10 bytes/slot.
@@ -283,8 +330,7 @@ pub(crate) struct ByteCounts {
 impl ByteCounts {
     fn with_capacity(capacity: usize) -> Result<Self, Error> {
         let mut map = HashMap::default();
-        map.try_reserve(capacity)
-            .map_err(|_| Error::ReserveFailed)?;
+        map.try_reserve(capacity)?;
         Ok(Self {
             maps: vec![map],
             hash: foldhash::fast::RandomState::default(),
@@ -336,7 +382,7 @@ impl ByteCounts {
         if map.contains_key(key) {
             return Ok(false);
         }
-        map.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+        map.try_reserve(1)?;
         map.insert(key.to_vec(), count);
         Ok(true)
     }
@@ -836,7 +882,7 @@ fn add_delta(
     if let Some(count) = map.get_mut(key.as_ref()) {
         *count = count.checked_add(delta).ok_or(Error::CountOverflow)?;
     } else {
-        map.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+        map.try_reserve(1)?;
         map.insert(key.into(), delta);
     }
     Ok(())

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(unix, windows))]
 use crate::pargz;
-use crate::{Counter, ParallelInput, gzip};
+use crate::{Counter, ParallelInput, gzip, invalid, refused};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 /// Input read buffer. Larger reads mean fewer syscalls and fewer FASTQ
@@ -86,9 +86,7 @@ impl SerialBuffer<'_> {
                 start = end;
                 record
             });
-        self.counter
-            .add_records(records)
-            .map_err(io::Error::other)?;
+        self.counter.add_records(records)?;
         let keep = (self.k - 1).min(self.overlap.len() - self.record_start);
         let start = self.overlap.len() - keep;
         self.overlap.copy_within(start.., 0);
@@ -219,7 +217,7 @@ impl<'a, 'p> Stream<'a, 'p> {
     pub fn finish(mut self) -> io::Result<InputStats> {
         self.flush()?;
         if let CountSink::Parallel(input) = self.counter {
-            input.finish().map_err(io::Error::other)?;
+            input.finish()?;
         }
         Ok(InputStats {
             records: self.records,
@@ -253,7 +251,7 @@ impl<'a, 'p> Stream<'a, 'p> {
 
     fn sequence(&mut self, bytes: &[u8]) -> io::Result<()> {
         match &mut self.counter {
-            CountSink::Parallel(counter) => counter.add_sequence(bytes).map_err(io::Error::other)?,
+            CountSink::Parallel(counter) => counter.add_sequence(bytes)?,
             CountSink::Serial(serial) => serial.push(bytes)?,
         }
         self.bases += bytes.len() as u64;
@@ -309,10 +307,7 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
     on_progress: Option<ProgressCallback<'_>>,
 ) -> io::Result<InputStats> {
     if readers == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reader count must be greater than zero",
-        ));
+        return Err(refused("reader count must be greater than zero"));
     }
     // Blocking devices/FIFOs (including stdin aliases) cannot be interrupted
     // when another file fails. Only regular files use concurrent readers.
@@ -373,23 +368,36 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
     if metadata.is_file() && metadata.len() < SMALL_FILE {
         return count_small_file(&mut file, counting);
     }
+    #[cfg(any(unix, windows))]
+    let file = match decode_in_parallel(file, path, counting.decoders)? {
+        Ok(decoded) => return count(decoded, counting),
+        Err(file) => file,
+    };
+    #[cfg(not(any(unix, windows)))]
+    let _ = path;
+    count_reader(file, counting)
+}
+
+/// The decoded bytes of a large gzip file, decompressed on `decoders` threads,
+/// or else the file, at its start.
+#[cfg(any(unix, windows))]
+fn decode_in_parallel(
+    file: File,
+    path: &Path,
+    decoders: usize,
+) -> io::Result<Result<Decoded<pargz::ParallelDecoder>, File>> {
     // Reads of a descriptor that is shared must move it along, which those of
     // the threads do not.
-    #[cfg(any(unix, windows))]
-    if counting.decoders > 1 && concurrent_file(path) {
+    if decoders > 1 && concurrent_file(path) {
+        let metadata = file.metadata()?;
         let mut magic = [0; 2];
         if metadata.is_file()
             && metadata.len() >= pargz::MIN_FILE
             && pargz::read_at(&file, &mut magic, 0)? == 2
-            && magic == [0x1f, 0x8b]
+            && magic == GZIP
         {
-            let decoder = pargz::ParallelDecoder::new(file, metadata.len(), counting.decoders)?;
-            let decoded = Decoded {
-                source: decoder,
-                chunk: Vec::new(),
-                unread: 0..0,
-            };
-            return count(decoded, counting);
+            let decoder = pargz::ParallelDecoder::new(file, metadata.len(), decoders)?;
+            return Ok(Ok(Decoded::new(decoder)));
         }
         // Looking at the start of the file has moved past it.
         #[cfg(windows)]
@@ -397,9 +405,7 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
             io::Seek::rewind(&mut &file)?;
         }
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = path;
-    count_reader(file, counting)
+    Ok(Err(file))
 }
 
 /// Count a file that is small, unless it turns out to have grown.
@@ -414,7 +420,7 @@ fn count_small_file(file: &mut File, counting: &mut Stream<'_, '_>) -> io::Resul
             let rest = file.try_clone()?;
             return count_reader(io::Cursor::new(read).chain(rest), counting);
         }
-        if !small.bytes.starts_with(&[0x1f, 0x8b]) {
+        if !small.bytes.starts_with(&GZIP) {
             return count(small.bytes.as_slice(), counting);
         }
         let reader = io::Cursor::new(std::mem::take(&mut small.bytes));
@@ -440,26 +446,18 @@ fn count_small_file(file: &mut File, counting: &mut Stream<'_, '_>) -> io::Resul
     result
 }
 
+/// How gzip files start.
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
 /// Whether a stream is gzip, and the stream. Its bytes say that rather than
 /// the extension of a name, including for stdin.
 fn sniff_gzip<R: Read + Send + 'static>(
     mut reader: R,
 ) -> io::Result<(bool, impl Read + Send + 'static)> {
-    // Loop to handle readers which return only one byte per read. Reading
-    // the magic directly (not through a second buffer) avoids copying all
-    // input twice.
-    let mut magic = [0; 2];
-    let mut size = 0;
-    while size < magic.len() {
-        match reader.read(&mut magic[size..]) {
-            Ok(0) => break,
-            Ok(n) => size += n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let gzip = size == 2 && magic == [0x1f, 0x8b];
-    Ok((gzip, io::Cursor::new(magic).take(size as u64).chain(reader)))
+    // Not through a second buffer, which would copy all input twice.
+    let mut magic = Vec::with_capacity(GZIP.len());
+    reader.by_ref().take(GZIP.len() as u64).read_to_end(&mut magic)?;
+    Ok((magic == GZIP, io::Cursor::new(magic).chain(reader)))
 }
 
 fn count_reader<R: Read + Send + 'static>(
@@ -468,16 +466,13 @@ fn count_reader<R: Read + Send + 'static>(
 ) -> io::Result<()> {
     let (gzip, reader) = sniff_gzip(reader)?;
     if gzip {
-        // The decoder buffers its own input.
-        decompress_concurrently(gzip::GzDecoder::new(reader), |decoded| {
-            count(decoded, counting)
-        })
+        count(decode_on_a_thread(reader)?, counting)
     } else {
         count(BufReader::with_capacity(READ_BUFFER_SIZE, reader), counting)
     }
 }
 
-/// Run `decoder` on its own thread while `parse` consumes its output.
+/// Decompress `reader` on a thread of its own while its output is consumed.
 ///
 /// Inflating and parsing a single gzip stream are both sequential, but they
 /// need not share a thread. Bounded, recycled chunks keep memory constant.
@@ -486,33 +481,22 @@ fn count_reader<R: Read + Send + 'static>(
 /// arriving slowly (such as from a pipe) is parsed as soon as it can be
 /// decoded.
 ///
-/// The decoder thread owns its input. When parsing fails, this returns
-/// without waiting for it: a decoder blocked reading a slow pipe would
-/// otherwise delay the error. It exits at its next send (or with the process).
-fn decompress_concurrently<R: Read + Send + 'static>(
-    mut decoder: gzip::GzDecoder<R>,
-    parse: impl FnOnce(&mut Decoded<DecoderThread>) -> io::Result<()>,
-) -> io::Result<()> {
-    let (sender, receiver) = crossbeam_channel::bounded::<io::Result<(Vec<u8>, usize)>>(4);
-    let (recycle, recycled) = crossbeam_channel::bounded::<Vec<u8>>(8);
-    let decoding = std::thread::Builder::new()
+/// The decoder thread owns its input, which it buffers. When parsing fails,
+/// what this returns is dropped without waiting for the thread: a decoder
+/// blocked reading a slow pipe would otherwise delay the error. It exits at its
+/// next send (or with the process).
+fn decode_on_a_thread<R: Read + Send + 'static>(reader: R) -> io::Result<Decoded<DecodingThread>> {
+    let (sender, receiver) = crossbeam_channel::bounded(4);
+    let (recycle, recycled) = crossbeam_channel::bounded(8);
+    let mut decoder = gzip::GzDecoder::new(reader);
+    let thread = std::thread::Builder::new()
         .name("decoder".into())
         .spawn(move || decode_chunks(&mut decoder, &sender, &recycled))?;
-    let mut chunks = Decoded {
-        source: DecoderThread { receiver, recycle },
-        chunk: Vec::new(),
-        unread: 0..0,
-    };
-    let result = parse(&mut chunks);
-    // Dropping the receiver releases a decoder blocked on a full queue.
-    drop(chunks);
-    result?;
-    // Parsing succeeded, so it read to the end of the stream and the decoder
-    // has finished. A panicking decoder also ends the stream early; report it
-    // rather than accepting truncated input.
-    decoding
-        .join()
-        .map_err(|_| io::Error::other("gzip decoder failed"))
+    Ok(Decoded::new(DecodingThread {
+        receiver,
+        recycle,
+        thread: Some(thread),
+    }))
 }
 
 /// Send what `decoder` decodes, a chunk at a time, until the end of its
@@ -552,27 +536,10 @@ pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRea
     }
     let file = File::open(path)?;
     #[cfg(any(unix, windows))]
-    if decoders > 1 && concurrent_file(path) {
-        let metadata = file.metadata()?;
-        let mut magic = [0; 2];
-        if metadata.is_file()
-            && metadata.len() >= pargz::MIN_FILE
-            && pargz::read_at(&file, &mut magic, 0)? == 2
-            && magic == [0x1f, 0x8b]
-        {
-            let decoder = pargz::ParallelDecoder::new(file, metadata.len(), decoders)?;
-            return Ok(Box::new(Decoded {
-                source: decoder,
-                chunk: Vec::new(),
-                unread: 0..0,
-            }));
-        }
-        // Looking at the start of the file has moved past it.
-        #[cfg(windows)]
-        if metadata.is_file() {
-            io::Seek::rewind(&mut &file)?;
-        }
-    }
+    let file = match decode_in_parallel(file, path, decoders)? {
+        Ok(decoded) => return Ok(Box::new(decoded)),
+        Err(file) => file,
+    };
     #[cfg(not(any(unix, windows)))]
     let _ = decoders;
     decoded_stream(file)
@@ -581,24 +548,10 @@ pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRea
 /// The decoded bytes of a stream, as [`decoded`] has them.
 fn decoded_stream<R: Read + Send + 'static>(reader: R) -> io::Result<Box<dyn BufRead + Send>> {
     let (gzip, reader) = sniff_gzip(reader)?;
-    if !gzip {
-        return Ok(Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)));
-    }
-    let (sender, receiver) = crossbeam_channel::bounded(4);
-    let (recycle, recycled) = crossbeam_channel::bounded(8);
-    let mut decoder = gzip::GzDecoder::new(reader);
-    let thread = std::thread::Builder::new()
-        .name("decoder".into())
-        .spawn(move || decode_chunks(&mut decoder, &sender, &recycled))?;
-    Ok(Box::new(Decoded {
-        source: DecodingThread {
-            receiver,
-            recycle,
-            thread: Some(thread),
-        },
-        chunk: Vec::new(),
-        unread: 0..0,
-    }))
+    Ok(match gzip {
+        true => Box::new(decode_on_a_thread(reader)?),
+        false => Box::new(BufReader::with_capacity(READ_BUFFER_SIZE, reader)),
+    })
 }
 
 /// Where decoded chunks come from.
@@ -618,26 +571,6 @@ impl DecodedSource for Inline<'_> {
     }
 }
 
-/// The other end of `decompress_concurrently`.
-struct DecoderThread {
-    receiver: crossbeam_channel::Receiver<io::Result<(Vec<u8>, usize)>>,
-    recycle: crossbeam_channel::Sender<Vec<u8>>,
-}
-
-impl DecodedSource for DecoderThread {
-    fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
-        // Only full-size buffers are reused for decoding.
-        if used.len() == DECODED_BUFFER_SIZE {
-            let _ = self.recycle.try_send(used);
-        }
-        match self.receiver.recv() {
-            Ok(chunk) => chunk.map(|(chunk, len)| (chunk, gzip::WINDOW..gzip::WINDOW + len)),
-            // The decoder finished (or failed after reporting its error).
-            Err(_) => Ok((Vec::new(), 0..0)),
-        }
-    }
-}
-
 /// Decompresses a stream on a thread of its own, for as long as it is read.
 struct DecodingThread {
     receiver: crossbeam_channel::Receiver<io::Result<(Vec<u8>, usize)>>,
@@ -647,6 +580,7 @@ struct DecodingThread {
 
 impl DecodedSource for DecodingThread {
     fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
+        // Only full-size buffers are reused for decoding.
         if used.len() == DECODED_BUFFER_SIZE {
             let _ = self.recycle.try_send(used);
         }
@@ -682,6 +616,12 @@ struct Decoded<S> {
     unread: Range<usize>,
 }
 
+impl<S> Decoded<S> {
+    fn new(source: S) -> Self {
+        Self { source, chunk: Vec::new(), unread: 0..0 }
+    }
+}
+
 impl<S: DecodedSource> Read for Decoded<S> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let available = self.fill_buf()?;
@@ -705,10 +645,6 @@ impl<S: DecodedSource> BufRead for Decoded<S> {
     fn consume(&mut self, amount: usize) {
         self.unread.start = (self.unread.start + amount).min(self.unread.end);
     }
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 struct Lines<R> {

@@ -11,14 +11,14 @@
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
-use std::sync::{Mutex, PoisonError};
 
-use crate::database::{Decoded, Keys, Records, invalid, unpack_bases};
+use crate::histogram::Pool;
+use crate::database::{Decoded, Keys, Records, unpack_bases};
 use crate::setops::{Plan, Sorting};
 use crate::sink::{MAX_CELL, Output, push_cell, write_ordered_sized};
 use crate::table::Mixer;
 use crate::table_wide::{HighKey, unmix_lo};
-use crate::{Database, decode_packed32};
+use crate::{Database, decode_packed32, refused, invalid};
 
 /// A count matrix of databases, one for each sample: a row for every k-mer
 /// that enough of them have, with its count in each, in one pass over the
@@ -174,7 +174,7 @@ impl<'a> Matrix<'a> {
             None
         };
         if let Some(message) = wrong {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            return Err(refused(message));
         }
         self.names.push(name);
         self.inputs.push(database);
@@ -343,19 +343,14 @@ impl<'a> Matrix<'a> {
             presence: self.presence,
             layout,
         };
-        let scratches = Mutex::new(Vec::new());
+        let scratches = Pool::<Scratch>::default();
         let bins = plan.header.bins as usize;
         let bytes = plan.bytes()? / bins as u64;
         write_ordered_sized(self.threads, bins, bytes, writer, |bin, output| {
-            let lock = || scratches.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut scratch = lock().pop().unwrap_or_else(Scratch::new);
-            let result = self.bin(plan, bin as u32, &encoder, &mut scratch, output);
-            lock().push(scratch);
-            result
+            scratches.with(|scratch| self.bin(plan, bin as u32, &encoder, scratch, output))
         })?;
-        let scratches = scratches.into_inner().unwrap_or_else(PoisonError::into_inner);
         let mut summary = MatrixSummary::default();
-        for scratch in scratches {
+        for scratch in scratches.gather() {
             summary.rows += scratch.rows;
             summary.kmers += scratch.kmers;
         }
@@ -401,6 +396,7 @@ impl<'a> Matrix<'a> {
 }
 
 /// What a thread makes rows with, and how many it made.
+#[derive(Default)]
 struct Scratch {
     decoded: Box<Decoded>,
     sorting: Sorting,
@@ -408,19 +404,6 @@ struct Scratch {
     merge: Merge,
     rows: u64,
     kmers: u64,
-}
-
-impl Scratch {
-    fn new() -> Self {
-        Self {
-            decoded: Decoded::new(),
-            sorting: Sorting::default(),
-            inputs: Vec::new(),
-            merge: Merge::default(),
-            rows: 0,
-            kmers: 0,
-        }
-    }
 }
 
 /// Rows of at most so many samples may be made by taking the least of their

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::sync::Mutex;
 
-use crate::CountFilter;
+use crate::{CountFilter, lock};
 
 /// Counts below this are tallied in an array.
 pub(crate) const DIRECT: usize = 4096;
@@ -174,36 +174,41 @@ impl Tally {
     }
 }
 
-/// Tallies that threads take one at a time and return, or merge at the end.
+/// Values that threads take one at a time and return, or gather at the end.
 #[derive(Default)]
-pub(crate) struct Tallies(Mutex<Vec<Tally>>);
+pub(crate) struct Pool<T>(Mutex<Vec<T>>);
 
-impl Tallies {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Tally>> {
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+pub(crate) type Tallies = Pool<Tally>;
+
+impl<T: Default> Pool<T> {
+    /// A value, perhaps one that has been worked on.
+    pub(crate) fn take(&self) -> T {
+        lock(&self.0).pop().unwrap_or_default()
     }
 
-    /// A tally, perhaps one that has been added to.
-    pub(crate) fn take(&self) -> Tally {
-        self.lock().pop().unwrap_or_default()
+    pub(crate) fn put(&self, value: T) {
+        lock(&self.0).push(value);
     }
 
-    pub(crate) fn put(&self, tally: Tally) {
-        self.lock().push(tally);
-    }
-
-    /// Take a tally for `work` to add to, and put it back.
-    pub(crate) fn with<T>(&self, work: impl FnOnce(&mut Tally) -> T) -> T {
-        let mut tally = self.take();
-        let result = work(&mut tally);
-        self.put(tally);
+    /// Take a value for `work`, and put it back.
+    pub(crate) fn with<U>(&self, work: impl FnOnce(&mut T) -> U) -> U {
+        let mut value = self.take();
+        let result = work(&mut value);
+        self.put(value);
         result
     }
 
+    /// All that were put back.
+    pub(crate) fn gather(&self) -> Vec<T> {
+        std::mem::take(&mut lock(&self.0))
+    }
+}
+
+impl Tallies {
     /// All of them together.
     pub(crate) fn finish(&self) -> Histogram {
         let mut all = Tally::default();
-        self.lock().drain(..).for_each(|tally| all.merge(tally));
+        self.gather().into_iter().for_each(|tally| all.merge(tally));
         all.finish()
     }
 }

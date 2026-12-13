@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::disk::{BinBuffers, Bins};
 use crate::panel::{Panel, PanelBuffers};
-use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, visit_bytes};
+use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, lock, visit_bytes};
 
 /// Bases of a batch, once there have been a few: the first ones are smaller.
 /// Tests have smaller batches, so that many take less input.
@@ -57,13 +57,10 @@ struct ByteShared {
 impl ByteShared {
     fn new(partitions: usize, capacity: usize) -> Result<Self, Error> {
         let mut shards = Vec::new();
-        shards
-            .try_reserve_exact(partitions)
-            .map_err(|_| Error::ReserveFailed)?;
+        shards.try_reserve_exact(partitions)?;
         for index in 0..partitions {
             let mut map = ByteMap::default();
-            map.try_reserve(capacity / partitions + usize::from(index < capacity % partitions))
-                .map_err(|_| Error::ReserveFailed)?;
+            map.try_reserve(capacity / partitions + usize::from(index < capacity % partitions))?;
             shards.push(Shard(Mutex::new(map)));
         }
         Ok(Self {
@@ -361,9 +358,7 @@ impl ParallelCounter {
             .ok_or(Error::InvalidThreads)?;
         let shared = Arc::new(shared);
         let mut workers = Vec::new();
-        workers
-            .try_reserve(threads)
-            .map_err(|_| Error::ReserveFailed)?;
+        workers.try_reserve(threads)?;
         let (sender, receiver) = channel::bounded::<Batch>(queued);
         let (recycle, recycled) = channel::unbounded();
         let failure = Arc::new(Mutex::new(None));
@@ -417,8 +412,7 @@ impl ParallelCounter {
                     }))
                     .unwrap_or(Err(Error::WorkerFailed));
                     if let Err(error) = result {
-                        let mut failure =
-                            failure.lock().unwrap_or_else(|poison| poison.into_inner());
+                        let mut failure = lock(&failure);
                         failure.get_or_insert(error);
                     }
                     result

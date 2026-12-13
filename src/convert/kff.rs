@@ -31,10 +31,10 @@ use std::path::Path;
 
 use super::words::{self, words_of};
 use super::{About, Chunk, Convert, Source, bytes_for, largest, write_chunks};
-use crate::database::{Positioned, Summary, invalid};
+use crate::database::{Positioned, Summary};
 use crate::histogram::Tallies;
 use crate::sorted::{merge_records, sort_records};
-use crate::{CountFilter, StrandMode};
+use crate::{CountFilter, StrandMode, invalid};
 
 /// K-mers of a chunk, about.
 const CHUNK: u64 = 1 << 18;
@@ -217,7 +217,7 @@ impl Kff {
                 b'r' | b'm' => {
                     let value = |name: &str| {
                         let value = values.get(name.as_bytes()).copied();
-                        value.ok_or_else(|| invalid(&format!("KFF section without the value {name}")))
+                        value.ok_or_else(|| invalid(format!("KFF section without the value {name}")))
                     };
                     let this = usize::try_from(value("k")?).ok().filter(|&k| k > 0);
                     let this = this.ok_or_else(|| invalid("KFF section of no k"))?;

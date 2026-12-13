@@ -22,7 +22,7 @@ use crossbeam_channel::{Receiver as Pool, Sender as Spare};
 
 use crate::lookup::Along;
 use crate::sink::{MAX_CELL, push_cell};
-use crate::{CountFilter, Database};
+use crate::{CountFilter, Database, invalid, refused};
 use parse::{Block, Reader, Record};
 
 /// Bytes of memory for every byte of input in a block: the block, what is
@@ -80,6 +80,27 @@ pub enum Action {
     Trim,
     /// Write `N` for every base of every k-mer that is not found.
     Mask,
+}
+
+impl Action {
+    /// What the command and the bindings are asked for: to keep the reads of
+    /// which from `min` to `max` k-mers are found, at least one if neither is
+    /// given, or else to trim or mask them.
+    #[doc(hidden)]
+    pub fn of(trim: bool, mask: bool, min: Option<Limit>, max: Option<Limit>) -> io::Result<Self> {
+        let wrong = |message| Err(refused(message));
+        match (trim, mask) {
+            (true, true) => wrong("trim or mask, not both"),
+            (false, false) => Ok(Self::Keep {
+                min: min.unwrap_or(Limit::Kmers(u64::from(max.is_none()))),
+                max: max.unwrap_or(Limit::Share(1.0)),
+            }),
+            _ if min.or(max).is_some() => {
+                wrong("min_kmers and max_kmers are of keeping reads, not of trim or mask")
+            }
+            (trim, _) => Ok(if trim { Self::Trim } else { Self::Mask }),
+        }
+    }
 }
 
 /// The reads that were read, and those that were written.
@@ -743,7 +764,7 @@ fn read(
                     };
                     let (path, first) = (path.display(), first.display());
                     let message = format!("{path}: has {than} reads than {first}");
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, message));
+                    return Err(invalid(message));
                 }
             }
             if reads == 0 {

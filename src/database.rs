@@ -110,7 +110,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::histogram::Histogram;
 use crate::table::{self, Mixer};
-use crate::{CountFilter, StrandMode};
+use crate::{CountFilter, StrandMode, invalid};
 
 mod read;
 #[cfg(test)]
@@ -137,10 +137,6 @@ pub(crate) const LONG: u64 = (1 << LENGTH_BITS) - 1;
 /// said.
 const MAX_SECTION: usize = 8 * u16::MAX as usize;
 const FLAG_CANONICAL: u8 = 1 << 0;
-
-pub(crate) fn invalid(message: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
 
 pub(crate) fn damaged() -> io::Error {
     invalid("damaged database")
@@ -453,13 +449,24 @@ pub(crate) fn pack_bases(key: &[u8], packed: &mut Vec<u8>) {
 
 /// Write the bases of a whole key.
 pub(crate) fn unpack_bases(key: &[u8], bases: &mut [u8]) {
-    // Four bases of a byte at a time, from the last.
-    let mut at = bases.len();
-    for &byte in key {
-        for index in 0..at.min(4) {
-            bases[at - 1 - index] = b"ACGT"[usize::from(byte >> (2 * index) & 3)];
+    /// The four bases of every byte, of which the lowest bits are the last.
+    const FOUR: [[u8; 4]; 256] = {
+        let mut four = [[0; 4]; 256];
+        let mut at = 0;
+        while at < 4 * 256 {
+            four[at / 4][at % 4] = b"ACGT"[((at / 4) >> (6 - 2 * (at % 4))) & 3];
+            at += 1;
         }
-        at = at.saturating_sub(4);
+        four
+    };
+    // From the last; the first byte may have fewer.
+    let (first, fours) = bases.as_rchunks_mut();
+    let mut key = key.iter().map(|&byte| FOUR[usize::from(byte)]);
+    for (bases, four) in fours.iter_mut().rev().zip(&mut key) {
+        *bases = four;
+    }
+    if let Some(four) = key.next() {
+        first.copy_from_slice(&four[4 - first.len()..]);
     }
 }
 

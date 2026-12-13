@@ -43,7 +43,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::convert::LongKeys;
-use crate::database::{Keys, Positioned, Summary, Tail, invalid};
+use crate::database::{Keys, Positioned, Summary, Tail};
 use crate::dump::{Dump, Records};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::query::{CountFilter, revcomp64};
@@ -56,7 +56,9 @@ use crate::table::{
 use crate::table_wide::{
     HighKey, LayoutWide, M3, PackedCountsWide, WideSlots, mix_folded, mix_lo, unmix_folded,
 };
-use crate::{Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts};
+use crate::{
+    Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts, refused, invalid,
+};
 
 /// K-mers that wait to be looked up before they are, all at once: enough for
 /// what they are compared with to have been fetched by then.
@@ -346,10 +348,10 @@ impl Panel {
                 "the panel has k-mers of {} bases: only those of a panel of up to {MAX_K} are counted",
                 header.k
             );
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            return Err(refused(message));
         }
         let kmers = tail.info.summary.entries;
-        let mut panel = Self::sized(header.k, header.strand, kmers).map_err(io::Error::other)?;
+        let mut panel = Self::sized(header.k, header.strand, kmers)?;
         match header.keys() {
             Keys::Packed => panel.place(file, &tail, threads)?,
             Keys::Wide | Keys::Whole => panel.place_long(file, &tail, threads)?,
@@ -377,8 +379,8 @@ impl Panel {
             },
             |_| Ok(()),
         )?;
-        let together = self.place_groups().map_err(io::Error::other)?;
-        self.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
+        let together = self.place_groups()?;
+        self.kmers = Buckets::zeroed(together + WINDOW)?;
         // Every k-mer to where those of its group are, or to the tables.
         let (_, layout, partitions) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
         let routes = Routes::new(layout, partitions);
@@ -391,7 +393,7 @@ impl Panel {
                 for (&(_, _, group), &value) in places.iter().zip(records.values) {
                     let end = &self.ends[group + 1];
                     if end.load(Ordering::Relaxed) & IN_TABLES != 0 {
-                        routed.push(value, 1).map_err(io::Error::other)?;
+                        routed.push(value, 1)?;
                         continue;
                     }
                     let at = end.fetch_add(1, Ordering::Relaxed) as usize;
@@ -404,7 +406,7 @@ impl Panel {
             },
             |(_, routed)| routed.finish().map_err(io::Error::other),
         )?;
-        let tables = routes.build(threads).map_err(io::Error::other)?;
+        let tables = routes.build(threads)?;
         self.sort_groups(threads);
         self.finish(together, tables).map_err(io::Error::other)
     }
@@ -437,9 +439,9 @@ impl Panel {
             },
             |_| Ok(()),
         )?;
-        let together = self.place_groups().map_err(io::Error::other)?;
-        self.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
-        self.highs = Buckets::zeroed(together * high).map_err(io::Error::other)?;
+        let together = self.place_groups()?;
+        self.kmers = Buckets::zeroed(together + WINDOW)?;
+        self.highs = Buckets::zeroed(together * high)?;
         dump.read_file(
             file,
             tail,
@@ -1226,7 +1228,7 @@ impl PanelCounter {
             return Err(io::Error::other(Error::InvalidThreads));
         }
         let panel = Panel::read(file, threads)?;
-        let parallel = ParallelCounter::with_panel(panel, threads).map_err(io::Error::other)?;
+        let parallel = ParallelCounter::with_panel(panel, threads)?;
         Ok(Self { parallel })
     }
 
@@ -1288,7 +1290,7 @@ impl PanelCounter {
     fn finished(self, unseen: bool) -> io::Result<PanelCounts> {
         let (strand, threads) = self.parallel.shape();
         let k = self.parallel.k();
-        let panel = self.parallel.into_panel().map_err(io::Error::other)?;
+        let panel = self.parallel.into_panel()?;
         let counted = match k {
             ..=32 => panel
                 .into_counts(threads, unseen)
@@ -1297,7 +1299,7 @@ impl PanelCounter {
                 .into_wide(threads, unseen)
                 .map(|(counts, unseen)| (Counts::Wide(counts), unseen)),
         };
-        let (counts, unseen) = counted.map_err(io::Error::other)?;
+        let (counts, unseen) = counted?;
         Ok(PanelCounts {
             seen: Counter::from_counts(k, strand, counts, threads),
             unseen,

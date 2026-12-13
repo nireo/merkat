@@ -108,7 +108,7 @@ fn for_each_record(
             let bases = block.as_ptr().add(at + 1 + 8 * index);
             u64::from_be(bases.cast::<u64>().read_unaligned())
         };
-        visit(kmers, [word(0), word(1), word(2)]).map_err(io::Error::other)?;
+        visit(kmers, [word(0), word(1), word(2)])?;
         at = next;
     }
     Ok(())
@@ -404,7 +404,7 @@ impl Updates {
     #[inline(never)]
     fn overflow(&mut self, group: usize, update: u64) -> Result<(), Error> {
         let overflow = &mut self.overflow[group];
-        overflow.try_reserve(1).map_err(|_| Error::ReserveFailed)?;
+        overflow.try_reserve(1)?;
         overflow.push(update);
         self.overflowed = true;
         Ok(())
