@@ -1,7 +1,8 @@
 # Benchmarks
 
-On an Apple M5 with 10 cores and 24 GB of memory. Counting is of canonical
-31-mers at 8 threads, the median of 3 runs.
+On an Apple M5 with 10 cores and 24 GB of memory, but for those [on an x86
+server](#on-an-x86-server). Counting is of canonical 31-mers at 8 threads, the
+median of 3 runs.
 
 ## Human reads
 
@@ -26,6 +27,50 @@ SRR065390 (6.76 Gbp, 488 million distinct 31-mers):
 | merkat | **7.1 s** | 55 s | 5.7 GiB |
 | KMC | 33.6 s | 210 s | 11.0 GiB |
 | FastK | 44.1 s | 197 s | 9.9 GiB |
+
+## On an x86 server
+
+A Google Colab machine with 8 threads on 4 cores of an Intel Xeon (Broadwell) at
+2.2 GHz, which has AVX2 but not AVX-512, and 50 GB of memory. merkat is the
+default build, and KMC the 3.2.4 binary that its authors release. The reads, the
+temporary files and the outputs were all in memory, so disks play no part. Medians
+of 5 runs, which took turns; other machines on the same hardware took at most 0.1%
+of the CPU time.
+
+All C. elegans reads (6.76 Gbp, gzipped), 8 threads. The runs of each differ by
+less than 2%, and both tools find the same number of k-mers of every count:
+
+| | Wall time | CPU time | Peak memory |
+|---|---:|---:|---:|
+| merkat | **30.4 s** | 221 s | 5.8 GiB |
+| KMC | 100.3 s | 718 s | 11.2 GiB |
+| KMC, without temporary files (`-r`) | 101.4 s | 721 s | 13.9 GiB |
+| merkat, within 4 GiB | **30.9 s** | 222 s | 2.6 GiB |
+| KMC, within 4 GiB | 98.8 s | 683 s | 3.8 GiB |
+
+The first 10 million reads (1 Gbp) as plain FASTQ, medians of 3 runs. merkat reads
+the file on one thread more than it is told to count on, which matters most for
+few threads:
+
+| Threads | merkat | KMC |
+|---:|---:|---:|
+| 1 | **13.2 s** | 58.5 s |
+| 2 | **5.4 s** | 38.5 s |
+| 4 | **4.1 s** | 18.8 s |
+| 8 | **3.8 s** | 14.2 s |
+
+What the instruction sets are worth, at 8 threads. The default build finds AVX2
+when it runs; `MERKAT_NO_AVX2` hides it. Runs on the plain reads differ by up to
+12%, so the last two rows are as good as equal:
+
+| | 1 Gbp, plain | 6.76 Gbp, gzipped |
+|---|---:|---:|
+| Default build, AVX2 hidden | 7.0 s | 53.8 s |
+| Default build | 3.7 s | 30.5 s |
+| Built for AVX2 (`x86-64-v3`) | 3.4 s | 28.9 s |
+| Built for this processor (`native`) | 3.4 s | 28.4 s |
+
+`python3 benches/x86.py --ram /dev/shm/merkat` measures all of this.
 
 ## Small inputs
 
