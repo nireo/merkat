@@ -49,6 +49,7 @@ DATA = ROOT / "data/celegans"
 FILES = ["SRR065390_1.fastq.gz", "SRR065390_2.fastq.gz"]
 BUILDS = WORK / "x86"
 PREBUILT = False
+SKIP = []
 X86 = platform.machine() in ("x86_64", "AMD64")
 
 
@@ -144,6 +145,7 @@ def clear():
 def run(cases, rounds):
     """Run (label, command, environment) cases in rotated order, `rounds`
     times after one untimed warm-up round."""
+    cases = [case for case in cases if case[0] not in SKIP]
     results = {label: [] for label, _, _ in cases}
     for round_index in range(rounds + 1):
         shift = round_index % len(cases)
@@ -254,7 +256,7 @@ def check_histograms(merkat, kmc, inputs, threads):
 
 
 def main():
-    global DATA, INPUTS, OUT, TMP, PREBUILT
+    global DATA, INPUTS, OUT, TMP, PREBUILT, SKIP
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--experiments", nargs="+",
@@ -266,6 +268,10 @@ def main():
     parser.add_argument("--rounds", type=positive, default=5)
     parser.add_argument("--ram", type=Path, metavar="DIRECTORY",
                         help="keep reads, temporary files and output here, in memory")
+    parser.add_argument("--thread-counts", nargs="+", type=positive, metavar="T",
+                        help="threads to scale over (default: 1, 2, 4, ... and --threads)")
+    parser.add_argument("--skip", nargs="+", default=[], metavar="CASE",
+                        help="cases to leave out, named as in the tables, such as sse2 'kmc -r'")
     parser.add_argument("--prebuilt", action="store_true",
                         help="use the builds that are in target/compare/x86 as they are")
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
@@ -275,7 +281,7 @@ def main():
     missing = [name for name in FILES if not (DATA / name).exists()]
     if missing:
         sys.exit(f"missing {', '.join(missing)} under {DATA}; run benches/reads.py --fetch first")
-    PREBUILT = args.prebuilt
+    PREBUILT, SKIP = args.prebuilt, args.skip
     if args.ram:
         INPUTS, OUT, TMP = (args.ram / name for name in ("inputs", "out", "tmp"))
     for directory in (INPUTS, OUT, TMP, BUILDS):
@@ -333,7 +339,8 @@ def main():
                         "list avx512f)", results)
 
     if "threads" in args.experiments:
-        counts = sorted({1, *[2**i for i in range(1, 8) if 2**i < threads], threads})
+        counts = args.thread_counts or sorted(
+            {1, *[2**i for i in range(1, 8) if 2**i < threads], threads})
         print(f"\n== threads: {args.reads:,} reads, {counts}", flush=True)
         for tool in ["merkat", *(["kmc"] if kmc else [])]:
             command = ((lambda count: merkat_command(default, [reads], count)) if tool == "merkat"
