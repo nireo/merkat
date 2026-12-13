@@ -6,7 +6,8 @@
 //! and the time of the others; here they are told apart as they are read,
 //! nothing is written, and the memory is that of the panel.
 //!
-//! The panel is a database ([`crate::database`]) of k <= 32. A read is cut
+//! The panel is a database ([`crate::database`]) of k-mers of up to
+//! [`MAX_K`] bases. A read is cut
 //! into runs of k-mers that have the same minimizer ([`Cutter::of_lookups`]),
 //! and the k-mers of the panel are kept by theirs, so that what is known of
 //! a minimizer is known of every k-mer of a run:
@@ -22,6 +23,12 @@
 //!   of such groups are the keys of tables as a [`crate::Counter`] has them
 //!   instead, which are only read here.
 //!
+//! A k-mer of more than 32 bases is kept as 64 bits that are mixed of all of
+//! it, which is what is looked for, and the words above its lowest apart from
+//! them, which tell it from the few others that the same bits are mixed of.
+//! All of their groups are kept together: where a k-mer of a large one would
+//! be is looked for again from what is found there.
+//!
 //! The counts are apart from the k-mers, 16 bits for each, with what does
 //! not fit in a map: threads share what they only read, and write to a line
 //! of counts for a short while, the counts of many k-mers that were found at
@@ -35,17 +42,21 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use crate::convert::LongKeys;
 use crate::database::{Keys, Positioned, Summary, Tail, invalid};
-use crate::dump::Dump;
+use crate::dump::{Dump, Records};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::query::{CountFilter, revcomp64};
-use crate::sink::{push_mixed_rows, write_ordered};
-use crate::superkmer::{Cutter, Lookups, Minimizers, Scratches};
+use crate::sink::{push_mixed_rows, push_word_rows, write_ordered};
+use crate::superkmer::{Cutter, Lookups, MAX_K, Minimizers, Scratches};
 use crate::table::{
-    Buckets, CompactTable, Layout, MASK_BITS, PackedCounts, TableSlots, bucket_masks_8,
+    Buckets, CompactTable, Layout, Load, MASK_BITS, PackedCounts, TableSlots, bucket_masks_8,
     prefetch, prefetch_read,
 };
-use crate::{Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode};
+use crate::table_wide::{
+    HighKey, LayoutWide, M3, PackedCountsWide, WideSlots, mix_folded, mix_lo, unmix_folded,
+};
+use crate::{Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts};
 
 /// K-mers that wait to be looked up before they are, all at once: enough for
 /// what they are compared with to have been fetched by then.
@@ -60,18 +71,28 @@ const MINIMIZER_BITS: u64 = 4;
 /// K-mers of the panel for every group of minimizers, at least. Tests have
 /// few k-mers, and groups of many.
 const GROUP_KMERS: u64 = if cfg!(test) { 32 } else { 16 };
-/// A group of this many k-mers or more is not kept together: its k-mers are
-/// looked up in tables. Tests have groups of both kinds.
+/// A group of this many k-mers of up to 32 bases or more is not kept
+/// together: its k-mers are looked up in tables. Tests have groups of both
+/// kinds.
 const LARGE_GROUP: u32 = if cfg!(test) { 48 } else { 1024 };
 /// K-mers that are compared at once, and that are read past the end of a
 /// group.
 const WINDOW: usize = 8;
 /// Set in the end of a group whose k-mers are in tables.
 const IN_TABLES: u32 = 1 << 31;
-/// Runs of k-mers that a block of a read is cut into, at most.
-const RUNS: usize = 512;
-/// K-mers of a table that wait to be added to those of the others.
+/// Runs of k-mers that a block of a read is cut into, at most: as many as a
+/// block of long k-mers has bases.
+const RUNS: usize = 2048;
+/// Words of the longest k-mers.
+const MAX_WORDS: usize = MAX_K.div_ceil(32);
+/// Bases that a minimizer of a long k-mer is looked for in at once, and how
+/// many m-mers further those start that have every m-mer between them.
+const HASHED: usize = 32;
+const HASHED_STEP: usize = HASHED - 16 + 1;
+/// K-mers of a table that wait to be added to those of the others, and long
+/// ones.
 const ROUTED: usize = 256;
+const ROUTED_WIDE: usize = 64;
 /// Parts that the k-mers are added to tables in at the end, each let go of
 /// once it has been.
 const ROUTED_PARTS: usize = 16;
@@ -81,6 +102,52 @@ const ROUTED_PARTS: usize = 16;
 #[inline(always)]
 fn spread(hash: u32) -> u32 {
     hash.wrapping_mul(0x9e37_79b1)
+}
+
+/// What the words that a long k-mer has above its lowest are folded to, to
+/// mix the lowest with.
+#[inline(always)]
+fn fold(above: impl Iterator<Item = u64>) -> u64 {
+    above.fold(0, |folded, word| (folded ^ word).wrapping_mul(M3))
+}
+
+/// The bits that a k-mer of more than 32 bases is kept and looked for as,
+/// given its words: the lowest, mixed with the others. K-mers that have the
+/// same above the lowest have different ones, and few of the others do not.
+#[inline(always)]
+fn value_of(kmer: &[u64]) -> u64 {
+    let (lowest, above) = kmer.split_last().expect("a k-mer has words");
+    mix_folded(fold(above.iter().copied()), *lowest)
+}
+
+/// The hash of the minimizer of a k-mer of `k` bases, more than 32, given
+/// its words: what [`Lookups::hash`] is of it in a sequence. It is the least
+/// of those of [`HASHED`] bases at a time, `of_bases` being for so many.
+#[inline(always)]
+fn long_hash(of_bases: &Minimizers, kmer: &[u64], k: usize) -> u32 {
+    let lead = 64 * kmer.len() - 2 * k;
+    let last = k - HASHED;
+    let (mut least, mut at) = (u32::MAX, 0);
+    loop {
+        let bit = lead + 2 * at.min(last);
+        let (word, shift) = (bit / 64, bit % 64);
+        let bases = match shift {
+            0 => kmer[word],
+            _ => kmer[word] << shift | kmer[word + 1] >> (64 - shift),
+        };
+        least = least.min(of_bases.hash(bases, revcomp64(bases, HASHED)));
+        if at >= last {
+            return least;
+        }
+        at += HASHED_STEP;
+    }
+}
+
+/// How many times the k-mer of a slot was seen.
+#[inline(always)]
+fn seen(counts: &[AtomicU16], wrapped: &HashMap<u32, u64>, at: usize) -> u64 {
+    let count = u64::from(counts[at].load(Ordering::Relaxed));
+    count + (wrapped.get(&(at as u32)).copied().unwrap_or(0) << 16)
 }
 
 /// The k-mers of a panel, and how many times each has been seen in reads.
@@ -103,8 +170,14 @@ pub(crate) struct Panel {
     ends: Buckets<AtomicU32>,
     /// The k-mers of groups that are not large, as tables have their keys,
     /// those of a group in order; and then [`WINDOW`] that are not of the
-    /// panel.
+    /// panel. Of k-mers of more than 32 bases, [`value_of`] each, of every
+    /// group.
     kmers: Buckets<AtomicU64>,
+    /// How many words a k-mer has above its lowest, none if it is of up to
+    /// 32 bases; and those of every one of `kmers`, the most significant
+    /// first.
+    high: usize,
+    highs: Buckets<AtomicU64>,
     /// The k-mers of large groups, each with a count of one.
     tables: PackedCounts,
     /// Of every table, the number of its first slot after the `kmers`.
@@ -125,15 +198,30 @@ struct Waiting {
     kmers: u32,
 }
 
+/// A long k-mer that waits to be told from the others that the same bits are
+/// mixed of.
+struct Maybe {
+    /// Which of `kmers` has its bits, and which of those wanted it is.
+    at: u32,
+    wanted: u32,
+    /// Where the k-mers of its group start and end.
+    start: u32,
+    end: u32,
+}
+
 /// What a thread counts reads with.
 pub(crate) struct PanelBuffers {
     scratches: Scratches,
     /// The runs of a block that may have k-mers of the panel: the first k-mer
     /// of each, and the one after its last.
     runs: Box<[(u16, u16); RUNS]>,
-    /// Runs to look up, and their k-mers one after the other.
+    /// Runs to look up, and their k-mers one after the other; of long ones,
+    /// what `kmers` has and what `highs` has.
     waiting: Vec<Waiting>,
     wanted: Vec<u64>,
+    above: Vec<u64>,
+    /// Long k-mers that were found by what `kmers` has of them.
+    maybe: Vec<Maybe>,
     /// Which counts to add to: those of the k-mers that were found, each as
     /// many times as it was.
     found: Vec<u32>,
@@ -253,16 +341,27 @@ impl Panel {
     pub(crate) fn read(file: &File, threads: usize) -> io::Result<Self> {
         let tail = Tail::read(&mut Positioned::new(file), false)?;
         let header = tail.info.header;
-        if header.keys() != Keys::Packed {
+        if header.k > MAX_K {
             let message = format!(
-                "the panel has k-mers of {} bases: only those of a panel of up to 32 are counted",
+                "the panel has k-mers of {} bases: only those of a panel of up to {MAX_K} are counted",
                 header.k
             );
             return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         }
-        let (k, strand) = (header.k, header.strand);
-        let mut panel = Self::sized(k, strand, tail.info.summary.entries).map_err(io::Error::other)?;
-        let mixer = panel.tables.mixer();
+        let kmers = tail.info.summary.entries;
+        let mut panel = Self::sized(header.k, header.strand, kmers).map_err(io::Error::other)?;
+        match header.keys() {
+            Keys::Packed => panel.place(file, &tail, threads)?,
+            Keys::Wide | Keys::Whole => panel.place_long(file, &tail, threads)?,
+        }
+        Ok(panel)
+    }
+
+    /// Read the k-mers of the database in `file`, of up to 32 bases, and put
+    /// them where they are looked for.
+    fn place(&mut self, file: &File, tail: &Tail, threads: usize) -> io::Result<()> {
+        let k = self.k;
+        let mixer = self.tables.mixer();
         let of_kmers = Minimizers::of_lookups(k);
         let hash = |key: u64| of_kmers.hash(key, revcomp64(key, k));
         let dump = Dump::new(threads);
@@ -270,40 +369,33 @@ impl Panel {
         // bits of the minimizers.
         dump.read_file(
             file,
-            &tail,
+            tail,
             Vec::new,
             |places: &mut Vec<(usize, u64, usize)>, records| {
-                panel.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
-                for &(word, bit, group) in places.iter() {
-                    panel.minimizers[word].fetch_or(bit, Ordering::Relaxed);
-                    let before = panel.ends[group + 1].fetch_add(1, Ordering::Relaxed);
-                    if before == u32::MAX {
-                        return Err(invalid("too many k-mers in the panel"));
-                    }
-                }
-                Ok(())
+                self.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
+                self.note(places)
             },
             |_| Ok(()),
         )?;
-        let together = panel.place_groups().map_err(io::Error::other)?;
-        panel.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
+        let together = self.place_groups().map_err(io::Error::other)?;
+        self.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
         // Every k-mer to where those of its group are, or to the tables.
         let (_, layout, partitions) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
         let routes = Routes::new(layout, partitions);
         dump.read_file(
             file,
-            &tail,
+            tail,
             || (Vec::new(), routes.routed()),
             |(places, routed), records| {
-                panel.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
+                self.fetch(places, records.values.iter().map(|&value| hash(mixer.unmix(value))));
                 for (&(_, _, group), &value) in places.iter().zip(records.values) {
-                    let end = &panel.ends[group + 1];
+                    let end = &self.ends[group + 1];
                     if end.load(Ordering::Relaxed) & IN_TABLES != 0 {
                         routed.push(value, 1).map_err(io::Error::other)?;
                         continue;
                     }
                     let at = end.fetch_add(1, Ordering::Relaxed) as usize;
-                    let Some(kmer) = panel.kmers.get(at).filter(|_| at < together) else {
+                    let Some(kmer) = self.kmers.get(at).filter(|_| at < together) else {
                         return Err(invalid("the panel changed as it was read"));
                     };
                     kmer.store(value, Ordering::Relaxed);
@@ -313,14 +405,83 @@ impl Panel {
             |(_, routed)| routed.finish().map_err(io::Error::other),
         )?;
         let tables = routes.build(threads).map_err(io::Error::other)?;
-        panel.sort_groups(threads);
-        panel.finish(together, tables).map_err(io::Error::other)?;
-        Ok(panel)
+        self.sort_groups(threads);
+        self.finish(together, tables).map_err(io::Error::other)
+    }
+
+    /// [`Self::place`] k-mers of more than 32 bases.
+    fn place_long(&mut self, file: &File, tail: &Tail, threads: usize) -> io::Result<()> {
+        let header = tail.info.header;
+        let (k, high, size) = (self.k, self.high, header.extra());
+        let keys = LongKeys::new(k, header.keys(), size);
+        let of_bases = Minimizers::of_lookups(HASHED);
+        // The words of the k-mers of a block, and the places of their
+        // minimizers.
+        type Read = (Vec<(usize, u64, usize)>, Vec<u64>);
+        let fetch = |panel: &Self, (places, kmers): &mut Read, records: &Records<'_>| {
+            kmers.clear();
+            for (&value, extra) in records.values.iter().zip(records.extra.chunks_exact(size)) {
+                keys.push_words(value, extra, kmers);
+            }
+            let hashes = kmers.chunks_exact(high + 1).map(|kmer| long_hash(&of_bases, kmer, k));
+            panel.fetch(places, hashes);
+        };
+        let dump = Dump::new(threads);
+        dump.read_file(
+            file,
+            tail,
+            Read::default,
+            |read, records| {
+                fetch(self, read, &records);
+                self.note(&read.0)
+            },
+            |_| Ok(()),
+        )?;
+        let together = self.place_groups().map_err(io::Error::other)?;
+        self.kmers = Buckets::zeroed(together + WINDOW).map_err(io::Error::other)?;
+        self.highs = Buckets::zeroed(together * high).map_err(io::Error::other)?;
+        dump.read_file(
+            file,
+            tail,
+            Read::default,
+            |read, records| {
+                fetch(self, read, &records);
+                let (places, kmers) = read;
+                for (&(_, _, group), kmer) in places.iter().zip(kmers.chunks_exact(high + 1)) {
+                    let at = self.ends[group + 1].fetch_add(1, Ordering::Relaxed) as usize;
+                    let Some(value) = self.kmers.get(at).filter(|_| at < together) else {
+                        return Err(invalid("the panel changed as it was read"));
+                    };
+                    value.store(value_of(kmer), Ordering::Relaxed);
+                    for (above, &word) in self.highs[at * high..][..high].iter().zip(kmer) {
+                        above.store(word, Ordering::Relaxed);
+                    }
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )?;
+        self.sort_groups(threads);
+        self.finish(together, Vec::new()).map_err(io::Error::other)
+    }
+
+    /// Set the bits of minimizers, and add a k-mer to the group of each.
+    fn note(&self, places: &[(usize, u64, usize)]) -> io::Result<()> {
+        for &(word, bit, group) in places {
+            self.minimizers[word].fetch_or(bit, Ordering::Relaxed);
+            let before = self.ends[group + 1].fetch_add(1, Ordering::Relaxed);
+            if before == u32::MAX {
+                return Err(invalid("too many k-mers in the panel"));
+            }
+        }
+        Ok(())
     }
 
     /// A panel of about so many k-mers, without them.
     fn sized(k: usize, strand: StrandMode, kmers: u64) -> Result<Self, Error> {
-        let (mixer, layout, _) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
+        // Long k-mers are looked for as 64 bits, and none is in tables.
+        let short = k.min(32);
+        let (mixer, layout, _) = PackedCounts::shape(short, PACKED_PARTITION_BITS);
         let bits = |each: u64, least: u32, most: u32| {
             let wanted = kmers.saturating_mul(each).next_power_of_two().trailing_zeros();
             wanted.clamp(least, most)
@@ -334,9 +495,11 @@ impl Panel {
             minimizers: Buckets::zeroed(1 << (minimizer_bits - 6))?,
             minimizer_shift: 32 - minimizer_bits,
             group_shift: 32 - group_bits,
-            spare_bits: 64 - crate::table::key_bits(k),
+            spare_bits: 64 - crate::table::key_bits(short),
             ends: Buckets::zeroed((1 << group_bits) + 1)?,
             kmers: Buckets::new(),
+            high: k.div_ceil(32).max(1) - 1,
+            highs: Buckets::new(),
             tables: PackedCounts::from_tables(mixer, layout, Vec::new()),
             first: Vec::new(),
             counts: Buckets::new(),
@@ -377,12 +540,14 @@ impl Panel {
 
     /// Given how many k-mers every group has, where its end is: where its
     /// k-mers start, to which those that are placed are added. A large group
-    /// has none. Returns how many there are to place.
+    /// of k-mers of up to 32 bases has none. Returns how many there are to
+    /// place.
     fn place_groups(&mut self) -> Result<usize, Error> {
         let mut end = 0_u32;
+        let tables = self.high == 0;
         for group in &mut self.ends[1..] {
             let kmers = *group.get_mut();
-            if kmers >= LARGE_GROUP {
+            if kmers >= LARGE_GROUP && tables {
                 *group.get_mut() = end | IN_TABLES;
             } else {
                 *group.get_mut() = end;
@@ -403,21 +568,39 @@ impl Panel {
             .step_by(each)
             .map(|start| start..(start + each).min(groups))
             .collect();
-        let (ends, kmers) = (&self.ends, &self.kmers);
+        let (ends, kmers, highs, high) = (&self.ends, &self.kmers, &self.highs, self.high);
         on_threads(threads, shares, |_, share| {
+            let (mut order, mut moved) = (Vec::new(), Vec::new());
             for group in share {
                 let start = ends[group].load(Ordering::Relaxed) & !IN_TABLES;
                 let end = ends[group + 1].load(Ordering::Relaxed) & !IN_TABLES;
                 let (start, end) = (start as usize, end as usize);
-                if end - start > 1 {
-                    // SAFETY: the k-mers of a group are those of no other,
-                    // and a group is of one thread's share; nothing else
-                    // reads or writes them now.
-                    let group = unsafe {
-                        std::slice::from_raw_parts_mut(kmers.as_ptr().add(start).cast_mut().cast::<u64>(), end - start)
-                    };
-                    group.sort_unstable();
+                if end - start <= 1 {
+                    continue;
                 }
+                // SAFETY: the k-mers of a group are those of no other, and a
+                // group is of one thread's share; nothing else reads or
+                // writes them now, nor what they have above their lowest.
+                let (group, above) = unsafe {
+                    let group = kmers.as_ptr().add(start).cast_mut().cast::<u64>();
+                    let above = highs.as_ptr().add(start * high).cast_mut().cast::<u64>();
+                    let above = std::slice::from_raw_parts_mut(above, (end - start) * high);
+                    (std::slice::from_raw_parts_mut(group, end - start), above)
+                };
+                if high == 0 {
+                    group.sort_unstable();
+                    continue;
+                }
+                // What each has above its lowest goes where it does.
+                order.clear();
+                order.extend(group.iter().copied().zip(0_usize..));
+                order.sort_unstable();
+                moved.clear();
+                for (kmer, &(value, from)) in group.iter_mut().zip(&order) {
+                    *kmer = value;
+                    moved.extend_from_slice(&above[from * high..][..high]);
+                }
+                above.copy_from_slice(&moved);
             }
         });
     }
@@ -459,6 +642,8 @@ impl Panel {
             runs: Box::new([(0, 0); RUNS]),
             waiting: Vec::with_capacity(WANTED),
             wanted: Vec::with_capacity(2 * WANTED),
+            above: Vec::new(),
+            maybe: Vec::new(),
             found: Vec::with_capacity(FOUND + 2 * WANTED),
         }
     }
@@ -476,6 +661,7 @@ impl Panel {
                 runs,
                 waiting,
                 wanted,
+                above,
                 ..
             } = buffers;
             self.cutter.lookups(record, scratches, |this, before| {
@@ -488,7 +674,7 @@ impl Panel {
                     start = this.end(run);
                 }
                 if let Some(before) = before {
-                    self.want(before, runs, waiting, wanted);
+                    self.want(before, runs, waiting, wanted, above);
                 }
             });
             if buffers.wanted.len() >= WANTED {
@@ -510,6 +696,7 @@ impl Panel {
         runs: &mut [(u16, u16); RUNS],
         waiting: &mut Vec<Waiting>,
         wanted: &mut Vec<u64>,
+        above: &mut Vec<u64>,
     ) {
         let canonical = self.strand == StrandMode::Canonical;
         // Every run is stored, and kept if the bit is set: which are is not
@@ -533,10 +720,35 @@ impl Panel {
                 end: 0,
                 kmers: (end - start) as u32,
             });
+            if self.high > 0 {
+                self.want_long(&lookups, start..end, wanted, above);
+                continue;
+            }
             for kmer in start..end {
                 let (forward, reverse) = lookups.kmer(kmer);
                 wanted.push(if canonical { forward.min(reverse) } else { forward });
             }
+        }
+    }
+
+    /// Have the k-mers of a run wait to be looked up, of more than 32 bases:
+    /// what `kmers` would have of each, and what `highs` would.
+    #[inline(always)]
+    fn want_long(
+        &self,
+        lookups: &Lookups<'_>,
+        kmers: Range<usize>,
+        wanted: &mut Vec<u64>,
+        above: &mut Vec<u64>,
+    ) {
+        let canonical = self.strand == StrandMode::Canonical;
+        let (mut forward, mut reverse) = ([0; MAX_WORDS], [0; MAX_WORDS]);
+        let (forward, reverse) = (&mut forward[..=self.high], &mut reverse[..=self.high]);
+        for kmer in kmers {
+            lookups.words(kmer, forward, reverse);
+            let kmer = if canonical && *reverse < *forward { &*reverse } else { &*forward };
+            wanted.push(value_of(kmer));
+            above.extend_from_slice(&kmer[..self.high]);
         }
     }
 
@@ -547,10 +759,11 @@ impl Panel {
             runs,
             waiting,
             wanted,
+            above,
             ..
         } = buffers;
         if let Some(last) = self.cutter.last(scratches) {
-            self.want(last, runs, waiting, wanted);
+            self.want(last, runs, waiting, wanted, above);
         }
         scratches.clear();
         self.look_up(buffers);
@@ -564,9 +777,12 @@ impl Panel {
         let PanelBuffers {
             waiting,
             wanted,
+            above,
+            maybe,
             found,
             ..
         } = buffers;
+        let long = self.high > 0;
         let mixer = self.tables.mixer();
         let layout = self.tables.layout();
         let tables = self.tables.tables();
@@ -594,7 +810,7 @@ impl Panel {
                 // Around where each would be if those of the group were
                 // spread evenly, which they nearly are.
                 for kmer in kmers {
-                    let mixed = mixer.mix(*kmer);
+                    let mixed = if long { *kmer } else { mixer.mix(*kmer) };
                     let near = self.near(start, end, mixed);
                     prefetch_read(self.kmers.as_ptr().wrapping_add(near));
                     prefetch_read(self.kmers.as_ptr().wrapping_add(near + WINDOW - 1));
@@ -608,6 +824,26 @@ impl Panel {
         for run in waiting.iter() {
             let (kmers, after) = rest.split_at(run.kmers as usize);
             rest = after;
+            if long {
+                let first = wanted.len() - after.len() - kmers.len();
+                for (index, &value) in kmers.iter().enumerate() {
+                    // One past the end of the group is of another.
+                    let at = match run.start == run.end {
+                        true => None,
+                        false => self.find(run.start, run.end, value),
+                    };
+                    if let Some(at) = at.filter(|&at| at < run.end as usize) {
+                        prefetch_read(self.highs.as_ptr().wrapping_add(at * self.high));
+                        maybe.push(Maybe {
+                            at: at as u32,
+                            wanted: (first + index) as u32,
+                            start: run.start,
+                            end: run.end,
+                        });
+                    }
+                }
+                continue;
+            }
             if run.end & IN_TABLES != 0 {
                 for &mixed in kmers {
                     let table = (mixed >> layout.remainder_bits) as usize;
@@ -635,8 +871,42 @@ impl Panel {
         }
         // SAFETY: so many have been written.
         unsafe { found.set_len(length) };
+        // A long k-mer is the one that was found if the rest of it is the
+        // same, which has been fetched; else another with its bits may be.
+        for maybe in maybe.drain(..) {
+            let above = &above[maybe.wanted as usize * self.high..][..self.high];
+            let at = maybe.at as usize;
+            if self.is(at, above) {
+                found.push(maybe.at);
+            } else {
+                let value = wanted[maybe.wanted as usize];
+                found.extend(self.find_among(maybe.start, maybe.end, value, above));
+            }
+        }
         waiting.clear();
         wanted.clear();
+        above.clear();
+    }
+
+    /// Whether a long k-mer of `kmers` has these words above its lowest.
+    #[inline(always)]
+    fn is(&self, at: usize, above: &[u64]) -> bool {
+        let have = &self.highs[at * self.high..][..self.high];
+        have.iter().zip(above).all(|(have, &above)| have.load(Ordering::Relaxed) == above)
+    }
+
+    /// Which of the long k-mers of a group that are kept as `value` has
+    /// these words above its lowest, if any: for when the first that was
+    /// found is another.
+    #[cold]
+    fn find_among(&self, start: u32, end: u32, value: u64, above: &[u64]) -> Option<u32> {
+        let (start, end) = (start as usize, end as usize);
+        let before = |kmer: &AtomicU64| kmer.load(Ordering::Relaxed) < value;
+        let first = start + self.kmers[start..end].partition_point(before);
+        (first..end)
+            .take_while(|&at| self.kmers[at].load(Ordering::Relaxed) == value)
+            .find(|&at| self.is(at, above))
+            .map(|at| at as u32)
     }
 
     /// Where to start looking for a k-mer among those of a group, from
@@ -665,6 +935,39 @@ impl Panel {
         };
         if let Some(found) = equal(at) {
             return Some(found);
+        }
+        // In a large group it may be far from there: where it would be is
+        // worked out again from what is there instead, twice at most, among
+        // k-mers that are all of the group.
+        if end - first >= LARGE_GROUP as usize {
+            let (kmers, last) = ((end - first) as u128, end - WINDOW);
+            let far = |from: u64, to: u64| {
+                ((u128::from((to - from) << self.spare_bits) * kmers) >> 64) as usize
+            };
+            if at > last {
+                at = last;
+                if let Some(found) = equal(at) {
+                    return Some(found);
+                }
+            }
+            for _ in 0..2 {
+                let there = window(at);
+                let next = if there[0] > mixed {
+                    at.saturating_sub(far(mixed, there[0]) + WINDOW / 2).max(first)
+                } else if there[WINDOW - 1] < mixed {
+                    (at + WINDOW / 2 + far(there[WINDOW - 1], mixed)).min(last)
+                } else {
+                    return None;
+                };
+                // The first of the group is after it, or the last before.
+                if next == at {
+                    return None;
+                }
+                at = next;
+                if let Some(found) = equal(at) {
+                    return Some(found);
+                }
+            }
         }
         // They are in order: it is before these, after them, or not there.
         // What is past the end of the group is not looked at.
@@ -728,41 +1031,61 @@ impl Panel {
     }
 
     /// Add the k-mers that were seen to `routes`, with their counts, and
-    /// return those that were not if they are wanted. The k-mers and their
-    /// counts are let go of as they are added, so that the routes take their
-    /// place rather than adding to them.
+    /// return those that were not if they are wanted.
     fn route(&mut self, routes: &Routes, threads: usize, unseen: bool) -> Result<Vec<u64>, Error> {
         let (mixer, layout) = (self.tables.mixer(), self.tables.layout());
         let wrapped = self.wrapped.get_mut().map_err(|_| Error::WorkerFailed)?;
         let wrapped = std::mem::take(wrapped);
-        let count = |counts: &[AtomicU16], at: usize| {
-            let count = u64::from(counts[at].load(Ordering::Relaxed));
-            match wrapped.get(&(at as u32)) {
-                Some(&times) if !wrapped.is_empty() => count + (times << 16),
-                _ => count,
-            }
-        };
         // The k-mers of the tables, whose counts are the last.
         let tables: Vec<&CompactTable> = self.tables.tables().iter().collect();
         let (first, counts) = (&self.first, &self.counts);
-        let mut missed = on_threads(threads, tables, |index, table| {
-            let (mut remainders, mut seen, mut missed) = (Vec::new(), Vec::new(), Vec::new());
+        let missed = on_threads(threads, tables, |index, table| {
+            let (mut remainders, mut found, mut missed) = (Vec::new(), Vec::new(), Vec::new());
             for (slot, remainder) in table.remainders() {
-                match count(counts, first[index] as usize + slot) {
+                match seen(counts, &wrapped, first[index] as usize + slot) {
                     0 if unseen => missed.push(((index as u64) << layout.remainder_bits) | remainder),
                     0 => {}
                     count => {
                         remainders.push(remainder);
-                        seen.push(count);
+                        found.push(count);
                     }
                 }
             }
-            routes.extend(index, &remainders, &seen)?;
+            routes.extend(index, &remainders, &found)?;
             Ok(missed)
         });
+        let missed: Result<Vec<Vec<u64>>, Error> = missed.into_iter().collect();
+        let mut missed = missed?.concat();
         self.tables = PackedCounts::from_tables(mixer, layout, Vec::new());
-        // Then those that are together, from the last: a part of them at a
-        // time, some of it to each thread.
+        // Then those that are together.
+        missed.extend(self.drain(threads, |panel, share| {
+            let mut routed = routes.routed();
+            let mut missed = Vec::new();
+            for at in share {
+                let mixed = panel.kmers[at].load(Ordering::Relaxed);
+                match seen(&panel.counts, &wrapped, at) {
+                    0 if unseen => missed.push(mixed),
+                    0 => {}
+                    count => routed.push(mixed, count)?,
+                }
+            }
+            routed.finish()?;
+            Ok(missed)
+        })?);
+        Ok(missed)
+    }
+
+    /// Give `route` the k-mers that are together, some to each of `threads`
+    /// threads, and return what it does of all of them. It is given a part
+    /// of them at a time, from the last, and each part is let go of once it
+    /// has been: what they are routed to takes their place rather than
+    /// adding to them.
+    fn drain(
+        &mut self,
+        threads: usize,
+        route: impl Fn(&Self, Range<usize>) -> Result<Vec<u64>, Error> + Sync,
+    ) -> Result<Vec<u64>, Error> {
+        let mut missed = Vec::new();
         let mut end = self.kmers.len().saturating_sub(WINDOW);
         let part = end.div_ceil(ROUTED_PARTS).max(1 << 16);
         while end > 0 {
@@ -772,32 +1095,111 @@ impl Panel {
                 .step_by(each)
                 .map(|from| from..(from + each).min(end))
                 .collect();
-            let (kmers, counts) = (&self.kmers, &self.counts);
-            missed.extend(on_threads(threads, shares, |_, share| {
-                let mut routed = routes.routed();
-                let mut missed = Vec::new();
-                for at in share {
-                    let mixed = kmers[at].load(Ordering::Relaxed);
-                    match count(counts, at) {
-                        0 if unseen => missed.push(mixed),
-                        0 => {}
-                        count => routed.push(mixed, count)?,
-                    }
-                }
-                routed.finish()?;
-                Ok(missed)
-            }));
+            let panel = &*self;
+            missed.extend(on_threads(threads, shares, |_, share| route(panel, share)));
             self.kmers.truncate(start);
             self.counts.truncate(start);
+            self.highs.truncate(start * self.high);
             end = start;
         }
         let missed: Result<Vec<Vec<u64>>, Error> = missed.into_iter().collect();
         Ok(missed?.concat())
     }
+
+    /// [`Self::into_counts`] of k-mers of more than 32 bases, whose tables
+    /// are wide: those that were not seen are the words of each, the most
+    /// significant first, and a zero.
+    pub(crate) fn into_wide(
+        mut self,
+        threads: usize,
+        unseen: bool,
+    ) -> Result<(WideCounts, Vec<u64>), Error> {
+        self.minimizers = Buckets::new();
+        self.ends = Buckets::new();
+        macro_rules! tables {
+            ($width:ident) => {{
+                let (counts, missed) = self.route_wide(threads, unseen)?;
+                (WideCounts::$width(counts), missed)
+            }};
+        }
+        Ok(match self.k {
+            33..=40 => tables!(W80),
+            41..=48 => tables!(W96),
+            49..=64 => tables!(W128),
+            65..=96 => tables!(W192),
+            97..=128 => tables!(W256),
+            129..=160 => tables!(W320),
+            161..=192 => tables!(W384),
+            193..=224 => tables!(W448),
+            225..=MAX_K => tables!(W512),
+            k => unreachable!("wide tables hold k from 33 to {MAX_K}, not {k}"),
+        })
+    }
+
+    /// The wide tables, of high parts `H`, of the k-mers that were seen, and
+    /// those that were not if they are wanted.
+    fn route_wide<H: HighKey>(
+        &mut self,
+        threads: usize,
+        unseen: bool,
+    ) -> Result<(PackedCountsWide<H>, Vec<u64>), Error> {
+        let layout = LayoutWide::new(PACKED_PARTITION_BITS);
+        let partitions = 1_usize << PACKED_PARTITION_BITS;
+        let slots: Vec<Mutex<WideSlots<H>>> = (0..partitions).map(|_| Mutex::default()).collect();
+        let add = |table: usize, staged: &mut Vec<(u64, H, u64)>| -> Result<(), Error> {
+            let mut slots = slots[table].lock().map_err(|_| Error::WorkerFailed)?;
+            slots.extend(layout, staged)?;
+            staged.clear();
+            Ok(())
+        };
+        let wrapped = self.wrapped.get_mut().map_err(|_| Error::WorkerFailed)?;
+        let wrapped = std::mem::take(wrapped);
+        let high = self.high;
+        let missed = self.drain(threads, |panel, share| {
+            let mut staged: Vec<Vec<(u64, H, u64)>> = vec![Vec::new(); partitions];
+            let mut missed = Vec::new();
+            for at in share {
+                let count = seen(&panel.counts, &wrapped, at);
+                if count == 0 && !unseen {
+                    continue;
+                }
+                // The words of the k-mer, the lowest first.
+                let mut words = [0; MAX_WORDS];
+                let above = panel.highs[at * high..][..high].iter().rev();
+                for (word, above) in words[1..].iter_mut().zip(above) {
+                    *word = above.load(Ordering::Relaxed);
+                }
+                let folded = fold(words[1..=high].iter().rev().copied());
+                words[0] = unmix_folded(folded, panel.kmers[at].load(Ordering::Relaxed));
+                if count == 0 {
+                    missed.extend(words[..=high].iter().rev());
+                    missed.push(0);
+                    continue;
+                }
+                let (hi, lo) = H::of_words(&words);
+                let mixed = mix_lo(hi, lo);
+                let table = (mixed >> layout.l_rem_bits) as usize;
+                staged[table].push((mixed & layout.l_rem_mask(), hi, count));
+                if staged[table].len() >= ROUTED_WIDE {
+                    add(table, &mut staged[table])?;
+                }
+            }
+            let rest = staged.iter_mut().enumerate().filter(|(_, staged)| !staged.is_empty());
+            rest.into_iter().try_for_each(|(table, staged)| add(table, staged))?;
+            Ok(missed)
+        })?;
+        let tables = on_threads(threads, slots, |index, slots| {
+            let slots = slots.into_inner().map_err(|_| Error::WorkerFailed)?;
+            slots.build(layout, Load::Dense, index, partitions)
+        });
+        let tables: Result<Vec<_>, Error> = tables.into_iter().collect();
+        Ok((PackedCountsWide::from_tables(layout, tables?), missed))
+    }
 }
 
-/// Counts only the k-mers of a panel, those of a database of k <= 32, in
-/// reads: in the memory that the panel takes, without temporary files.
+/// Counts only the k-mers of a panel, those of a database of k-mers of up
+/// to 256 bases, in reads: in the memory that the panel takes, without
+/// temporary files.
 ///
 /// Input is submitted as to a [`ParallelCounter`].
 ///
@@ -817,7 +1219,7 @@ pub struct PanelCounter {
 }
 
 impl PanelCounter {
-    /// Read the panel in `file`, a database of k-mers of up to 32 bases, and
+    /// Read the panel in `file`, a database of k-mers of up to 256 bases, and
     /// start `threads` workers. Its counts do not matter.
     pub fn new(file: &File, threads: usize) -> io::Result<Self> {
         if threads == 0 {
@@ -887,9 +1289,17 @@ impl PanelCounter {
         let (strand, threads) = self.parallel.shape();
         let k = self.parallel.k();
         let panel = self.parallel.into_panel().map_err(io::Error::other)?;
-        let (counts, unseen) = panel.into_counts(threads, unseen).map_err(io::Error::other)?;
+        let counted = match k {
+            ..=32 => panel
+                .into_counts(threads, unseen)
+                .map(|(counts, unseen)| (Counts::Packed(counts), unseen)),
+            _ => panel
+                .into_wide(threads, unseen)
+                .map(|(counts, unseen)| (Counts::Wide(counts), unseen)),
+        };
+        let (counts, unseen) = counted.map_err(io::Error::other)?;
         Ok(PanelCounts {
-            seen: Counter::from_counts(k, strand, Counts::Packed(counts), threads),
+            seen: Counter::from_counts(k, strand, counts, threads),
             unseen,
         })
     }
@@ -900,7 +1310,8 @@ impl PanelCounter {
 pub struct PanelCounts {
     seen: Counter,
     /// The k-mers that were not seen, as the tables of the counter would
-    /// have their keys.
+    /// have their keys; or, of more than 32 bases, the words of each and a
+    /// zero.
     unseen: Vec<u64>,
 }
 
@@ -917,7 +1328,15 @@ impl PanelCounts {
 
     /// How many k-mers of the panel were not seen.
     pub fn unseen(&self) -> usize {
-        self.unseen.len()
+        self.unseen.len() / self.record()
+    }
+
+    /// How many words each of `unseen` is.
+    fn record(&self) -> usize {
+        match self.seen.k {
+            ..=32 => 1,
+            k => k.div_ceil(32) + 1,
+        }
     }
 
     /// Write headerless `KMER<TAB>COUNT` rows for the k-mers whose counts
@@ -930,6 +1349,13 @@ impl PanelCounts {
             return Ok(summary);
         }
         let (k, threads) = (self.seen.k, self.seen.output_threads);
+        if k > 32 {
+            let pieces: Vec<&[u64]> = self.unseen.chunks(self.record() << 12).collect();
+            write_ordered(threads, pieces.len(), &mut writer, |piece, output| {
+                push_word_rows(pieces[piece], k, output)
+            })?;
+            return Ok(summary);
+        }
         let (mixer, ..) = PackedCounts::shape(k, PACKED_PARTITION_BITS);
         let pieces: Vec<&[u64]> = self.unseen.chunks(1 << 16).collect();
         write_ordered(threads, pieces.len(), &mut writer, |piece, output| {
@@ -965,22 +1391,24 @@ mod tests {
     }
 
     /// Sequences of a panel, and reads: of the panel on either strand, with
-    /// errors, unknown bases and lowercase; of nothing; and short ones.
-    fn panel_and_reads(seed: u64) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    /// errors, unknown bases and lowercase; of nothing; and short ones. All
+    /// are `longer` times as long, for long k-mers.
+    fn panel_and_reads(seed: u64, longer: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
         let mut state = seed;
-        let mut panel: Vec<Vec<u8>> = (0..12).map(|_| bases(300, &mut state)).collect();
+        let mut panel: Vec<Vec<u8>> = (0..12).map(|_| bases(300 * longer, &mut state)).collect();
         // Repeats, whose k-mers have the minimizers of many others.
-        let repeat = bases(40, &mut state);
+        let repeat = bases(40 * longer, &mut state);
         for index in 0..60 {
             let mut copy = repeat.clone();
             copy[index % 40] = b"ACGT"[index % 4];
-            panel.push([bases(20, &mut state), copy, bases(20, &mut state)].concat());
+            let around = 20 * longer;
+            panel.push([bases(around, &mut state), copy, bases(around, &mut state)].concat());
         }
         panel.push(b"ACGTNNACGTTTGACCA".to_vec());
         let mut reads = Vec::new();
         for index in 0..400 {
             let from = &panel[random(&mut state) % panel.len()];
-            let length = 1 + random(&mut state) % 120;
+            let length = 1 + random(&mut state) % (120 * longer);
             let start = random(&mut state) % from.len();
             let mut read = from[start..(start + length).min(from.len())].to_vec();
             if index % 2 == 0 {
@@ -1068,10 +1496,12 @@ mod tests {
         let cases = [
             (1, canonical), (2, forward), (9, canonical), (15, forward), (16, canonical),
             (17, forward), (17, canonical), (21, canonical), (31, canonical), (31, forward),
-            (32, canonical), (32, forward),
+            (32, canonical), (32, forward), (33, canonical), (40, forward), (48, canonical),
+            (63, forward), (64, canonical), (65, forward), (96, canonical), (100, canonical),
+            (128, forward), (129, canonical), (200, forward), (256, canonical),
         ];
         for (case, (k, strand)) in cases.into_iter().enumerate() {
-            let (panel, reads) = panel_and_reads(7 + case as u64);
+            let (panel, reads) = panel_and_reads(7 + case as u64, usize::div_ceil(k, 32));
             let of_panel: Table = counted(&panel, k, strand).counts().collect();
             let of_reads: Table = counted(&reads, k, strand).counts().collect();
             // Every k-mer of the panel, with a count of zero if no read has it.
@@ -1084,9 +1514,16 @@ mod tests {
             let name = format!("counts-{case}");
             let file = database(&name, &panel, k, strand);
             // K-mers that are together, and others in tables: of long
-            // k-mers, many have the same minimizer.
+            // k-mers, many have the same minimizer. Those of more than 32
+            // bases are all together, in groups of which some are large.
             let read = Panel::read(&file, 2).unwrap();
-            assert!(k < 21 || (read.kmers.len() > WINDOW && read.tables.len() > 0), "k={k}");
+            assert!(k < 21 || read.kmers.len() > WINDOW, "k={k}");
+            assert!(!(21..=32).contains(&k) || read.tables.len() > 0, "k={k}");
+            let large = read.ends.windows(2).any(|ends| {
+                let ends = [&ends[0], &ends[1]].map(|end| end.load(Ordering::Relaxed));
+                ends[1] - ends[0] >= LARGE_GROUP
+            });
+            assert!(k <= 32 || (large && read.tables.len() == 0), "k={k}");
             for threads in [1, 3] {
                 let counter = PanelCounter::new(&file, threads).unwrap();
                 assert_eq!((counter.k(), counter.strand()), (k, strand));
@@ -1149,7 +1586,55 @@ mod tests {
     }
 
     #[test]
-    fn empty_panels_and_reads_count_nothing_and_long_kmers_are_refused() {
+    fn long_kmers_that_are_kept_as_the_same_bits_are_told_apart() {
+        let mut state = 5;
+        for k in [64, 96, 130] {
+            // Pairs of k-mers that differ in the top bit of their lowest
+            // word and in that of the one above, which is folded to it.
+            let mut panel = Vec::new();
+            for _ in 0..200 {
+                let one = bases(k, &mut state);
+                let mut other = one.clone();
+                for at in [k - 64, k - 32] {
+                    other[at] = match other[at] {
+                        b'A' => b'G',
+                        b'C' => b'T',
+                        b'G' => b'A',
+                        _ => b'C',
+                    };
+                }
+                panel.extend([one, other]);
+            }
+            let file = database(&format!("same-{k}"), &panel, k, StrandMode::Forward);
+            let read = Panel::read(&file, 2).unwrap();
+            let same = (0..read.ends.len() - 1).map(|group| {
+                let [start, end] = [group, group + 1].map(|end| read.ends[end].load(Ordering::Relaxed) as usize);
+                let pairs = read.kmers[start..end].windows(2);
+                pairs.filter(|kmers| kmers[0].load(Ordering::Relaxed) == kmers[1].load(Ordering::Relaxed)).count()
+            });
+            assert!(same.sum::<usize>() > 50, "k={k}");
+            // Of some pairs one is read, of some the other, of some both.
+            let mut reads = Vec::new();
+            for (index, pair) in panel.chunks(2).enumerate() {
+                match index % 4 {
+                    0 => reads.extend([pair[0].clone(), pair[0].clone()]),
+                    1 => reads.push(pair[1].clone()),
+                    2 => reads.extend([pair[1].clone(), pair[0].clone(), pair[1].clone()]),
+                    _ => {}
+                }
+            }
+            let seen: Table = counted(&reads, k, StrandMode::Forward).counts().collect();
+            assert_eq!(seen.len(), 200);
+            let counter = PanelCounter::new(&file, 2).unwrap();
+            counter.add_reader(fasta(&reads)).unwrap();
+            let counts = counter.finish_with_unseen().unwrap();
+            assert_eq!(counts.seen().counts().collect::<Table>(), seen, "k={k}");
+            assert_eq!(counts.unseen(), 200);
+        }
+    }
+
+    #[test]
+    fn empty_panels_and_reads_count_nothing_and_the_longest_kmers_are_refused() {
         let reads = [b"ACGTACGTTGCA".to_vec()];
         let empty = database("empty", &[], 5, StrandMode::Canonical);
         let counter = PanelCounter::new(&empty, 2).unwrap();
@@ -1162,11 +1647,26 @@ mod tests {
         let counts = counter.finish_with_unseen().unwrap();
         let distinct = counted(&reads, 5, StrandMode::Canonical).len();
         assert_eq!((counts.seen().len(), counts.unseen()), (0, distinct));
-        let long = database("long", &[b"ACGT".repeat(20)], 33, StrandMode::Canonical);
+        let long = database("long", &[b"ACGT".repeat(100)], 257, StrandMode::Canonical);
         let Err(error) = PanelCounter::new(&long, 2) else {
-            panic!("a panel of k = 33 was read");
+            panic!("a panel of k = 257 was read");
         };
-        assert!(error.to_string().contains("up to 32"), "{error}");
+        assert!(error.to_string().contains("up to 256"), "{error}");
+        // A panel of long k-mers that no read has, and one of none.
+        let unread = database("long-unread", &[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical);
+        let counter = PanelCounter::new(&unread, 2).unwrap();
+        counter.add_reader(fasta(&reads)).unwrap();
+        let counts = counter.finish_with_unseen().unwrap();
+        assert_eq!(counts.seen().len(), 0);
+        let mut text = Vec::new();
+        counts.write_tsv_sorted(CountFilter::at_least(0), &mut text).unwrap();
+        let distinct: Table = counted(&[b"ACGTTGCAAG".repeat(8)], 40, StrandMode::Canonical).counts().collect();
+        assert!(rows(&text).into_iter().map(|row| row.0).eq(distinct.into_keys()));
+        let empty = database("long-empty", &[], 40, StrandMode::Canonical);
+        let counter = PanelCounter::new(&empty, 2).unwrap();
+        counter.add_reader(fasta(&reads)).unwrap();
+        let counts = counter.finish_with_unseen().unwrap();
+        assert_eq!((counts.seen().len(), counts.unseen()), (0, 0));
         let nothing = file("nothing", |_| {});
         assert!(PanelCounter::new(&nothing, 2).is_err());
         assert!(PanelCounter::new(&panel, 0).is_err());

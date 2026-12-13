@@ -163,6 +163,10 @@ All have the same counts of the 28.6M k-mers that the reads have, and merkat
 and Jellyfish a count of zero for each of the others. Reading the reads and
 finding their minimizers alone takes 3.4 s.
 
+Longer k-mers, up to 256 bases, take as long. Of the same sequences and
+reads, the 46.2M 63-mers of the panel take 7.4 s and 1.0 GiB, and its 45.1M
+100-mers 6.9 s and 1.7 GiB, in one run of each.
+
 ## Running them
 
 The scripts are in `benches/`: `reads.py` for the read sets, `compare.py` for

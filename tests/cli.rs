@@ -634,7 +634,7 @@ fn counts_only_the_kmers_of_a_panel() {
     let text = reads(400, 150);
     let input = temp.file("reads.fa", &text);
     let (database, all, only) = (temp.path("panel.merkat"), temp.path("all.merkat"), temp.path("only.merkat"));
-    for (k, forward) in [("5", false), ("21", false), ("31", true), ("32", false)] {
+    for (k, forward) in [("5", false), ("21", false), ("31", true), ("32", false), ("40", false), ("100", true)] {
         let strand: &[&str] = if forward { &["--forward"] } else { &[] };
         let count = |args: &[&str], stdin: &[u8]| ok(&[&["count", "-k", k], strand, args].concat(), stdin);
         count(&["--format", "binary", "-o", &database, &panel], b"");
@@ -666,7 +666,7 @@ fn counts_only_the_kmers_of_a_panel() {
         assert!(summary.contains("panel.merkat\",") && summary.contains(&distinct), "{summary}");
     }
     // Nothing of the panel in the reads, or no panel: a warning, and zeros.
-    let none = run(&["count", "-k", "32", "--only", &database], b">x\nACGTNACGT\n");
+    let none = run(&["count", "-k", "100", "--forward", "--only", &database], b">x\nACGTNACGT\n");
     let warning = String::from_utf8(none.stderr).unwrap();
     assert!(none.status.success() && warning.contains("no k-mer of the panel"), "{warning}");
     assert!(rows(&none.stdout).iter().all(|&(_, count)| count == 0) && !none.stdout.is_empty());

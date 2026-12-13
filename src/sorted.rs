@@ -29,7 +29,7 @@ use crate::histogram::Tallies;
 use crate::sink::{Output, push_row, push_rows, push_wide_row, write_ordered};
 use crate::table::{self, Buckets, PackedCounts};
 use crate::table_wide::{self, HighKey, PackedCountsWide};
-use crate::{CountFilter, Counter, Counts, dispatch_wide};
+use crate::{CountFilter, Counter, Counts, MAX_WIDE_K, dispatch_wide};
 
 mod long;
 
@@ -660,16 +660,19 @@ fn scatter_by_bucket<T: Copy>(
 /// Parallel bucketed sort for wide packed keys (33 <= k <= 128).
 ///
 /// Tables are freed as their entries are scattered into leading-bit buckets,
-/// then each bucket is sorted and encoded in parallel.
+/// then each bucket is sorted and encoded in parallel. Each of `unseen`, the
+/// words of a k-mer and a zero, is a row among them.
 fn write_sorted_wide<H: HighKey>(
     counts: PackedCountsWide<H>,
     k: usize,
     filter: CountFilter,
+    unseen: &[u64],
     tallies: &Tallies,
     threads: usize,
     writer: &mut dyn Write,
 ) -> io::Result<()> {
-    let total = counts.len() as u64;
+    let words = k.div_ceil(32);
+    let total = (counts.len() + unseen.len() / (words + 1)) as u64;
     if total == 0 {
         return Ok(());
     }
@@ -741,6 +744,16 @@ fn write_sorted_wide<H: HighKey>(
             .into_iter()
             .try_for_each(|worker| worker.join().map_err(poisoned)?)
     })?;
+    for record in unseen.chunks_exact(words + 1) {
+        // The words of the k-mer, the lowest first.
+        let mut lowest = [0; MAX_WIDE_K / 32];
+        for (word, &from) in lowest.iter_mut().zip(record[..words].iter().rev()) {
+            *word = from;
+        }
+        let (hi, lo) = H::of_words(&lowest);
+        let bucket = hi.top_bits(lo, k, bucket_bits);
+        buckets[bucket].lock().map_err(poisoned)?.push((hi, lo, 0));
+    }
 
     write_ordered(threads, num_buckets, writer, |bucket_index, output| {
         let mut bucket = std::mem::take(&mut *buckets[bucket_index].lock().map_err(poisoned)?);
@@ -787,8 +800,9 @@ impl Counter {
     }
 
     /// Write the rows, and among them one with a count of zero for each of
-    /// `unseen`: keys of k <= 32 as the tables have them, of k-mers that
-    /// the counter does not have. They are not of the summary.
+    /// `unseen`, k-mers that the counter does not have: keys of k <= 32 as
+    /// the tables have them, or the words of longer ones, the most
+    /// significant first, and a zero. They are not of the summary.
     pub(crate) fn write_sorted(
         self,
         filter: CountFilter,
@@ -817,7 +831,7 @@ impl Counter {
             }
             Counts::Wide(counts) => {
                 dispatch_wide!(counts, c => {
-                    write_sorted_wide(c, k, filter, &tallies, threads, writer)
+                    write_sorted_wide(c, k, filter, unseen, &tallies, threads, writer)
                 })?;
             }
             Counts::Bytes(counts) => {

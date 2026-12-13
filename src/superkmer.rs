@@ -477,26 +477,71 @@ impl Lookups<'_> {
         unsafe { *self.scratch.hashes.get_unchecked(kmer) >> 1 }
     }
 
-    /// A k-mer, the first base most significant, and its reverse complement.
+    /// A k-mer of up to 32 bases, the first base most significant, and its
+    /// reverse complement.
     #[inline(always)]
     pub(crate) fn kmer(&self, kmer: usize) -> (u64, u64) {
-        debug_assert!(kmer / 4 + 9 <= BLOCK / 4 + SLACK);
-        let shift = 2 * (kmer % 4) as u32;
-        // SAFETY: the k-mer starts in the first `BLOCK / 4` bytes of the
+        debug_assert!(self.k <= 32);
+        let spare = 64 - 2 * self.k;
+        // SAFETY: the k-mer is of the block.
+        unsafe { (self.forward(kmer) >> spare, self.backward(kmer) & (u64::MAX >> spare)) }
+    }
+
+    /// A k-mer of more than 32 bases and its reverse complement, as words:
+    /// the most significant first, each of 32 bases but the first, which has
+    /// the others in its low bits (see `crate::convert::words`).
+    #[inline(always)]
+    pub(crate) fn words(&self, kmer: usize, forward: &mut [u64], reverse: &mut [u64]) {
+        let words = forward.len();
+        debug_assert!(self.k > 32 && words == self.k.div_ceil(32) && reverse.len() == words);
+        let first = self.k - 32 * (words - 1);
+        let spare = 64 - 2 * first;
+        // SAFETY: every word is of bases of the k-mer, which is of the block,
+        // but for what is taken off the first.
+        unsafe {
+            forward[0] = self.forward(kmer) >> spare;
+            reverse[0] = self.backward(kmer + self.k - first) & (u64::MAX >> spare);
+            for word in 1..words {
+                forward[word] = self.forward(kmer + first + 32 * (word - 1));
+                reverse[word] = self.backward(kmer + self.k - first - 32 * word);
+            }
+        }
+    }
+
+    /// The 32 bases from base `at`, the first most significant.
+    ///
+    /// # Safety
+    /// Base `at` is of the block.
+    #[inline(always)]
+    unsafe fn forward(&self, at: usize) -> u64 {
+        debug_assert!(at / 4 + 9 <= PACKED);
+        let shift = 2 * (at % 4) as u32;
+        // SAFETY: the base is in the first `LONG_BLOCK / 4` bytes of the
         // packed bases, and `SLACK` more follow them.
         unsafe {
-            let packed = self.scratch.packed.as_ptr().add(kmer / 4);
+            let packed = self.scratch.packed.as_ptr().add(at / 4);
             let word = u64::from_be(packed.cast::<u64>().read_unaligned());
             let rest = u64::from(*packed.add(8)) >> (8 - shift);
-            let forward = ((word << shift) | rest) >> (64 - 2 * self.k);
-            // The complements have the first base lowest, so they are the
-            // reverse complement as they are.
-            let complement = self.scratch.complement.as_ptr().add(LEAD + kmer / 4);
+            (word << shift) | rest
+        }
+    }
+
+    /// The reverse complement of the 32 bases from base `at`.
+    ///
+    /// # Safety
+    /// Base `at` is of the block.
+    #[inline(always)]
+    unsafe fn backward(&self, at: usize) -> u64 {
+        debug_assert!(at / 4 + 9 <= PACKED);
+        let shift = 2 * (at % 4) as u32;
+        // SAFETY: as for `forward`. The complements have the first base
+        // lowest, so they are the reverse complement as they are.
+        unsafe {
+            let complement = self.scratch.complement.as_ptr().add(LEAD + at / 4);
             let word = u64::from_le(complement.cast::<u64>().read_unaligned());
             // A shift by 64 in two steps, for when there is none to do.
             let rest = (u64::from(*complement.add(8)) << 1) << (63 - shift);
-            let reverse = ((word >> shift) | rest) & (u64::MAX >> (64 - 2 * self.k));
-            (forward, reverse)
+            (word >> shift) | rest
         }
     }
 }
@@ -552,7 +597,7 @@ impl Cutter {
 
     /// Visit the k-mers of every valid stretch of `sequence` a block at a
     /// time, each once, as the runs of those that have the same minimizer.
-    /// For a cutter [`Cutter::of_lookups`], of k <= 32.
+    /// For a cutter [`Cutter::of_lookups`].
     ///
     /// `visit` is given each block twice: as it has been cut, and then once
     /// more when the next has been, of this sequence or of another, or as
@@ -565,7 +610,7 @@ impl Cutter {
         scratches: &mut Scratches,
         mut visit: impl FnMut(Lookups<'_>, Option<Lookups<'_>>),
     ) {
-        debug_assert!(self.k <= 32 && self.same == u32::MAX);
+        debug_assert!(self.same == u32::MAX);
         let done = self.blocks(sequence, scratches, |length, _, scratches| {
             let runs = self.find(length, scratches.scratch());
             let kmers = length - self.k + 1;
@@ -1572,7 +1617,7 @@ mod tests {
             [false, true].map(|canonical| Cutter::new(k, canonical))
         });
         // Minimizers of fourteen bases and more are hashed in another way.
-        let lookups = [1, 9, 13, 14, 15, 16, 17, 31, 32].map(Cutter::of_lookups);
+        let lookups = [1, 9, 13, 14, 15, 16, 17, 31, 32, 33, 100, 256].map(Cutter::of_lookups);
         for cutter in cutters.chain(lookups) {
             let (k, canonical) = (cutter.k, cutter.canonical);
             {
@@ -1672,6 +1717,55 @@ mod tests {
                 }
                 scratches.clear();
                 assert!(cutter.last(&scratches).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn lookups_of_long_kmers_are_their_words() {
+        let number = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code));
+        let words = |codes: &[u8]| -> Vec<u64> {
+            let first = codes.len() - 32 * (codes.len().div_ceil(32) - 1);
+            let (head, rest) = codes.split_at(first);
+            std::iter::once(head).chain(rest.chunks(32)).map(number).collect()
+        };
+        for k in [33, 40, 48, 63, 64, 65, 96, 100, 128, 129, 200, 256] {
+            let cutter = Cutter::of_lookups(k);
+            for (length, invalid) in [(k, 0), (k + 37, 0), (2048, 0), (5000, 0), (6000, 1500)] {
+                let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
+                let codes: Vec<u8> = sequence
+                    .iter()
+                    .map(|&base| crate::DNA_BASES[usize::from(base)])
+                    .collect();
+                let expected: Vec<_> = codes
+                    .windows(k)
+                    .filter(|kmer| !kmer.contains(&u8::MAX))
+                    .map(|kmer| {
+                        let hash = |mmer: &[u8]| {
+                            let reverse = number(&reverse_complement(mmer));
+                            mix((number(mmer).min(reverse)) as u32 ^ SEED) >> 1
+                        };
+                        let least = kmer.windows(LOOKUP_MINIMIZER).map(hash).min().unwrap();
+                        (words(kmer), words(&reverse_complement(kmer)), least)
+                    })
+                    .collect();
+                let mut scratches = Scratches::new();
+                let mut found = Vec::new();
+                cutter.lookups(&sequence, &mut scratches, |this, _| {
+                    let mut start = 0;
+                    for run in 0..this.runs() {
+                        let end = this.end(run);
+                        for kmer in start..end {
+                            let mut both = [vec![0; k.div_ceil(32)], vec![0; k.div_ceil(32)]];
+                            let [forward, reverse] = &mut both;
+                            this.words(kmer, forward, reverse);
+                            let [forward, reverse] = both;
+                            found.push((forward, reverse, this.hash(start)));
+                        }
+                        start = end;
+                    }
+                });
+                assert!(found == expected, "k={k} length={length}");
             }
         }
     }

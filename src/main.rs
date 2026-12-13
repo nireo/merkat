@@ -155,7 +155,7 @@ struct CountArgs {
     /// Count forward strands separately instead of canonicalizing
     #[arg(long)]
     forward: bool,
-    /// Count only the k-mers of this database, a panel of k-mers of up to 32
+    /// Count only the k-mers of this database, a panel of k-mers of up to 256
     /// bases counted with the same -k and --forward: nothing else is kept, in
     /// memory or in temporary files. As TSV, the k-mers of the panel that
     /// were not seen are written too, with a count of 0, unless --min-count
