@@ -1225,9 +1225,7 @@ pub(crate) struct Sorting {
     order: Vec<u64>,
     sorted: Vec<u64>,
     buckets: Vec<u32>,
-    values: Vec<u64>,
-    counts: Vec<u64>,
-    extra: Vec<u8>,
+    records: Records,
 }
 
 impl Sorting {
@@ -1256,17 +1254,13 @@ impl Sorting {
         }));
         self.sorted.resize(n, 0);
         sort_updates(&self.order, &mut self.sorted, &mut self.buckets);
-        self.values.clear();
-        self.counts.clear();
-        self.extra.clear();
-        for &order in &self.sorted {
+        let Self { sorted, records: out, .. } = self;
+        out.clear();
+        for &order in &*sorted {
             let index = (order & place) as usize;
-            self.values.push(records.values[index]);
-            self.counts.push(records.counts[index]);
-            self.extra
-                .extend_from_slice(&records.extra[index * size..][..size]);
+            out.push(records, index, size, records.counts[index]);
         }
-        if size > 0 && !self.values.is_sorted_by(|a, b| a < b) {
+        if !out.values.is_sorted_by(|a, b| a < b) {
             // Some agree in the bits that were sorted, or have the same value
             // and differ in what is beside it.
             let mut order: Vec<usize> = (0..n).collect();
@@ -1275,26 +1269,12 @@ impl Sorting {
             if order.windows(2).any(|pair| same(pair) == Ordering::Equal) {
                 return Err(invalid("duplicate key in database"));
             }
-            (self.values, self.counts, self.extra) = Default::default();
+            out.clear();
             for index in order {
-                self.values.push(records.values[index]);
-                self.counts.push(records.counts[index]);
-                self.extra
-                    .extend_from_slice(&records.extra[index * size..][..size]);
+                out.push(records, index, size, records.counts[index]);
             }
-        } else if !self.values.is_sorted_by(|a, b| a < b) {
-            // Some agree in the bits that were sorted, or are the same key.
-            let counts = self.counts.iter().copied();
-            let mut pairs: Vec<(u64, u64)> = self.values.iter().copied().zip(counts).collect();
-            pairs.sort_unstable();
-            if pairs.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-                return Err(invalid("duplicate key in database"));
-            }
-            (self.values, self.counts) = pairs.into_iter().unzip();
         }
-        std::mem::swap(&mut records.values, &mut self.values);
-        std::mem::swap(&mut records.counts, &mut self.counts);
-        std::mem::swap(&mut records.extra, &mut self.extra);
+        std::mem::swap(records, out);
         Ok(())
     }
 }

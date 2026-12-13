@@ -878,7 +878,7 @@ fn info(args: InfoArgs) -> io::Result<()> {
         lines.extend([
             ("format", format!("merkat {}", merkat::database::VERSION)),
             ("k", header.k.to_string()),
-            ("canonical", (header.strand == StrandMode::Canonical).to_string()),
+            ("canonical", header.strand.is_canonical().to_string()),
             ("kmers", summary.entries.to_string()),
             ("total", kept.total().to_string()),
             ("unique", unique.map_or(0, |&(_, kmers)| kmers).to_string()),
@@ -894,7 +894,7 @@ fn info(args: InfoArgs) -> io::Result<()> {
         lines.extend([
             ("format", name.to_owned()),
             ("k", convert.k().to_string()),
-            ("canonical", (convert.strand() == StrandMode::Canonical).to_string()),
+            ("canonical", convert.strand().is_canonical().to_string()),
         ]);
         if let Some(kmers) = convert.kmers() {
             lines.push(("kmers", kmers.to_string()));

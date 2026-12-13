@@ -22,6 +22,7 @@ use std::io;
 
 use super::{Keys, LARGE_BUCKET, Update, Updates, divide, insertion_sort, reverse_bases};
 use crate::Error;
+use crate::convert::first_bits;
 use crate::sink::{Output, push_words_row};
 use crate::superkmer::MAX_RUN;
 use crate::table::{C1, C2, Mixer, SEED};
@@ -140,7 +141,7 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
             assert!(N >= 2 && W == if Self::WIDE { N } else { N + 1 });
         }
         assert!(words_of(k) == N, "k = {k} has other words");
-        let top = (2 * k - 64 * (N - 1)) as u32;
+        let top = first_bits(k);
         let (free, extra) = match Self::WIDE {
             true => (64 - top, (2 * k - 64).div_ceil(8)),
             false => (64 - 8 * top.div_ceil(8), k.div_ceil(4)),

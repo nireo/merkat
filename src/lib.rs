@@ -843,6 +843,8 @@ fn decode_packed_into(mut key: u64, dna: &mut [u8]) {
     }
 }
 
+// On its own, so that the loop over the bases of a k-mer has all registers.
+#[inline(never)]
 fn visit_bytes(
     sequence: &[u8],
     k: usize,
@@ -853,7 +855,7 @@ fn visit_bytes(
         return Ok(());
     }
     let mut normalized = Vec::with_capacity(sequence.len());
-    let mut reverse_complement = if strand == StrandMode::Canonical {
+    let mut reverse_complement = if strand.is_canonical() {
         vec![0; k]
     } else {
         Vec::new()
@@ -870,9 +872,11 @@ fn visit_bytes(
             continue;
         }
         let kmer = &normalized[normalized.len() - k..];
-        let key = if strand == StrandMode::Canonical {
+        let key = if strand.is_canonical() {
             for (complement, &b) in reverse_complement.iter_mut().zip(kmer.iter().rev()) {
-                *complement = b"TGCA"[DNA_BASES[b as usize] as usize];
+                // Without a table, so that it is vectorized: C and G have the
+                // second bit set, and A and T do not.
+                *complement = b ^ if b & 2 == 0 { b'A' ^ b'T' } else { b'C' ^ b'G' };
             }
             kmer.min(reverse_complement.as_slice())
         } else {
@@ -1115,7 +1119,7 @@ mod tests {
                         if !key.iter().all(|base| b"ACGT".contains(base)) {
                             continue;
                         }
-                        if strand == StrandMode::Canonical {
+                        if strand.is_canonical() {
                             let reverse: Vec<u8> = key
                                 .iter()
                                 .rev()

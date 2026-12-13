@@ -234,6 +234,6 @@ impl Database {
 fn on_threads<T: Send>(most: usize, work: impl Fn() -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..most.min(READERS)).map(|_| scope.spawn(&work)).collect();
-        workers.into_iter().map(super::joined).collect()
+        workers.into_iter().map(crate::routes::joined).collect()
     })
 }

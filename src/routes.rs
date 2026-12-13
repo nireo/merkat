@@ -3,7 +3,9 @@
 //! and then each table is built at once, at its final size, while it sits in
 //! cache.
 
+use std::io;
 use std::sync::Mutex;
+use std::thread::ScopedJoinHandle;
 
 use crate::histogram::Pool;
 use crate::table::{CompactTable, Layout, Load, TableSlots};
@@ -50,6 +52,32 @@ pub(crate) fn on_threads<I: Send, T: Send>(
         });
         made.collect()
     })
+}
+
+/// What `work` makes of each of `items`, each on a thread of its own but the
+/// first, which this thread does.
+pub(crate) fn on_each<I: Send, T: Send>(
+    items: impl IntoIterator<Item = I>,
+    work: impl Fn(I) -> T + Sync,
+) -> io::Result<Vec<T>> {
+    let mut items = items.into_iter().peekable();
+    let Some(first) = items.next() else {
+        return Ok(Vec::new());
+    };
+    if items.peek().is_none() {
+        return Ok(vec![work(first)]);
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items.map(|item| scope.spawn(move || Ok(work(item)))).collect();
+        let first = Ok(work(first));
+        std::iter::once(first).chain(workers.into_iter().map(joined)).collect()
+    })
+}
+
+/// What a thread returned.
+pub(crate) fn joined<T>(worker: ScopedJoinHandle<'_, io::Result<T>>) -> io::Result<T> {
+    worker.join().map_err(|_| io::Error::other(Error::WorkerFailed))?
 }
 
 /// The slots of the tables of a [`crate::PackedCounts`], to which threads add

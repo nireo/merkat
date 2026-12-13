@@ -3,7 +3,8 @@
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-use super::{Batch, Database, joined};
+use super::{Batch, Database};
+use crate::routes::{joined, on_each};
 use crate::sink::push_row_bytes;
 
 /// Bytes of memory for every byte of the text that is taken at a time: the
@@ -135,25 +136,6 @@ fn split(mut text: &[u8], size: usize) -> Vec<&[u8]> {
         text = rest;
     }
     pieces
-}
-
-/// What `work` makes of every item, each on a thread of its own unless there
-/// is just one.
-fn on_each<T: Send, R: Send>(
-    items: impl Iterator<Item = T>,
-    work: impl Fn(T) -> R + Sync,
-) -> io::Result<Vec<R>> {
-    let mut items: Vec<T> = items.collect();
-    if items.len() == 1 {
-        return Ok(items.drain(..).map(work).collect());
-    }
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = items
-            .into_iter()
-            .map(|item| scope.spawn(|| Ok(work(item))))
-            .collect();
-        workers.into_iter().map(joined).collect()
-    })
 }
 
 /// Read `size` bytes at a time, or a little less, so that all are whole lines.

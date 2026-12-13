@@ -8,7 +8,7 @@
 //!
 //! The panel is a database ([`crate::database`]) of k-mers of up to
 //! [`MAX_K`] bases. A read is cut
-//! into runs of k-mers that have the same minimizer ([`Cutter::of_lookups`]),
+//! into runs of k-mers that have the same minimizer ([`LookupCutter`]),
 //! and the k-mers of the panel are kept by theirs, so that what is known of
 //! a minimizer is known of every k-mer of a run:
 //!
@@ -38,18 +38,17 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::ops::Range;
-use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::convert::LongKeys;
 use crate::database::{Keys, Positioned, Summary, Tail};
 use crate::dump::{Dump, Records};
-use crate::parallel::{ParallelCounter, ParallelInput};
+use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::query::{CountFilter, revcomp64};
 use crate::routes::{Routes, WideRoutes, on_threads};
 use crate::sink::{push_mixed_rows, push_word_rows, write_ordered};
-use crate::superkmer::{Cutter, Lookups, MAX_K, Minimizers, Scratches};
+use crate::superkmer::{LONG_BLOCK, LookupCutter, Lookups, MAX_K, Minimizers, Scratches};
 use crate::table::{
     Buckets, CompactTable, MASK_BITS, PackedCounts, bucket_masks_8, prefetch, prefetch_read,
 };
@@ -82,7 +81,7 @@ const WINDOW: usize = 8;
 const IN_TABLES: u32 = 1 << 31;
 /// Runs of k-mers that a block of a read is cut into, at most: as many as a
 /// block of long k-mers has bases.
-const RUNS: usize = 2048;
+const RUNS: usize = LONG_BLOCK;
 /// Words of the longest k-mers.
 const MAX_WORDS: usize = MAX_K.div_ceil(32);
 /// Bases that a minimizer of a long k-mer is looked for in at once, and how
@@ -153,7 +152,7 @@ fn seen(counts: &[AtomicU16], wrapped: &Wrapped, at: usize) -> u64 {
 pub(crate) struct Panel {
     k: usize,
     strand: StrandMode,
-    cutter: Cutter,
+    cutter: LookupCutter,
     /// A bit for the hash of every minimizer that a k-mer of the panel has,
     /// and for no more than a few others.
     minimizers: Buckets<AtomicU64>,
@@ -381,7 +380,7 @@ impl Panel {
         Ok(Self {
             k,
             strand,
-            cutter: Cutter::of_lookups(k),
+            cutter: LookupCutter::new(k),
             minimizers: Buckets::zeroed(1 << (minimizer_bits - 6))?,
             minimizer_shift: 32 - minimizer_bits,
             group_shift: 32 - group_bits,
@@ -518,65 +517,6 @@ impl Panel {
         Ok(())
     }
 
-    pub(crate) fn k(&self) -> usize {
-        self.k
-    }
-
-    pub(crate) fn strand(&self) -> StrandMode {
-        self.strand
-    }
-
-    pub(crate) fn buffers(&self) -> PanelBuffers {
-        PanelBuffers {
-            scratches: Scratches::new(),
-            runs: Box::new([(0, 0); RUNS]),
-            waiting: Vec::with_capacity(WANTED),
-            wanted: Vec::with_capacity(2 * WANTED),
-            above: Vec::new(),
-            maybe: Vec::new(),
-            found: Vec::with_capacity(FOUND + 2 * WANTED),
-        }
-    }
-
-    /// Count the k-mers of the panel in each of `records`. Some may not have
-    /// been counted until [`Self::flush`].
-    pub(crate) fn count<'r>(
-        &self,
-        records: impl Iterator<Item = &'r [u8]>,
-        buffers: &mut PanelBuffers,
-    ) -> Result<(), Error> {
-        for record in records {
-            let PanelBuffers {
-                scratches,
-                runs,
-                waiting,
-                wanted,
-                above,
-                ..
-            } = buffers;
-            self.cutter.lookups(record, scratches, |this, before| {
-                // The bits of the minimizers of a block are fetched, and
-                // looked at once the next block has been cut.
-                let mut start = 0;
-                for run in 0..this.runs() {
-                    let (word, _) = self.bit(this.hash(start));
-                    prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
-                    start = this.end(run);
-                }
-                if let Some(before) = before {
-                    self.want(before, runs, waiting, wanted, above);
-                }
-            });
-            if buffers.wanted.len() >= WANTED {
-                self.look_up(buffers);
-                if buffers.found.len() >= FOUND {
-                    self.add(&mut buffers.found)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Have the k-mers of a block that may be of the panel wait to be looked
     /// up: those of the runs whose minimizer has its bit set.
     #[inline(always)]
@@ -588,7 +528,7 @@ impl Panel {
         wanted: &mut Vec<u64>,
         above: &mut Vec<u64>,
     ) {
-        let canonical = self.strand == StrandMode::Canonical;
+        let canonical = self.strand.is_canonical();
         // Every run is stored, and kept if the bit is set: which are is not
         // to be guessed.
         let (mut start, mut kept) = (0, 0);
@@ -631,7 +571,7 @@ impl Panel {
         wanted: &mut Vec<u64>,
         above: &mut Vec<u64>,
     ) {
-        let canonical = self.strand == StrandMode::Canonical;
+        let canonical = self.strand.is_canonical();
         let (mut forward, mut reverse) = ([0; MAX_WORDS], [0; MAX_WORDS]);
         let (forward, reverse) = (&mut forward[..=self.high], &mut reverse[..=self.high]);
         for kmer in kmers {
@@ -640,24 +580,6 @@ impl Panel {
             wanted.push(value_of(kmer));
             above.extend_from_slice(&kmer[..self.high]);
         }
-    }
-
-    /// Count what a thread that has no more to count has not counted yet.
-    pub(crate) fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
-        let PanelBuffers {
-            scratches,
-            runs,
-            waiting,
-            wanted,
-            above,
-            ..
-        } = buffers;
-        if let Some(last) = self.cutter.last(scratches) {
-            self.want(last, runs, waiting, wanted, above);
-        }
-        scratches.clear();
-        self.look_up(buffers);
-        self.add(&mut buffers.found)
     }
 
     /// Look up the k-mers that are wanted, and add those of the panel to the
@@ -1053,11 +975,84 @@ impl Panel {
     }
 }
 
+impl Backend for Panel {
+    type Buffers = PanelBuffers;
+
+    fn buffers(&self) -> Result<PanelBuffers, Error> {
+        Ok(PanelBuffers {
+            scratches: Scratches::new(),
+            runs: Box::new([(0, 0); RUNS]),
+            waiting: Vec::with_capacity(WANTED),
+            wanted: Vec::with_capacity(2 * WANTED),
+            above: Vec::new(),
+            maybe: Vec::new(),
+            found: Vec::with_capacity(FOUND + 2 * WANTED),
+        })
+    }
+
+    /// Count the k-mers of the panel in each of `records`. Some may not have
+    /// been counted until [`Backend::flush`].
+    fn count<'r>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut PanelBuffers,
+        _turn: usize,
+    ) -> Result<(), Error> {
+        for record in records {
+            let PanelBuffers {
+                scratches,
+                runs,
+                waiting,
+                wanted,
+                above,
+                ..
+            } = buffers;
+            self.cutter.lookups(record, scratches, |this, before| {
+                // The bits of the minimizers of a block are fetched, and
+                // looked at once the next block has been cut.
+                let mut start = 0;
+                for run in 0..this.runs() {
+                    let (word, _) = self.bit(this.hash(start));
+                    prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
+                    start = this.end(run);
+                }
+                if let Some(before) = before {
+                    self.want(before, runs, waiting, wanted, above);
+                }
+            });
+            if buffers.wanted.len() >= WANTED {
+                self.look_up(buffers);
+                if buffers.found.len() >= FOUND {
+                    self.add(&mut buffers.found)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
+        let PanelBuffers {
+            scratches,
+            runs,
+            waiting,
+            wanted,
+            above,
+            ..
+        } = buffers;
+        if let Some(last) = self.cutter.last(scratches) {
+            self.want(last, runs, waiting, wanted, above);
+        }
+        scratches.clear();
+        self.look_up(buffers);
+        self.add(&mut buffers.found)
+    }
+}
+
 /// Counts only the k-mers of a panel, those of a database of k-mers of up
 /// to 256 bases, in reads: in the memory that the panel takes, without
 /// temporary files.
 ///
-/// Input is submitted as to a [`ParallelCounter`].
+/// Input is submitted as to a [`crate::ParallelCounter`].
 ///
 /// ```no_run
 /// # fn main() -> std::io::Result<()> {
@@ -1071,7 +1066,8 @@ impl Panel {
 /// # }
 /// ```
 pub struct PanelCounter {
-    parallel: ParallelCounter,
+    workers: Workers<Panel>,
+    strand: StrandMode,
 }
 
 impl PanelCounter {
@@ -1082,52 +1078,28 @@ impl PanelCounter {
             return Err(io::Error::other(Error::InvalidThreads));
         }
         let panel = Panel::read(file, threads)?;
-        let parallel = ParallelCounter::with_panel(panel, threads)?;
-        Ok(Self { parallel })
+        let (k, strand) = (panel.k, panel.strand);
+        let workers = Workers::start(k, threads, panel)?;
+        Ok(Self { workers, strand })
     }
 
     /// The length of the k-mers of the panel.
     pub fn k(&self) -> usize {
-        self.parallel.k()
+        self.workers.k
     }
 
     /// Whether the k-mers of the panel are canonical. Those of the reads are
     /// counted as they are.
     pub fn strand(&self) -> StrandMode {
-        self.parallel.shape().0
+        self.strand
     }
 
-    /// Create an independent input producer; see [`ParallelCounter::input`].
+    /// Create an independent input producer; see [`crate::ParallelCounter::input`].
     pub fn input(&self) -> ParallelInput<'_> {
-        self.parallel.input()
+        self.workers.input()
     }
 
-    /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
-    /// compression from content, and count the k-mers of the panel in them.
-    pub fn add_reader(
-        &self,
-        reader: impl io::Read + Send + 'static,
-    ) -> io::Result<crate::InputStats> {
-        self.parallel.add_reader(reader)
-    }
-
-    /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
-    /// gzip compression from content, and count the k-mers of the panel in
-    /// them.
-    pub fn add_file(&self, path: impl AsRef<Path>) -> io::Result<crate::InputStats> {
-        self.parallel.add_file(path)
-    }
-
-    /// Stream FASTA or FASTQ records from `paths` using up to `readers`
-    /// concurrent file-reading threads (when all paths are regular files),
-    /// auto-detecting gzip compression from content.
-    pub fn add_files<P: AsRef<Path> + Sync>(
-        &self,
-        paths: &[P],
-        readers: usize,
-    ) -> io::Result<crate::InputStats> {
-        self.parallel.add_files(paths, readers)
-    }
+    add_files!();
 
     /// Wait for all submitted input to be counted. The counter has the k-mers
     /// of the panel that were seen, and how many times.
@@ -1142,9 +1114,8 @@ impl PanelCounter {
     }
 
     fn finished(self, unseen: bool) -> io::Result<PanelCounts> {
-        let (strand, threads) = self.parallel.shape();
-        let k = self.parallel.k();
-        let panel = self.parallel.into_panel()?;
+        let (k, strand, threads) = (self.workers.k, self.strand, self.workers.threads);
+        let panel = self.workers.join()?;
         let counted = match k {
             ..=32 => panel
                 .into_counts(threads, unseen)

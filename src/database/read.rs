@@ -10,7 +10,7 @@ use crate::block::{Block, MAX_RECORDS, SLACK};
 use crate::sink::{Output, push_row};
 use crate::table::{Mixer, PackedCounts};
 use crate::table_wide::{HighKey, PackedCountsWide, unmix_lo};
-use crate::{Counter, Counts, StrandMode, decode_packed32, dispatch_wide, invalid};
+use crate::{Counter, Counts, decode_packed32, dispatch_wide, invalid};
 
 /// Reads the sections of a database one after the other.
 pub(crate) struct Sections<R> {
@@ -356,7 +356,7 @@ impl<R: Read> DatabaseReader<R> {
             }
         }
         self.sequence = sequence;
-        if header.strand == StrandMode::Canonical {
+        if header.strand.is_canonical() {
             let reverse = self.sequence.iter().rev().map(|&base| match base {
                 b'A' => b'T',
                 b'C' => b'G',

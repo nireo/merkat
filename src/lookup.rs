@@ -27,6 +27,7 @@ use crate::database::{
     Positioned, Summary, Tail, damaged, hash_whole, pack_bases,
 };
 use crate::query::{normalize_bytes, pack_words, revcomp64};
+use crate::routes::{joined, on_each};
 use crate::superkmer::{Cutter, Minimizers, Scratch, bin_of};
 use crate::table::{Mixer, prefetch_read};
 use crate::table_wide::{HighKey, mix_lo};
@@ -468,7 +469,7 @@ impl Database {
             let bins = &mut along.bins.spare_capacity_mut()[..kmers];
             let parts = keys.chunks_mut(each).zip(bins.chunks_mut(each));
             let parts = parts.zip(counts.chunks_mut(each)).enumerate();
-            on_all(parts, |(index, ((keys, bins), counts))| {
+            on_each(parts, |(index, ((keys, bins), counts))| {
                 let mut scratch = Scratch::new();
                 let cutter = Cutter::new(k, false);
                 let mut at = 0;
@@ -520,7 +521,7 @@ impl Database {
             .chunks_mut(each)
             .zip(extra.chunks_mut(each * self.extra.max(1)));
         let parts = parts.zip(counts.chunks_mut(each)).enumerate();
-        on_all(parts, |(index, ((sought, extra), counts))| {
+        on_each(parts, |(index, ((sought, extra), counts))| {
             let mut scratch = Scratch::new();
             let cutter = Cutter::new(k, false);
             let mut long = LongScratch::default();
@@ -563,7 +564,7 @@ impl Database {
     ) {
         let k = self.header.k;
         debug_assert!(keys.len() == bases.len() + 1 - k && bins.len() == keys.len());
-        let canonical = self.header.strand == StrandMode::Canonical;
+        let canonical = self.header.strand.is_canonical();
         let (mask, high) = (u64::MAX >> (64 - 2 * k), 2 * (k - 1));
         let (mut forward, mut reverse, mut valid) = (0, 0, 0);
         let mut step = |byte: u8| {
@@ -899,13 +900,6 @@ impl Database {
     }
 }
 
-/// What a thread returned.
-fn joined<T>(worker: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Result<T> {
-    worker
-        .join()
-        .map_err(|_| io::Error::other(crate::Error::WorkerFailed))?
-}
-
 /// The count of the record of a block with that value and `extra` beside it.
 /// `GUESS` is as for [`Place::count_of`].
 #[inline(always)]
@@ -1180,29 +1174,6 @@ fn segments<'a, 's: 'a>(
             let (from, to) = (first.max(start) - start, last.min(end) - start);
             &sequence[from..to + k - 1]
         })
-}
-
-/// Do `work` on every item, each on a thread of its own but the first, which
-/// this thread does.
-fn on_all<T: Send>(items: impl Iterator<Item = T>, work: impl Fn(T) + Sync) -> io::Result<()> {
-    let mut items = items.peekable();
-    let Some(first) = items.next() else {
-        return Ok(());
-    };
-    if items.peek().is_none() {
-        work(first);
-        return Ok(());
-    }
-    let work = &work;
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = items.map(|item| scope.spawn(move || work(item))).collect();
-        work(first);
-        workers.into_iter().try_for_each(|worker| {
-            worker
-                .join()
-                .map_err(|_| io::Error::other(crate::Error::WorkerFailed))
-        })
-    })
 }
 
 /// Keys along sequences, of k <= 32, of a database whose bins are those of

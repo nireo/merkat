@@ -178,7 +178,7 @@ impl Source for Kmc {
         let most = largest(self.counter);
         About {
             k: self.k,
-            strand: if self.canonical { StrandMode::Canonical } else { StrandMode::Forward },
+            strand: StrandMode::of(self.canonical),
             kmers: self.kmers,
             most: most.min(self.max_count),
             unique: true,

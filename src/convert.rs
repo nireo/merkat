@@ -20,7 +20,7 @@ mod words;
 
 pub(crate) use kff::{KffFile, Sections};
 pub(crate) use kmc::KmcWriter;
-pub(crate) use words::LongKeys;
+pub(crate) use words::{LongKeys, first_bits};
 
 use std::fs::File;
 use std::io::{self, Read, Write};

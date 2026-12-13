@@ -22,7 +22,7 @@ pub(super) fn words_of(k: usize) -> usize {
 
 /// Bits of k-mers of `k` bases that the first word holds.
 #[inline(always)]
-pub(super) fn first_bits(k: usize) -> u32 {
+pub(crate) fn first_bits(k: usize) -> u32 {
     (2 * (k - 32 * (words_of(k) - 1))) as u32
 }
 

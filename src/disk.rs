@@ -50,7 +50,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use crate::database::{DatabaseHeader, Group};
-use crate::parallel::{ParallelCounter, ParallelInput};
+use crate::files::about;
+use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::sink::Output;
 use crate::sortcount::{Keys, Merger, RECORD_SLACK, Updates};
 use crate::superkmer::{
@@ -100,10 +101,8 @@ pub(crate) struct Spill {
 impl Spill {
     /// A file yet to be created in `directory`, which must exist.
     pub(crate) fn create(directory: &Path) -> io::Result<Self> {
-        let with_path = |error: io::Error| {
-            io::Error::new(error.kind(), format!("{}: {error}", directory.display()))
-        };
-        if !std::fs::metadata(directory).map_err(with_path)?.is_dir() {
+        let with_path = about(directory);
+        if !std::fs::metadata(directory).map_err(&with_path)?.is_dir() {
             return Err(with_path(io::Error::other("not a directory")));
         }
         Ok(Self {
@@ -155,10 +154,7 @@ impl Spill {
         std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
         #[cfg(not(unix))]
         {
-            let _held = self
-                .position
-                .lock()
-                .map_err(|_| io::Error::other("poisoned"))?;
+            let _held = lock(&self.position);
             let mut file = file;
             file.seek(SeekFrom::Start(offset))?;
             file.write_all(bytes)?;
@@ -197,10 +193,7 @@ impl Spill {
         return std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset);
         #[cfg(not(unix))]
         {
-            let _held = self
-                .position
-                .lock()
-                .map_err(|_| io::Error::other("poisoned"))?;
+            let _held = lock(&self.position);
             let mut file = file;
             file.seek(SeekFrom::Start(offset))?;
             io::Read::read_exact(&mut file, bytes)
@@ -232,9 +225,7 @@ impl TemporaryFile {
             .write(true)
             .create_new(true)
             .open(&path)
-            .map_err(|error| {
-                io::Error::new(error.kind(), format!("{}: {error}", path.display()))
-            })?;
+            .map_err(about(&path))?;
         // An unlinked file disappears with the process, however it ends.
         #[cfg(unix)]
         std::fs::remove_file(&path)?;
@@ -439,7 +430,7 @@ impl Bins {
         let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(max_record(k)), MAX_BLOCK);
         Ok(Self {
             k,
-            cutter: Cutter::new(k, strand == StrandMode::Canonical),
+            cutter: Cutter::new(k, strand.is_canonical()),
             memory,
             block,
             longest: max_record(k),
@@ -452,8 +443,10 @@ impl Bins {
         })
     }
 
-    pub(crate) fn memory(&self) -> u64 {
-        self.memory
+    /// Start `threads` workers that split input into these bins.
+    pub(crate) fn start(self, threads: usize) -> Result<Workers<Self>, Error> {
+        let memory = self.memory;
+        Ok(Workers::start(self.k, threads, self)?.decoding_within(memory / 8))
     }
 
     /// The bins once all input has been split into them, to be counted on
@@ -477,32 +470,7 @@ impl Bins {
         LOCAL.min(self.block)
     }
 
-    pub(crate) fn buffers(&self) -> Result<BinBuffers, Error> {
-        let stride = self.local_bytes() + self.room;
-        Ok(BinBuffers {
-            scratch: Scratch::new(),
-            locals: Locals {
-                records: Buckets::zeroed(BINS * stride)?,
-                stride,
-                local: vec![Local::default(); BINS],
-                spare: Block::default(),
-            },
-        })
-    }
-
-    /// Cut each of `records` into super-k-mers and append them to their bins.
-    pub(crate) fn split<'r>(
-        &self,
-        records: impl Iterator<Item = &'r [u8]>,
-        buffers: &mut BinBuffers,
-    ) -> Result<(), Error> {
-        match self.k {
-            ..=32 => self.split_with::<false>(records, buffers),
-            _ => self.split_with::<true>(records, buffers),
-        }
-    }
-
-    /// [`Bins::split`], for k <= 32 or (if `LONG`) longer k.
+    /// [`Backend::count`], for k <= 32 or (if `LONG`) longer k.
     #[inline(always)]
     fn split_with<'r, const LONG: bool>(
         &self,
@@ -586,9 +554,38 @@ impl Bins {
             }
         }
     }
+}
 
-    /// Hand over everything a finishing worker still holds.
-    pub(crate) fn flush(&self, buffers: &mut BinBuffers) -> Result<(), Error> {
+impl Backend for Bins {
+    type Buffers = BinBuffers;
+
+    fn buffers(&self) -> Result<BinBuffers, Error> {
+        let stride = self.local_bytes() + self.room;
+        Ok(BinBuffers {
+            scratch: Scratch::new(),
+            locals: Locals {
+                records: Buckets::zeroed(BINS * stride)?,
+                stride,
+                local: vec![Local::default(); BINS],
+                spare: Block::default(),
+            },
+        })
+    }
+
+    /// Cut each of `records` into super-k-mers and append them to their bins.
+    fn count<'r>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut BinBuffers,
+        _turn: usize,
+    ) -> Result<(), Error> {
+        match self.k {
+            ..=32 => self.split_with::<false>(records, buffers),
+            _ => self.split_with::<true>(records, buffers),
+        }
+    }
+
+    fn flush(&self, buffers: &mut BinBuffers) -> Result<(), Error> {
         for bin in 0..BINS {
             if buffers.locals.local[bin].bytes > 0 {
                 self.hand(&mut buffers.locals, bin)?;
@@ -798,7 +795,8 @@ impl<K: Keys, const R: usize> Drop for Lease<'_, K, R> {
 /// Up to half of it holds the split input; the rest of the input goes to a
 /// temporary file, a little under one byte per input base.
 pub struct DiskCounter {
-    parallel: ParallelCounter,
+    workers: Workers<Bins>,
+    strand: StrandMode,
     failure: Failure,
 }
 
@@ -823,50 +821,25 @@ impl DiskCounter {
         }
         let bins = Bins::new(k, strand, memory, directory)?;
         let failure = Arc::clone(&bins.failure);
-        let parallel = ParallelCounter::with_bins(k, strand, threads, bins)?;
-        Ok(Self { parallel, failure })
+        Ok(Self {
+            workers: bins.start(threads)?,
+            strand,
+            failure,
+        })
     }
 
-    /// Create an independent input producer; see [`ParallelCounter::input`].
+    /// Create an independent input producer; see [`crate::ParallelCounter::input`].
     pub fn input(&self) -> ParallelInput<'_> {
-        self.parallel.input()
+        self.workers.input()
     }
 
-    /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
-    /// compression from content, and submit them for binning.
-    pub fn add_reader(
-        &self,
-        reader: impl io::Read + Send + 'static,
-    ) -> io::Result<crate::InputStats> {
-        let mut stream = crate::input::Stream::parallel(self.input());
-        stream.add_reader(reader)?;
-        stream.finish()
-    }
-
-    /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
-    /// gzip compression from content, and submit them for binning.
-    pub fn add_file(&self, path: impl AsRef<Path>) -> io::Result<crate::InputStats> {
-        let mut stream = crate::input::Stream::parallel(self.input());
-        stream.add_file(path)?;
-        stream.finish()
-    }
-
-    /// Stream FASTA or FASTQ records from `paths` using up to `readers`
-    /// concurrent file-reading threads (when all paths are regular files),
-    /// auto-detecting gzip compression from content.
-    pub fn add_files<P: AsRef<Path> + Sync>(
-        &self,
-        paths: &[P],
-        readers: usize,
-    ) -> io::Result<crate::InputStats> {
-        crate::input::count_parallel_files(|| self.input(), paths, readers, None)
-    }
+    add_files!();
 
     /// Wait for all submitted input to be split into bins.
     pub fn finish(self) -> io::Result<DiskCounts> {
-        let (strand, threads) = self.parallel.shape();
-        match self.parallel.into_bins() {
-            Ok(bins) => Ok(bins.into_counts(strand, threads)),
+        let threads = self.workers.threads;
+        match self.workers.join() {
+            Ok(bins) => Ok(bins.into_counts(self.strand, threads)),
             Err(error) => Err(lock(&self.failure).take().unwrap_or(error.into())),
         }
     }

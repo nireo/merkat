@@ -21,6 +21,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use crossbeam_channel::{Receiver as Pool, Sender as Spare};
 
 use crate::lookup::Along;
+use crate::routes::on_each;
 use crate::sink::{MAX_CELL, push_cell};
 use crate::{CountFilter, Database, invalid, refused};
 use parse::{Block, Reader, Record};
@@ -157,6 +158,33 @@ impl Options {
     }
 }
 
+/// The methods that set [`Options`].
+macro_rules! options {
+    () => {
+        /// Work on up to `threads` threads [default: all cores]. Reading,
+        /// decompressing and writing have threads of their own besides.
+        pub fn threads(mut self, threads: usize) -> Self {
+            self.options.threads = threads.max(1);
+            self
+        }
+
+        /// Look up as many k-mers at a time as about this many bytes of memory
+        /// are enough for [default: 1 GiB]. More is faster if the database does
+        /// not fit in memory.
+        pub fn memory(mut self, memory: u64) -> Self {
+            self.options.memory = memory;
+            self
+        }
+
+        /// Compress what is written with gzip, at that level from 0 to 9, or not
+        /// [default: not].
+        pub fn gzip(mut self, level: Option<u32>) -> Self {
+            self.options.gzip = level.map(|level| level.min(9));
+            self
+        }
+    };
+}
+
 /// Writes the count of every k-mer of every read in a database.
 ///
 /// ```no_run
@@ -181,27 +209,7 @@ impl<'a> Profile<'a> {
         }
     }
 
-    /// Work on up to `threads` threads [default: all cores]. Reading,
-    /// decompressing and writing have threads of their own besides.
-    pub fn threads(mut self, threads: usize) -> Self {
-        self.options.threads = threads.max(1);
-        self
-    }
-
-    /// Look up as many k-mers at a time as about this many bytes of memory
-    /// are enough for [default: 1 GiB]. More is faster if the database does
-    /// not fit in memory.
-    pub fn memory(mut self, memory: u64) -> Self {
-        self.options.memory = memory;
-        self
-    }
-
-    /// Compress what is written with gzip, at that level from 0 to 9, or not
-    /// [default: not].
-    pub fn gzip(mut self, level: Option<u32>) -> Self {
-        self.options.gzip = level.map(|level| level.min(9));
-        self
-    }
+    options!();
 
     /// Write a line for every read of the FASTA or FASTQ files `inputs` ('-'
     /// is stdin), gzip or not, in order: its name, the first word of its
@@ -258,23 +266,7 @@ impl<'a> Filter<'a> {
         }
     }
 
-    /// As [`Profile::threads`].
-    pub fn threads(mut self, threads: usize) -> Self {
-        self.options.threads = threads.max(1);
-        self
-    }
-
-    /// As [`Profile::memory`].
-    pub fn memory(mut self, memory: u64) -> Self {
-        self.options.memory = memory;
-        self
-    }
-
-    /// As [`Profile::gzip`].
-    pub fn gzip(mut self, level: Option<u32>) -> Self {
-        self.options.gzip = level.map(|level| level.min(9));
-        self
-    }
+    options!();
 
     /// A k-mer is found if its count is within these limits [default: at
     /// least 1, so any that the database has].
@@ -653,7 +645,7 @@ fn look_up(
     let kmers = along.ends[..reads].last().copied().unwrap_or(0);
     let pieces = (kmers / PIECE_KMERS).max(reads / PIECE_READS);
     let ranges = split(&along.ends[..reads], pieces.clamp(1, options.threads));
-    on_each(ranges, |range| {
+    let pieces = on_each(ranges, |range| {
         let mut piece = Piece::default();
         for output in &mut piece.outputs {
             *output = pool.try_recv().unwrap_or_default();
@@ -668,7 +660,8 @@ fn look_up(
             }
         }
         Ok(piece)
-    })
+    })?;
+    pieces.into_iter().collect()
 }
 
 /// `bytes` as a gzip member, at that level, in `target`, unless there are none.
@@ -700,34 +693,6 @@ fn split(ends: &[usize], pieces: usize) -> Vec<Range<usize>> {
         start = end;
     }
     ranges
-}
-
-/// What `work` makes of every item, each on a thread of its own but the first,
-/// which this thread does.
-fn on_each<T: Send>(
-    items: Vec<Range<usize>>,
-    work: impl Fn(Range<usize>) -> io::Result<T> + Sync,
-) -> io::Result<Vec<T>> {
-    let mut items = items.into_iter();
-    let Some(first) = items.next() else {
-        return Ok(Vec::new());
-    };
-    if items.as_slice().is_empty() {
-        return Ok(vec![work(first)?]);
-    }
-    let work = &work;
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = items.map(|item| scope.spawn(move || work(item))).collect();
-        let mut made = vec![work(first)];
-        for worker in workers {
-            made.push(
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other(crate::Error::WorkerFailed))?,
-            );
-        }
-        made.into_iter().collect()
-    })
 }
 
 /// Read the files of `inputs`, or the pairs of them, into batches, the first

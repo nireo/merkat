@@ -7,7 +7,7 @@
 use std::io::{self, Write};
 
 use super::{BINS, DiskCounts, pass_group};
-use crate::convert::{KffFile, KmcWriter, Sections};
+use crate::convert::{KffFile, KmcWriter, Sections, first_bits};
 use crate::database::{Binning, DatabaseHeader, DatabaseWriter, SectionWriter, Summary};
 use crate::histogram::{Histogram, Tallies};
 use crate::routes::{Routes, WideRoutes};
@@ -237,8 +237,8 @@ impl DiskCounts {
             return Ok(summary);
         }
         let words = self.k.div_ceil(32);
-        let first_bits = (2 * self.k - 64 * (words - 1)) as u32;
-        let sorter = LongSorter::within(words + 1, first_bits, kmers, memory, threads, directory)?;
+        let width = words + 1;
+        let sorter = LongSorter::within(width, first_bits(self.k), kmers, memory, threads, directory)?;
         let reserved = reserved(sorter.is_in_memory());
         let summary = by_words!(self.count_into(&sorter, writer, reserved))?;
         sorter.write(threads, writer, |_, records, output| long(records, output))?;

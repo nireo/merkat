@@ -761,7 +761,7 @@ impl Counter {
             }
             Counts::Wide(counts) => {
                 let words = k.div_ceil(32);
-                let first_bits = (2 * k - 64 * (words - 1)) as u32;
+                let first_bits = crate::convert::first_bits(k);
                 let records = counts.len() + unseen.len() / (words + 1);
                 let sorter = LongSorter::in_memory(words + 1, first_bits, records as u64);
                 dispatch_wide!(counts, c => consume_wide(&sorter, c, filter, &tallies, threads))?;

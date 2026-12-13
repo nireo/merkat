@@ -18,7 +18,7 @@ use crate::database::{
     Sections, Summary, Tail, unpack_bases,
 };
 use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row, push_word_rows};
-use crate::convert::LongKeys;
+use crate::convert::{LongKeys, first_bits};
 use crate::sorted::{self, Batch, LongBatch, LongSorter, Sorter};
 use crate::table::{Mixer, key_bits};
 use crate::table_wide::{HighKey, unmix_lo};
@@ -468,10 +468,9 @@ impl Dump {
     ) -> io::Result<Summary> {
         let (k, size) = (header.k, header.extra());
         let n = k.div_ceil(32);
-        let first_bits = (2 * k - 64 * (n - 1)) as u32;
         let entries = self.entries.unwrap_or(UNKNOWN);
         let (memory, threads, directory) = (self.memory, self.threads, &self.directory);
-        let sorter = LongSorter::within(n + 1, first_bits, entries, memory, threads, directory)?;
+        let sorter = LongSorter::within(n + 1, first_bits(k), entries, memory, threads, directory)?;
         let keys = LongKeys::new(k, header.keys(), size);
         let summary = self.decode(
             header,

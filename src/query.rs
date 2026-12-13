@@ -1,7 +1,7 @@
 //! Point and batch queries, count histograms, top-k extraction, and filtered
 //! iteration/export on [`Counter`].
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::io::{self, Write};
 
@@ -122,7 +122,7 @@ pub(crate) fn pack_words<const T: usize, H: HighKey>(
 ) -> Option<(H, u64)> {
     let top_shift = 2 * kmer.len() - 64 * (T - 1) - 2;
     let (mut forward, mut reverse) = ([0_u64; T], [0_u64; T]);
-    let canonical = strand == StrandMode::Canonical;
+    let canonical = strand.is_canonical();
     for &byte in kmer {
         let base = DNA_BASES[byte as usize];
         if base == u8::MAX {
@@ -161,7 +161,7 @@ pub(crate) fn normalize_bytes<'a>(
         }
         fwd.push(b"ACGT"[base as usize]);
     }
-    if strand == StrandMode::Canonical {
+    if strand.is_canonical() {
         rev.clear();
         for &byte in fwd.iter().rev() {
             rev.push(b"TGCA"[DNA_BASES[byte as usize] as usize]);
@@ -243,33 +243,7 @@ fn fold_tables<C: Sync, T: Default + Send>(
 
 /// Entry for a bounded max-heap that keeps the *worst* of the current top-k on
 /// top: lower count is worse; on a tie, lexicographically larger key is worse.
-struct WorstFirst<K> {
-    count: u64,
-    key: K,
-}
-
-impl<K: Eq> PartialEq for WorstFirst<K> {
-    fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.key == other.key
-    }
-}
-
-impl<K: Eq> Eq for WorstFirst<K> {}
-
-impl<K: Ord> PartialOrd for WorstFirst<K> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<K: Ord> Ord for WorstFirst<K> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .count
-            .cmp(&self.count)
-            .then_with(|| self.key.cmp(&other.key))
-    }
-}
+type WorstFirst<K> = (Reverse<u64>, K);
 
 /// Wrapper giving wide keys `(H, u64)` their DNA lexicographic `Ord`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -295,21 +269,19 @@ fn push_top_k<K: Ord>(
     make_key: impl FnOnce() -> K,
 ) {
     if heap.len() < n {
-        heap.push(WorstFirst {
-            count,
-            key: make_key(),
-        });
+        heap.push((Reverse(count), make_key()));
         return;
     }
     let Some(mut worst) = heap.peek_mut() else {
         return;
     };
-    if count < worst.count {
+    let (Reverse(least), last) = &*worst;
+    if count < *least {
         return;
     }
     let key = make_key();
-    if count > worst.count || key < worst.key {
-        *worst = WorstFirst { count, key };
+    if count > *least || key < *last {
+        *worst = (Reverse(count), key);
     }
 }
 
@@ -320,7 +292,7 @@ fn best_first<K: Ord>(
     decode: impl Fn(K) -> Vec<u8>,
 ) -> Vec<(Vec<u8>, u64)> {
     let sorted = heap.into_sorted_vec().into_iter();
-    sorted.map(|entry| (decode(entry.key), entry.count)).collect()
+    sorted.map(|(Reverse(count), key)| (decode(key), count)).collect()
 }
 
 /// The bases of a wide key of `k` of them.
@@ -380,7 +352,7 @@ impl Counter {
             }),
             Counts::Bytes(counts) => {
                 let mut fwd = Vec::with_capacity(self.k);
-                let mut rev = if self.strand == StrandMode::Canonical {
+                let mut rev = if self.strand.is_canonical() {
                     Vec::with_capacity(self.k)
                 } else {
                     Vec::new()
@@ -757,7 +729,7 @@ mod tests {
                         packed_keys.push(fwd);
                         packed_expected.push(count);
                         assert_eq!(counter.get_packed(fwd), Some(count));
-                        if strand == StrandMode::Canonical {
+                        if strand.is_canonical() {
                             let rc = revcomp64(fwd, k);
                             packed_keys.push(rc);
                             packed_expected.push(count);

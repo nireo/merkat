@@ -37,7 +37,7 @@ pub(crate) const BINS: usize = 2048;
 /// Longest minimizer. Shorter k use half their length.
 const MINIMIZER: usize = 11;
 /// The minimizers that tell which k-mers may be looked up (see
-/// [`Cutter::of_lookups`]): as many bases as fit a hash, or all of a shorter
+/// [`LookupCutter`]): as many bases as fit a hash, or all of a shorter
 /// k-mer. The eleven of a bin's would not do: there are so few that a set of
 /// millions of k-mers has every one that is likely to be the least.
 const LOOKUP_MINIMIZER: usize = 16;
@@ -57,7 +57,7 @@ pub(crate) const MAX_K: usize = 256;
 
 /// Bases cut at once, for k <= 32 and for longer k.
 const BLOCK: usize = 512;
-const LONG_BLOCK: usize = 2048;
+pub(crate) const LONG_BLOCK: usize = 2048;
 /// Elements kept after a block's, which vector loads and stores run into.
 const SLACK: usize = 320;
 const PACKED: usize = LONG_BLOCK / 4 + SLACK;
@@ -200,7 +200,7 @@ impl Minimizers {
         Self::of_length(k, minimizer(k))
     }
 
-    /// Finds the hashes that [`Cutter::of_lookups`] gives the k-mers of runs.
+    /// Finds the hashes that [`LookupCutter`] gives the k-mers of runs.
     pub(crate) fn of_lookups(k: usize) -> Self {
         Self::of_length(k, k.min(LOOKUP_MINIMIZER))
     }
@@ -558,14 +558,6 @@ impl Cutter {
         Self::of_minimizers(k, minimizer(k), canonical, BIN_MASK)
     }
 
-    /// Cuts sequence into the runs of k-mers that [`Cutter::lookups`] visits:
-    /// those with the same minimizer, a longer one than the bins are made by,
-    /// so that the k-mers with one are few. A k-mer of either strand has the
-    /// same.
-    pub(crate) fn of_lookups(k: usize) -> Self {
-        Self::of_minimizers(k, k.min(LOOKUP_MINIMIZER), false, u32::MAX)
-    }
-
     fn of_minimizers(k: usize, minimizer: usize, canonical: bool, same: u32) -> Self {
         assert!((1..=MAX_K).contains(&k));
         Self {
@@ -592,53 +584,6 @@ impl Cutter {
         self.blocks(sequence, scratch, |length, last, scratch| {
             // The super-k-mer left open starts the next block.
             self.cut_block(length, last, scratch, &mut visit)
-        })
-    }
-
-    /// Visit the k-mers of every valid stretch of `sequence` a block at a
-    /// time, each once, as the runs of those that have the same minimizer.
-    /// For a cutter [`Cutter::of_lookups`].
-    ///
-    /// `visit` is given each block twice: as it has been cut, and then once
-    /// more when the next has been, of this sequence or of another, or as
-    /// [`Cutter::last`] if there is no other. What the first visit asked
-    /// memory for may so have come by the second.
-    #[inline(always)]
-    pub(crate) fn lookups(
-        &self,
-        sequence: &[u8],
-        scratches: &mut Scratches,
-        mut visit: impl FnMut(Lookups<'_>, Option<Lookups<'_>>),
-    ) {
-        debug_assert!(self.same == u32::MAX);
-        let done = self.blocks(sequence, scratches, |length, _, scratches| {
-            let runs = self.find(length, scratches.scratch());
-            let kmers = length - self.k + 1;
-            let this = Lookups {
-                scratch: &scratches.both[scratches.next],
-                runs,
-                k: self.k,
-            };
-            visit(this, self.last(scratches));
-            scratches.next ^= 1;
-            scratches.runs = runs;
-            // The next block starts with the k-mer after the last of this.
-            Ok::<_, std::convert::Infallible>(kmers)
-        });
-        match done {
-            Ok(()) => (),
-            Err(never) => match never {},
-        }
-    }
-
-    /// The block that [`Cutter::lookups`] has visited once, if there is one
-    /// and the scratches have not been cleared since.
-    #[inline(always)]
-    pub(crate) fn last<'a>(&self, scratches: &'a Scratches) -> Option<Lookups<'a>> {
-        (scratches.runs > 0).then(|| Lookups {
-            scratch: &scratches.both[scratches.next ^ 1],
-            runs: scratches.runs,
-            k: self.k,
         })
     }
 
@@ -777,6 +722,63 @@ impl Cutter {
         }
         #[cfg(not(target_arch = "aarch64"))]
         portable::find(&shape, scratch)
+    }
+}
+
+/// Cuts sequence into the runs of k-mers that [`Self::lookups`] visits: those
+/// with the same minimizer, a longer one than the bins are made by, so that the
+/// k-mers with one are few. A k-mer of either strand has the same.
+pub(crate) struct LookupCutter(Cutter);
+
+impl LookupCutter {
+    pub(crate) fn new(k: usize) -> Self {
+        Self(Cutter::of_minimizers(k, k.min(LOOKUP_MINIMIZER), false, u32::MAX))
+    }
+
+    /// Visit the k-mers of every valid stretch of `sequence` a block at a
+    /// time, each once, as the runs of those that have the same minimizer.
+    ///
+    /// `visit` is given each block twice: as it has been cut, and then once
+    /// more when the next has been, of this sequence or of another, or as
+    /// [`Self::last`] if there is no other. What the first visit asked
+    /// memory for may so have come by the second.
+    #[inline(always)]
+    pub(crate) fn lookups(
+        &self,
+        sequence: &[u8],
+        scratches: &mut Scratches,
+        mut visit: impl FnMut(Lookups<'_>, Option<Lookups<'_>>),
+    ) {
+        let cutter = &self.0;
+        let done = cutter.blocks(sequence, scratches, |length, _, scratches| {
+            let runs = cutter.find(length, scratches.scratch());
+            let kmers = length - cutter.k + 1;
+            let this = Lookups {
+                scratch: &scratches.both[scratches.next],
+                runs,
+                k: self.0.k,
+            };
+            visit(this, self.last(scratches));
+            scratches.next ^= 1;
+            scratches.runs = runs;
+            // The next block starts with the k-mer after the last of this.
+            Ok::<_, std::convert::Infallible>(kmers)
+        });
+        match done {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    /// The block that [`Self::lookups`] has visited once, if there is one
+    /// and the scratches have not been cleared since.
+    #[inline(always)]
+    pub(crate) fn last<'a>(&self, scratches: &'a Scratches) -> Option<Lookups<'a>> {
+        (scratches.runs > 0).then(|| Lookups {
+            scratch: &scratches.both[scratches.next ^ 1],
+            runs: scratches.runs,
+            k: self.0.k,
+        })
     }
 }
 
@@ -1617,7 +1619,7 @@ mod tests {
             [false, true].map(|canonical| Cutter::new(k, canonical))
         });
         // Minimizers of fourteen bases and more are hashed in another way.
-        let lookups = [1, 9, 13, 14, 15, 16, 17, 31, 32, 33, 100, 256].map(Cutter::of_lookups);
+        let lookups = [1, 9, 13, 14, 15, 16, 17, 31, 32, 33, 100, 256].map(|k| LookupCutter::new(k).0);
         for cutter in cutters.chain(lookups) {
             let (k, canonical) = (cutter.k, cutter.canonical);
             {
@@ -1655,7 +1657,7 @@ mod tests {
     fn lookups_are_every_kmer_once_in_the_runs_of_its_minimizer() {
         for k in [1, 2, 9, 13, 14, 15, 16, 17, 21, 31, 32] {
             let m = k.min(LOOKUP_MINIMIZER);
-            let cutter = Cutter::of_lookups(k);
+            let cutter = LookupCutter::new(k);
             let minimizers = Minimizers::of_lookups(k);
             let number = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code));
             for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
@@ -1730,7 +1732,7 @@ mod tests {
             std::iter::once(head).chain(rest.chunks(32)).map(number).collect()
         };
         for k in [33, 40, 48, 63, 64, 65, 96, 100, 128, 129, 200, 256] {
-            let cutter = Cutter::of_lookups(k);
+            let cutter = LookupCutter::new(k);
             for (length, invalid) in [(k, 0), (k + 37, 0), (2048, 0), (5000, 0), (6000, 1500)] {
                 let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
                 let codes: Vec<u8> = sequence

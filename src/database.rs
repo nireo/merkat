@@ -308,7 +308,7 @@ impl DatabaseHeader {
         let mut header = [0; HEADER_BYTES];
         header[..8].copy_from_slice(MAGIC);
         header[8..10].copy_from_slice(&VERSION.to_le_bytes());
-        let canonical = self.strand == StrandMode::Canonical;
+        let canonical = self.strand.is_canonical();
         header[10] = if canonical { FLAG_CANONICAL } else { 0 };
         header[11] = self.binning as u8;
         header[16..24].copy_from_slice(&(self.k as u64).to_le_bytes());
@@ -340,11 +340,7 @@ impl DatabaseHeader {
             .map_err(|_| invalid("database k does not fit this platform"))?;
         let header = Self {
             k,
-            strand: if bytes[10] == FLAG_CANONICAL {
-                StrandMode::Canonical
-            } else {
-                StrandMode::Forward
-            },
+            strand: StrandMode::of(bytes[10] == FLAG_CANONICAL),
             binning: if bytes[11] == Binning::Minimizer as u8 {
                 Binning::Minimizer
             } else {

@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::disk::{BinBuffers, Bins};
-use crate::panel::{Panel, PanelBuffers};
+use crate::disk::Bins;
 use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, lock, visit_bytes};
 
 /// Bases of a batch, once there have been a few: the first ones are smaller.
@@ -50,12 +49,19 @@ impl Batch {
 struct Shard<T>(Mutex<T>);
 
 struct ByteShared {
+    k: usize,
+    strand: StrandMode,
     shards: Vec<Shard<ByteMap>>,
     hash: foldhash::fast::RandomState,
 }
 
 impl ByteShared {
-    fn new(partitions: usize, capacity: usize) -> Result<Self, Error> {
+    fn new(
+        k: usize,
+        strand: StrandMode,
+        partitions: usize,
+        capacity: usize,
+    ) -> Result<Self, Error> {
         let mut shards = Vec::new();
         shards.try_reserve_exact(partitions)?;
         for index in 0..partitions {
@@ -64,6 +70,8 @@ impl ByteShared {
             shards.push(Shard(Mutex::new(map)));
         }
         Ok(Self {
+            k,
+            strand,
             shards,
             hash: foldhash::fast::RandomState::default(),
         })
@@ -150,6 +158,7 @@ impl ByteUpdates {
         }
     }
 
+    #[inline(always)]
     fn push(&mut self, hash: &foldhash::fast::RandomState, key: &[u8]) -> Result<(), Error> {
         let index = hash.hash_one(key) as usize & (self.partitions.len() - 1);
         let buffer = &mut self.partitions[index];
@@ -172,83 +181,55 @@ impl ByteUpdates {
     }
 }
 
-enum SharedCounts {
-    /// k > 256: byte strings in maps that workers update.
-    Bytes(ByteShared),
-    /// k <= 256: input is split into bins, counted at the end; see `crate::disk`.
-    Bins(Bins),
-    /// Only the k-mers of a panel are counted; see `crate::panel`.
-    Panel(Panel),
-}
+/// What workers count into, each with buffers of its own.
+pub(crate) trait Backend: Send + Sync + 'static {
+    type Buffers;
 
-enum Buffers {
-    Bytes(ByteUpdates),
-    Bins(BinBuffers),
-    Panel(PanelBuffers),
-}
+    fn buffers(&self) -> Result<Self::Buffers, Error>;
 
-impl SharedCounts {
-    fn buffers(&self) -> Result<Buffers, Error> {
-        Ok(match self {
-            Self::Bytes(table) => Buffers::Bytes(ByteUpdates::new(table.shards.len())),
-            Self::Bins(bins) => Buffers::Bins(bins.buffers()?),
-            Self::Panel(panel) => Buffers::Panel(panel.buffers()),
-        })
-    }
+    /// Count the k-mers of a batch, the `turn`-th or so.
+    fn count<'r>(
+        &self,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut Self::Buffers,
+        turn: usize,
+    ) -> Result<(), Error>;
 
     /// Hand over whatever a finishing worker still holds in `buffers`.
-    fn flush(&self, buffers: &mut Buffers) -> Result<(), Error> {
-        match (self, buffers) {
-            (Self::Bins(bins), Buffers::Bins(buffers)) => bins.flush(buffers),
-            (Self::Panel(panel), Buffers::Panel(buffers)) => panel.flush(buffers),
-            // Counting workers submit their updates after every batch.
-            _ => Ok(()),
-        }
+    fn flush(&self, _buffers: &mut Self::Buffers) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// K-mers of more than 256 bases are byte strings in maps that workers update
+/// after every batch.
+impl Backend for ByteShared {
+    type Buffers = ByteUpdates;
+
+    fn buffers(&self) -> Result<ByteUpdates, Error> {
+        Ok(ByteUpdates::new(self.shards.len()))
     }
 
-    fn count(
+    fn count<'r>(
         &self,
-        batch: &Batch,
-        buffers: &mut Buffers,
-        k: usize,
-        strand: StrandMode,
-        offset: usize,
+        records: impl Iterator<Item = &'r [u8]>,
+        buffers: &mut ByteUpdates,
+        turn: usize,
     ) -> Result<(), Error> {
-        match (self, buffers) {
-            (Self::Bytes(table), Buffers::Bytes(buffers)) => {
-                for record in batch.records() {
-                    if record.len() < k {
-                        continue;
-                    }
-                    visit_bytes(record, k, strand, |key| {
-                        buffers.push(&table.hash, key)?;
-                        // Large exact keys must not accumulate for an entire
-                        // sequence batch. Limit owned key payload per worker,
-                        // allowing at most one key to cross the byte budget.
-                        if buffers.buffered_bytes >= BYTE_UPDATE_BYTES {
-                            table.apply(buffers, offset)?;
-                        }
-                        Ok(())
-                    })?;
+        let (k, strand) = (self.k, self.strand);
+        for record in records.filter(|record| record.len() >= k) {
+            visit_bytes(record, k, strand, |key| {
+                buffers.push(&self.hash, key)?;
+                // Large exact keys must not accumulate for an entire
+                // sequence batch. Limit owned key payload per worker,
+                // allowing at most one key to cross the byte budget.
+                if buffers.buffered_bytes >= BYTE_UPDATE_BYTES {
+                    self.apply(buffers, turn)?;
                 }
-                table.apply(buffers, offset)
-            }
-            (Self::Bins(bins), Buffers::Bins(buffers)) => bins.split(batch.records(), buffers),
-            (Self::Panel(panel), Buffers::Panel(buffers)) => panel.count(batch.records(), buffers),
-            _ => unreachable!("worker buffers match the shared key representation"),
+                Ok(())
+            })?;
         }
-    }
-
-    fn finish(self, k: usize, strand: StrandMode, threads: usize) -> Result<Counter, Error> {
-        let counts = match self {
-            Self::Bytes(table) => Counts::Bytes(table.into_counts()?),
-            Self::Bins(bins) if k <= 32 => {
-                Counts::Packed(bins.into_counts(strand, threads).into_packed()?)
-            }
-            Self::Bins(bins) => Counts::Wide(bins.into_counts(strand, threads).into_wide()?),
-            Self::Panel(panel) => Counts::Packed(panel.into_counts(threads, false)?.0),
-        };
-        Ok(Counter::from_counts(k, strand, counts, threads))
+        self.apply(buffers, turn)
     }
 }
 
@@ -261,6 +242,170 @@ pub struct ParallelStats {
     /// Counting bins (k <= 256).
     pub finishing: Duration,
 }
+
+/// Threads that count batches of sequence. Drop closes and joins them.
+pub(crate) struct Workers<B: Backend> {
+    sender: Option<channel::Sender<Batch>>,
+    recycled: channel::Receiver<Batch>,
+    handles: Vec<JoinHandle<Result<(), Error>>>,
+    failure: Arc<Mutex<Option<Error>>>,
+    shared: Option<Arc<B>>,
+    pub(crate) k: usize,
+    pub(crate) threads: usize,
+    /// Threads that decompress gzip files, between the files read at once.
+    decoders: usize,
+}
+
+impl<B: Backend> Workers<B> {
+    /// Start `threads` workers that count k-mers of `k` bases into `shared`.
+    pub(crate) fn start(k: usize, threads: usize, shared: B) -> Result<Self, Error> {
+        let queued = threads
+            .checked_mul(2)
+            .filter(|&n| n > 0)
+            .ok_or(Error::InvalidThreads)?;
+        let shared = Arc::new(shared);
+        let mut handles = Vec::new();
+        handles.try_reserve(threads)?;
+        let (sender, receiver) = channel::bounded::<Batch>(queued);
+        let (recycle, recycled) = channel::unbounded();
+        let mut workers = Self {
+            sender: Some(sender),
+            recycled,
+            handles,
+            failure: Arc::default(),
+            shared: Some(Arc::clone(&shared)),
+            k,
+            threads,
+            // Decoding reads takes about as long as splitting them.
+            decoders: threads.div_ceil(2).max(threads.min(2)),
+        };
+        for index in 0..threads {
+            let (shared, failure) = (Arc::clone(&shared), Arc::clone(&workers.failure));
+            let (receiver, recycle) = (receiver.clone(), recycle.clone());
+            let work = move || {
+                let mut buffers = shared.buffers()?;
+                let mut turn = index;
+                while let Ok(mut batch) = receiver.recv() {
+                    if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
+                        return Err(error);
+                    }
+                    shared.count(batch.records(), &mut buffers, turn)?;
+                    turn = turn.wrapping_add(1);
+                    batch.clear();
+                    if recycle.send(batch).is_err() {
+                        break;
+                    }
+                }
+                shared.flush(&mut buffers)
+            };
+            let failure = Arc::clone(&workers.failure);
+            let worker = thread::Builder::new()
+                .name(format!("count-{index}"))
+                .spawn(move || {
+                    // Turn panics into a shared failure so other receivers stop and
+                    // a producer blocked on a full queue is eventually released.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                        .unwrap_or(Err(Error::WorkerFailed));
+                    if let Err(error) = result {
+                        lock(&failure).get_or_insert(error);
+                    }
+                    result
+                })
+                .map_err(|_| Error::WorkerFailed)?;
+            workers.handles.push(worker);
+        }
+        Ok(workers)
+    }
+
+    /// Let decoders work on no more than `bytes` bytes.
+    pub(crate) fn decoding_within(mut self, bytes: u64) -> Self {
+        let most = usize::try_from(bytes / DECODER_BYTES).unwrap_or(usize::MAX);
+        self.decoders = most.clamp(1, self.decoders);
+        self
+    }
+
+    /// A producer, which must be gone before [`Self::join`].
+    fn producer<'a>(&self) -> ParallelInput<'a> {
+        let sender = self.sender.clone().expect("workers are still receiving");
+        ParallelInput {
+            warm_batches: sender.capacity().unwrap_or(0),
+            sender,
+            recycled: self.recycled.clone(),
+            failure: Arc::clone(&self.failure),
+            batch: self.recycled.try_recv().unwrap_or_default(),
+            record_start: None,
+            continuation: Vec::new(),
+            batch_bases: INITIAL_BATCH_BASES,
+            k: self.k,
+            decoders: self.decoders,
+            _counter: std::marker::PhantomData,
+        }
+    }
+
+    /// Create an independent producer; see [`ParallelCounter::input`].
+    pub(crate) fn input(&self) -> ParallelInput<'_> {
+        self.producer()
+    }
+
+    /// Wait for the workers to count all that was submitted.
+    pub(crate) fn join(mut self) -> Result<B, Error> {
+        self.sender.take();
+        while let Some(worker) = self.handles.pop() {
+            worker.join().map_err(|_| Error::WorkerFailed)??;
+        }
+        let shared = self.shared.take().and_then(Arc::into_inner);
+        shared.ok_or(Error::WorkerFailed)
+    }
+}
+
+impl<B: Backend> Drop for Workers<B> {
+    fn drop(&mut self) {
+        self.sender.take();
+        for worker in self.handles.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// The methods of a counter with an `input` of producers that read files.
+macro_rules! add_files {
+    () => {
+        /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
+        /// compression from content, and submit them to this counter's workers.
+        pub fn add_reader(
+            &self,
+            reader: impl std::io::Read + Send + 'static,
+        ) -> std::io::Result<crate::InputStats> {
+            let mut stream = crate::input::Stream::parallel(self.input());
+            stream.add_reader(reader)?;
+            stream.finish()
+        }
+
+        /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
+        /// gzip compression from content, and submit them to this counter's
+        /// workers.
+        pub fn add_file(
+            &self,
+            path: impl AsRef<std::path::Path>,
+        ) -> std::io::Result<crate::InputStats> {
+            let mut stream = crate::input::Stream::parallel(self.input());
+            stream.add_file(path)?;
+            stream.finish()
+        }
+
+        /// Stream FASTA or FASTQ records from `paths` using up to `readers`
+        /// concurrent file-reading threads (when all paths are regular files),
+        /// auto-detecting gzip compression from content.
+        pub fn add_files<P: AsRef<std::path::Path> + Sync>(
+            &self,
+            paths: &[P],
+            readers: usize,
+        ) -> std::io::Result<crate::InputStats> {
+            crate::input::count_parallel_files(|| self.input(), paths, readers, None)
+        }
+    };
+}
+pub(crate) use add_files;
 
 /// An exact streaming counter with parallel extraction and key-owned partitions.
 ///
@@ -280,16 +425,20 @@ pub struct ParallelStats {
 /// Count tables remain partitioned through finalization, iteration, and output.
 /// Drop closes and joins workers.
 pub struct ParallelCounter {
-    input: Batcher,
-    workers: Vec<JoinHandle<Result<(), Error>>>,
-    failure: Arc<Mutex<Option<Error>>>,
-    shared: Option<Arc<SharedCounts>>,
-    threads: usize,
-    /// Threads that decompress gzip files, between the files read at once.
-    decoders: usize,
+    /// What is submitted to the counter itself. (Before the workers, as they
+    /// are joined once all producers are gone.)
+    own: ParallelInput<'static>,
+    workers: Counting,
     k: usize,
     strand: StrandMode,
     started: Instant,
+}
+
+enum Counting {
+    /// k > 256.
+    Bytes(Workers<ByteShared>),
+    /// k <= 256: input is split into bins, counted at the end.
+    Bins(Workers<Bins>),
 }
 
 impl ParallelCounter {
@@ -310,252 +459,105 @@ impl ParallelCounter {
         if k == 0 {
             return Err(Error::InvalidK);
         }
-        if k <= MAX_WIDE_K {
+        let started = Instant::now();
+        let (own, workers) = if k <= MAX_WIDE_K {
             let memory = crate::total_memory() / 4 * 3;
             let bins = Bins::new(k, strand, memory, &std::env::temp_dir())
                 .map_err(|_| Error::TemporaryFile)?;
-            return Self::with_bins(k, strand, threads, bins);
-        }
-        // Enough that workers rarely find a
-        // partition busy, few enough to keep per-worker buffers cache friendly.
-        let partitions = (threads.min(32) * 32).next_power_of_two().clamp(16, 1024);
-        let shared = SharedCounts::Bytes(ByteShared::new(partitions, capacity)?);
-        Self::start(k, strand, threads, shared)
-    }
-
-    /// Start workers that split input into `bins`.
-    pub(crate) fn with_bins(
-        k: usize,
-        strand: StrandMode,
-        threads: usize,
-        bins: Bins,
-    ) -> Result<Self, Error> {
-        // An eighth of the memory may hold what decoders work on.
-        let decoders = bins.memory() / 8 / DECODER_BYTES;
-        let mut counter = Self::start(k, strand, threads, SharedCounts::Bins(bins))?;
-        counter.decoders = usize::try_from(decoders)
-            .unwrap_or(usize::MAX)
-            .clamp(1, counter.decoders);
-        Ok(counter)
-    }
-
-    /// Start workers that count only the k-mers of `panel`.
-    pub(crate) fn with_panel(panel: Panel, threads: usize) -> Result<Self, Error> {
-        let (k, strand) = (panel.k(), panel.strand());
-        Self::start(k, strand, threads, SharedCounts::Panel(panel))
-    }
-
-    fn start(
-        k: usize,
-        strand: StrandMode,
-        threads: usize,
-        shared: SharedCounts,
-    ) -> Result<Self, Error> {
-        let started = Instant::now();
-        let queued = threads
-            .checked_mul(2)
-            .filter(|&n| n > 0)
-            .ok_or(Error::InvalidThreads)?;
-        let shared = Arc::new(shared);
-        let mut workers = Vec::new();
-        workers.try_reserve(threads)?;
-        let (sender, receiver) = channel::bounded::<Batch>(queued);
-        let (recycle, recycled) = channel::unbounded();
-        let failure = Arc::new(Mutex::new(None));
-        let mut result = Self {
-            input: Batcher {
-                sender: Some(sender),
-                recycled,
-                failure: Arc::clone(&failure),
-                batch: Batch::default(),
-                record_start: None,
-                continuation: Vec::new(),
-                batch_bases: INITIAL_BATCH_BASES,
-                warm_batches: queued,
-                k,
-            },
+            let workers = bins.start(threads)?;
+            (workers.producer(), Counting::Bins(workers))
+        } else {
+            // Enough that workers rarely find a partition busy, few enough to
+            // keep per-worker buffers cache friendly.
+            let partitions = (threads.min(32) * 32).next_power_of_two().clamp(16, 1024);
+            let shared = ByteShared::new(k, strand, partitions, capacity)?;
+            let workers = Workers::start(k, threads, shared)?;
+            (workers.producer(), Counting::Bytes(workers))
+        };
+        Ok(Self {
+            own,
             workers,
-            failure,
-            shared: Some(Arc::clone(&shared)),
-            threads,
-            // Decoding reads takes about as long as splitting them.
-            decoders: threads.div_ceil(2).max(threads.min(2)),
             k,
             strand,
             started,
-        };
-        for index in 0..threads {
-            let shared = Arc::clone(&shared);
-            let receiver = receiver.clone();
-            let recycle = recycle.clone();
-            let failure = Arc::clone(&result.failure);
-            let worker = thread::Builder::new()
-                .name(format!("count-{index}"))
-                .spawn(move || {
-                    // Turn panics into a shared failure so other receivers stop and
-                    // a producer blocked on a full queue is eventually released.
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let mut buffers = shared.buffers()?;
-                        let mut offset = index;
-                        while let Ok(mut batch) = receiver.recv() {
-                            if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
-                                return Err(error);
-                            }
-                            shared.count(&batch, &mut buffers, k, strand, offset)?;
-                            offset = offset.wrapping_add(1);
-                            batch.clear();
-                            if recycle.send(batch).is_err() {
-                                break;
-                            }
-                        }
-                        shared.flush(&mut buffers)
-                    }))
-                    .unwrap_or(Err(Error::WorkerFailed));
-                    if let Err(error) = result {
-                        let mut failure = lock(&failure);
-                        failure.get_or_insert(error);
-                    }
-                    result
-                })
-                .map_err(|_| Error::WorkerFailed)?;
-            result.workers.push(worker);
-        }
-        Ok(result)
+        })
     }
 
     /// Submit a complete record. Worker errors may be reported by `finish`.
     pub fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
-        self.input.add_record(sequence)
+        self.own.add_record(sequence)
     }
 
     /// Begin a new streaming record; see [`ParallelInput::start_record`].
     pub fn start_record(&mut self) {
-        self.input.start_record();
+        self.own.start_record();
     }
 
     /// Append a fragment of the current streaming record.
     pub fn add_sequence(&mut self, sequence: &[u8]) -> Result<(), Error> {
-        self.input.add_sequence(sequence)
+        self.own.add_sequence(sequence)
     }
 
     /// Create an independent input producer for a scoped reader thread.
     /// Producers share the bounded work queue and recycle pool. Their borrow
     /// prevents finishing the counter until every producer has been released.
     pub fn input(&self) -> ParallelInput<'_> {
-        ParallelInput {
-            batcher: Batcher {
-                sender: self.input.sender.clone(),
-                recycled: self.input.recycled.clone(),
-                failure: Arc::clone(&self.failure),
-                batch: self.input.recycled.try_recv().unwrap_or_default(),
-                record_start: None,
-                continuation: Vec::new(),
-                batch_bases: INITIAL_BATCH_BASES,
-                warm_batches: self.input.sender.as_ref().unwrap().capacity().unwrap(),
-                k: self.k,
-            },
-            decoders: self.decoders,
-            _counter: std::marker::PhantomData,
+        match &self.workers {
+            Counting::Bytes(workers) => workers.input(),
+            Counting::Bins(workers) => workers.input(),
         }
     }
 
-    /// Stream FASTA or FASTQ records from `reader`, auto-detecting gzip
-    /// compression from content, and submit them to this counter's workers.
-    pub fn add_reader(
-        &self,
-        reader: impl std::io::Read + Send + 'static,
-    ) -> std::io::Result<crate::InputStats> {
-        let mut stream = crate::input::Stream::parallel(self.input());
-        stream.add_reader(reader)?;
-        stream.finish()
-    }
-
-    /// Stream FASTA or FASTQ records from the file at `path`, auto-detecting
-    /// gzip compression from content, and submit them to this counter's
-    /// workers.
-    pub fn add_file(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<crate::InputStats> {
-        let mut stream = crate::input::Stream::parallel(self.input());
-        stream.add_file(path)?;
-        stream.finish()
-    }
-
-    /// Stream FASTA or FASTQ records from `paths` using up to `readers`
-    /// concurrent file-reading threads (when all paths are regular files),
-    /// auto-detecting gzip compression from content.
-    pub fn add_files<P: AsRef<std::path::Path> + Sync>(
-        &self,
-        paths: &[P],
-        readers: usize,
-    ) -> std::io::Result<crate::InputStats> {
-        crate::input::count_parallel_files(|| self.input(), paths, readers, None)
-    }
+    add_files!();
 
     /// Wait for counting and retain the final key partitions without reinsertion.
     pub fn finish(self) -> Result<Counter, Error> {
         self.finish_with_stats().map(|(counter, _)| counter)
     }
 
-    /// Strand mode and worker count.
-    pub(crate) fn shape(&self) -> (StrandMode, usize) {
-        (self.strand, self.threads)
-    }
-
-    pub(crate) fn k(&self) -> usize {
-        self.k
-    }
-
-    /// Submit remaining input, wait for the workers, and take the shared state.
-    fn join(&mut self) -> Result<SharedCounts, Error> {
-        self.input.submit()?;
-        self.input.sender.take();
-        while let Some(worker) = self.workers.pop() {
-            worker.join().map_err(|_| Error::WorkerFailed)??;
-        }
-        Arc::try_unwrap(self.shared.take().unwrap()).map_err(|_| Error::WorkerFailed)
-    }
-
-    /// Wait for the workers of a counter started by `with_bins`.
-    pub(crate) fn into_bins(mut self) -> Result<Bins, Error> {
-        match self.join()? {
-            SharedCounts::Bins(bins) => Ok(bins),
-            _ => unreachable!("only `with_bins` counters are finished as bins"),
-        }
-    }
-
-    /// Wait for the workers of a counter started by `with_panel`.
-    pub(crate) fn into_panel(mut self) -> Result<Panel, Error> {
-        match self.join()? {
-            SharedCounts::Panel(panel) => Ok(panel),
-            _ => unreachable!("only `with_panel` counters are finished as panels"),
-        }
-    }
-
     /// Finish counting and report counting/finalization durations.
-    pub fn finish_with_stats(mut self) -> Result<(Counter, ParallelStats), Error> {
-        let shared = self.join()?;
-        let counting = self.started.elapsed();
-        let finishing = Instant::now();
-        let counter = shared.finish(self.k, self.strand, self.threads)?;
-        Ok((
-            counter,
-            ParallelStats {
-                counting,
-                finishing: finishing.elapsed(),
-            },
-        ))
+    pub fn finish_with_stats(self) -> Result<(Counter, ParallelStats), Error> {
+        let Self {
+            own,
+            workers,
+            k,
+            strand,
+            started,
+        } = self;
+        own.finish()?;
+        let (counts, threads, counted) = match workers {
+            Counting::Bytes(workers) => {
+                let (threads, shared) = (workers.threads, workers.join()?);
+                let counted = Instant::now();
+                (Counts::Bytes(shared.into_counts()?), threads, counted)
+            }
+            Counting::Bins(workers) => {
+                let (threads, bins) = (workers.threads, workers.join()?);
+                let counted = Instant::now();
+                let bins = bins.into_counts(strand, threads);
+                let counts = match k {
+                    ..=32 => Counts::Packed(bins.into_packed()?),
+                    _ => Counts::Wide(bins.into_wide()?),
+                };
+                (counts, threads, counted)
+            }
+        };
+        let stats = ParallelStats {
+            counting: counted - started,
+            finishing: counted.elapsed(),
+        };
+        Ok((Counter::from_counts(k, strand, counts, threads), stats))
     }
 }
 
-impl Drop for ParallelCounter {
-    fn drop(&mut self) {
-        self.input.sender.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
-struct Batcher {
-    sender: Option<channel::Sender<Batch>>,
+/// An independent, bounded-memory producer for a [`ParallelCounter`].
+/// Call `finish` to submit its last partial batch and report submission errors.
+/// Drop also attempts submission; worker errors remain visible on the counter.
+/// With P simultaneous producers, each may retain a partial batch plus k−1
+/// context bases in addition to the globally bounded work queue.
+#[must_use = "finish the producer to report submission errors"]
+pub struct ParallelInput<'a> {
+    sender: channel::Sender<Batch>,
     recycled: channel::Receiver<Batch>,
     failure: Arc<Mutex<Option<Error>>>,
     batch: Batch,
@@ -564,11 +566,19 @@ struct Batcher {
     batch_bases: usize,
     warm_batches: usize,
     k: usize,
+    decoders: usize,
+    _counter: std::marker::PhantomData<&'a ()>,
 }
 
-impl Batcher {
-    /// Submit a complete record. Worker errors may be reported by `finish`.
-    fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
+impl ParallelInput<'_> {
+    /// Threads that are to decompress gzip files.
+    pub(crate) fn decoders(&self) -> usize {
+        self.decoders
+    }
+
+    /// Submit an independent complete record; never joins adjacent calls.
+    /// Worker errors may be reported by `finish`.
+    pub fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
         self.start_record();
         if sequence.len() < self.k {
             return Ok(());
@@ -581,7 +591,7 @@ impl Batcher {
     /// Begin a new streaming record. Subsequent `add_sequence` fragments belong
     /// to this record until the next `start_record` or independent `add_record`.
     /// This resets context without flushing short records into separate batches.
-    fn start_record(&mut self) {
+    pub fn start_record(&mut self) {
         self.record_start = None;
         self.continuation.clear();
     }
@@ -589,8 +599,8 @@ impl Batcher {
     /// Append a sequence fragment to the current record, preserving windows
     /// across fragments. Data is copied directly into reusable worker batches;
     /// only k−1 context bases are copied again at batch boundaries.
-    /// A fresh counter implicitly starts its first streaming record.
-    fn add_sequence(&mut self, mut sequence: &[u8]) -> Result<(), Error> {
+    /// A new producer implicitly starts its first streaming record.
+    pub fn add_sequence(&mut self, mut sequence: &[u8]) -> Result<(), Error> {
         while !sequence.is_empty() {
             let limit = self.batch_bases.saturating_add(self.k - 1);
             if self.record_start.is_none() {
@@ -616,13 +626,18 @@ impl Batcher {
         Ok(())
     }
 
+    /// Submit the last partial batch and release this producer.
+    pub fn finish(mut self) -> Result<(), Error> {
+        self.submit()
+    }
+
     fn submit(&mut self) -> Result<(), Error> {
         if self.batch.ends.is_empty() {
             return Ok(());
         }
         let replacement = self.recycled.try_recv().unwrap_or_default();
         let batch = std::mem::replace(&mut self.batch, replacement);
-        self.sender.as_ref().unwrap().send(batch).map_err(|_| {
+        self.sender.send(batch).map_err(|_| {
             self.failure
                 .lock()
                 .ok()
@@ -640,50 +655,9 @@ impl Batcher {
     }
 }
 
-/// An independent, bounded-memory producer for a [`ParallelCounter`].
-/// Call `finish` to submit its last partial batch and report submission errors.
-/// Drop also attempts submission; worker errors remain visible on the counter.
-/// With P simultaneous producers, each may retain a partial batch plus k−1
-/// context bases in addition to the globally bounded work queue.
-#[must_use = "finish the producer to report submission errors"]
-pub struct ParallelInput<'a> {
-    batcher: Batcher,
-    decoders: usize,
-    _counter: std::marker::PhantomData<&'a ParallelCounter>,
-}
-
-impl ParallelInput<'_> {
-    /// Threads that are to decompress gzip files.
-    pub(crate) fn decoders(&self) -> usize {
-        self.decoders
-    }
-
-    /// Submit an independent complete record; never joins adjacent calls.
-    pub fn add_record(&mut self, sequence: &[u8]) -> Result<(), Error> {
-        self.batcher.add_record(sequence)
-    }
-
-    /// Begin a new record. Fragments added with `add_sequence` share context
-    /// until the next `start_record` or independent `add_record` call.
-    pub fn start_record(&mut self) {
-        self.batcher.start_record();
-    }
-
-    /// Append a sequence fragment, copying directly into reusable batches.
-    /// A new producer implicitly starts its first streaming record.
-    pub fn add_sequence(&mut self, sequence: &[u8]) -> Result<(), Error> {
-        self.batcher.add_sequence(sequence)
-    }
-
-    /// Submit the last partial batch and release this producer.
-    pub fn finish(mut self) -> Result<(), Error> {
-        self.batcher.submit()
-    }
-}
-
 impl Drop for ParallelInput<'_> {
     fn drop(&mut self) {
-        let _ = self.batcher.submit();
+        let _ = self.submit();
     }
 }
 
@@ -708,23 +682,17 @@ mod tests {
         let sequence = genome.repeat(16);
         let k = 300;
         for strand in [StrandMode::Forward, StrandMode::Canonical] {
-            let shared = SharedCounts::Bytes(ByteShared::new(32, 0).unwrap());
-            let mut buffers = shared.buffers().unwrap();
-            let batch = Batch {
-                bases: sequence.clone(),
-                ends: vec![sequence.len()],
-            };
-            shared.count(&batch, &mut buffers, k, strand, 0).unwrap();
-            let Buffers::Bytes(updates) = &buffers else {
-                unreachable!()
-            };
+            let shared = ByteShared::new(k, strand, 32, 0).unwrap();
+            let mut updates = shared.buffers().unwrap();
+            shared.count([&sequence[..]].into_iter(), &mut updates, 0).unwrap();
             assert!(updates.peak_buffered_bytes >= BYTE_UPDATE_BYTES);
             assert!(
                 updates.peak_buffered_bytes
                     <= BYTE_UPDATE_BYTES + k + std::mem::size_of::<(Vec<u8>, u64)>()
             );
             assert_eq!(updates.buffered_bytes, 0);
-            let result = shared.finish(k, strand, 1).unwrap();
+            let counts = Counts::Bytes(shared.into_counts().unwrap());
+            let result = Counter::from_counts(k, strand, counts, 1);
             let mut expected = Counter::new(k, strand).unwrap();
             expected.add_record(&sequence).unwrap();
             assert_eq!(table(&result), table(&expected), "k={k} {strand:?}");
@@ -849,10 +817,10 @@ mod tests {
         let handle = thread::spawn(move || {
             let k = MAX_WIDE_K + 1;
             let mut counter = ParallelCounter::new(k, StrandMode::Forward, 3).unwrap();
-            let shared = counter.shared.as_ref().unwrap();
-            let SharedCounts::Bytes(shared) = shared.as_ref() else {
+            let Counting::Bytes(workers) = &counter.workers else {
                 unreachable!()
             };
+            let shared = workers.shared.as_ref().unwrap();
             let key = vec![b'A'; k];
             let shard = shared.hash.hash_one(&key) as usize & (shared.shards.len() - 1);
             shared.shards[shard].0.lock().unwrap().insert(key, u64::MAX);
@@ -1018,9 +986,10 @@ mod tests {
             ));
         }
         let mut failed = ParallelCounter::new(3, StrandMode::Forward, 2).unwrap();
-        failed
-            .workers
-            .push(thread::spawn(|| Err(Error::CountOverflow)));
+        let Counting::Bins(workers) = &mut failed.workers else {
+            unreachable!()
+        };
+        workers.handles.push(thread::spawn(|| Err(Error::CountOverflow)));
         assert!(matches!(failed.finish(), Err(Error::CountOverflow)));
 
         let mut dropped = ParallelCounter::new(31, StrandMode::Canonical, 2).unwrap();
@@ -1030,7 +999,7 @@ mod tests {
         let mut disconnected = ParallelCounter::new(31, StrandMode::Canonical, 2).unwrap();
         let (sender, receiver) = channel::bounded(1);
         drop(receiver);
-        disconnected.input.sender = Some(sender);
+        disconnected.own.sender = sender;
         assert_eq!(
             disconnected.add_record(&vec![b'A'; BATCH_BASES + 31]),
             Err(Error::WorkerFailed)

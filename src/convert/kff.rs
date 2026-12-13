@@ -335,7 +335,7 @@ impl Source for Kff {
     fn about(&self) -> About {
         About {
             k: self.k,
-            strand: if self.canonical { StrandMode::Canonical } else { StrandMode::Forward },
+            strand: StrandMode::of(self.canonical),
             kmers: self.kmers,
             // Counts of a k-mer that comes more than once are added up.
             most: if self.unique { self.most } else { u64::MAX },
@@ -570,7 +570,7 @@ impl<'a> KffFile<'a> {
         header.extend_from_slice(b"KFF");
         header.extend_from_slice(&[1, 0, ENCODING]);
         header.push(u8::from(unique));
-        header.push(u8::from(strand == StrandMode::Canonical));
+        header.push(u8::from(strand.is_canonical()));
         header.extend_from_slice(&0_u32.to_be_bytes());
         debug_assert_eq!(header.len(), HEADER);
         let values = [
