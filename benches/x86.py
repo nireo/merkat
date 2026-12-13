@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure merkat on an x86 server CPU (for example on Triton, or a Google
 Colab runtime): what the instruction sets are worth, how it scales with threads,
-and how far it is from KMC on the same machine.
+and how far it is from KMC and MKC on the same machine.
 
     python3 benches/reads.py --fetch      # C. elegans SRR065390, 5 GB, once
     python3 benches/x86.py                # every experiment that fits
@@ -13,16 +13,17 @@ is not timed):
   isa        the default build without AVX2 (sse2) and with the AVX2 it finds
              (found), and builds for x86-64-v3 (avx2) and native (AVX-512 where
              the CPU has it), on a plain FASTQ subset and on all reads, gzipped
-  threads    merkat and KMC with 1, 2, 4, ... threads, on the subset
-  kmc        merkat and KMC on all reads: with the memory they take by default,
-             KMC also without temporary files (-r), and both within 4 GiB
+  threads    merkat, KMC and MKC with 1, 2, 4, ... threads, on the subset
+  kmc        merkat, KMC and MKC on all reads: with the memory they take by
+             default, KMC also without temporary files (-r), and all within 4 GiB
 
 merkat is the default build but for isa, as KMC is the binary its authors
-release, and both get as many threads as there are CPUs. Before timing, every
-build counts a small subset with --sorted, and KMC too; the outputs must be
-identical. After it, the histograms of all reads must be. Every run has the CPU
+release, and all get as many threads as there are CPUs. Before timing, every
+build counts a small subset with --sorted, and the others too; the outputs must
+be identical. After it, the histograms of all reads must be. Every run has the CPU
 time that the hypervisor gave to others (steal) as a share of all, which says
-how far to trust it. KMC is needed in target/compare/tools/kmc (or --kmc).
+how far to trust it. KMC is needed in target/compare/tools/kmc (or
+--kmc), and MKC is left out unless it is in target/compare/tools/mkc (or --mkc).
 
 --ram DIRECTORY keeps the reads, the temporary files and the output in a
 directory in memory, such as /dev/shm, so that slow or shared disks are not what
@@ -129,6 +130,11 @@ def kmc_command(kmc, inputs, threads, *extra):
             f"@{listing}", str(OUT / "x86_kmc"), str(TMP)]
 
 
+def mkc_command(mkc, inputs, threads, *extra):
+    return [str(mkc), "build", "-k", "31", "-t", str(threads), "-T", str(TMP), *extra,
+            "-o", str(OUT / "x86.mkc"), *map(str, inputs)]
+
+
 def cpu_times():
     """Jiffies that all CPUs had so far, and those of them that were stolen."""
     fields = read("/proc/stat", "cpu").splitlines()[0].split()[1:9]
@@ -139,7 +145,7 @@ def cpu_times():
 def clear():
     """Leave no output of a run for the next one to overwrite."""
     for path in [*OUT.glob("x86*"), *TMP.iterdir()]:
-        path.unlink()
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
 
 
 def run(cases, rounds):
@@ -207,7 +213,7 @@ def quietly(*command):
                    stderr=subprocess.DEVNULL)
 
 
-def check_outputs(builds, kmc, sample):
+def check_outputs(builds, kmc, mkc, sample):
     """Every build, and KMC, count the sample to the same sorted output."""
     print("\nchecking that all builds give identical output", flush=True)
     digests = {}
@@ -226,6 +232,13 @@ def check_outputs(builds, kmc, sample):
         quietly(*kmc_command(kmc, [sample], 4))
         quietly(kmc.with_name("kmc_tools"), "transform", OUT / "x86_kmc", "dump", "-s", out)
         digests["kmc"] = hashlib.sha256(out.read_bytes()).hexdigest()
+        out.unlink()
+    if mkc:
+        out = OUT / "check-mkc.tsv"
+        quietly(*mkc_command(mkc, [sample], 4))
+        subprocess.run(f"'{mkc}' dump '{OUT / 'x86.mkc'}' | tr ' ' '\\t' | sort > '{out}'",
+                       shell=True, check=True, env={**os.environ, "LC_ALL": "C"})
+        digests["mkc"] = hashlib.sha256(out.read_bytes()).hexdigest()
         out.unlink()
     for label, value in digests.items():
         print(f"  {label:<16} {value[:16]}")
@@ -275,6 +288,7 @@ def main():
     parser.add_argument("--prebuilt", action="store_true",
                         help="use the builds that are in target/compare/x86 as they are")
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
+    parser.add_argument("--mkc", type=Path, default=WORK / "tools/mkc/mkc")
     parser.add_argument("--output", type=Path, default=WORK / "x86-results.json")
     args = parser.parse_args()
 
@@ -301,6 +315,11 @@ def main():
     kmc = args.kmc.resolve() if args.kmc.exists() else None
     if not kmc:
         print(f"no KMC at {args.kmc}: it is left out")
+    mkc = args.mkc.resolve() if args.mkc.exists() else None
+    if mkc:
+        version = subprocess.run([mkc, "--version"], capture_output=True, text=True).stdout
+        info["mkc"] = version.strip()
+        print(info["mkc"], flush=True)
     default = build("default")
     builds = {"found": default, "native": build("native", "-C target-cpu=native")}
     if X86:
@@ -312,7 +331,7 @@ def main():
         "machine": info,
         "git": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
                               text=True).stdout.strip(),
-        "output_check": check_outputs(builds, kmc, sample),
+        "output_check": check_outputs(builds, kmc, mkc, sample),
         "experiments": {},
     }
 
@@ -342,9 +361,12 @@ def main():
         counts = args.thread_counts or sorted(
             {1, *[2**i for i in range(1, 8) if 2**i < threads], threads})
         print(f"\n== threads: {args.reads:,} reads, {counts}", flush=True)
-        for tool in ["merkat", *(["kmc"] if kmc else [])]:
-            command = ((lambda count: merkat_command(default, [reads], count)) if tool == "merkat"
-                       else (lambda count: kmc_command(kmc, [reads], count)))
+        tools = {"merkat": lambda count: merkat_command(default, [reads], count),
+                 "kmc": kmc and (lambda count: kmc_command(kmc, [reads], count)),
+                 "mkc": mkc and (lambda count: mkc_command(mkc, [reads], count))}
+        for tool, command in tools.items():
+            if not command:
+                continue
             results = run([(f"{tool} t{count}", command(count), {}) for count in counts],
                           max(1, args.rounds - 2))
             save(f"threads-{tool}", results)
@@ -359,10 +381,18 @@ def main():
                  ("kmc -r", kmc_command(kmc, full, threads, "-r"), {}),
                  ("merkat, 4 GiB", merkat_command(default, full, threads, 4), {}),
                  ("kmc, 4 GiB", kmc_command(kmc, full, threads, "-m4"), {})]
+        if mkc:
+            cases += [("mkc", mkc_command(mkc, full, threads), {}),
+                      ("mkc, 4 GiB", mkc_command(mkc, full, threads, "-M", "4096"), {})]
         results = run(cases, args.rounds)
         save("kmc", results, {"threads": threads})
-        print_table("merkat and KMC, all reads (6.76 Gbp, gzip)", results)
+        print_table("merkat and others, all reads (6.76 Gbp, gzip)", results)
         report["agreement"] = check_histograms(default, kmc, full, threads)
+        if mkc:
+            quietly(*mkc_command(mkc, full, threads))
+            report["agreement"]["mkc"] = subprocess.run(
+                [mkc, "info", OUT / "x86.mkc"], capture_output=True, text=True, check=True).stdout
+            print(f"MKC has:\n{report['agreement']['mkc']}")
         args.output.write_text(json.dumps(report, indent=2))
 
     shutil.rmtree(TMP, ignore_errors=True)
