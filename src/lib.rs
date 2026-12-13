@@ -24,6 +24,7 @@ mod parallel;
 mod pargz;
 mod query;
 mod reads;
+mod routes;
 mod setops;
 mod sink;
 mod sortcount;
@@ -199,6 +200,39 @@ macro_rules! dispatch_wide {
 }
 pub(crate) use dispatch_wide;
 
+/// The [`WideCounts`] of k-mers of `$k` bases, of the tables `$tables`. In
+/// that, `$keys` and `$words` name how such k-mers are counted: they are the
+/// parameters of `sortcount::Updates`.
+macro_rules! wide_of {
+    ($k:expr, $tables:expr) => {
+        $crate::wide_of!($k, _Keys, _WORDS => $tables)
+    };
+    ($k:expr, $keys:ident, $words:ident => $tables:expr) => {
+        $crate::wide_of!(@each $k, $keys, $words, $tables,
+            33..=40 => W80 2 2 4,
+            41..=48 => W96 2 2 4,
+            49..=64 => W128 2 2 4,
+            65..=96 => W192 3 3 5,
+            97..=128 => W256 4 4 6,
+            129..=160 => W320 5 6 7,
+            161..=192 => W384 6 7 8,
+            193..=224 => W448 7 8 9,
+            225..=256 => W512 8 9 10)
+    };
+    (@each $k:expr, $keys:ident, $words:ident, $tables:expr,
+        $($range:pat => $width:ident $n:literal $w:literal $r:literal),*) => {
+        match $k {
+            $($range => {
+                type $keys = $crate::sortcount::Shape<$n, $w>;
+                const $words: usize = $r;
+                $crate::WideCounts::$width($tables)
+            })*
+            k => unreachable!("wide tables hold k from 33 to 256, not {k}"),
+        }
+    };
+}
+pub(crate) use wide_of;
+
 /// The longest k-mers counted in wide tables; longer ones are byte strings.
 pub(crate) const MAX_WIDE_K: usize = 256;
 
@@ -209,23 +243,8 @@ impl WideCounts {
         capacity: usize,
         load: table::Load,
     ) -> Result<Self, Error> {
-        macro_rules! tables {
-            ($width:ident) => {
-                Self::$width(PackedCountsWide::with_capacity(partition_bits, capacity, load)?)
-            };
-        }
-        Ok(match k {
-            33..=40 => tables!(W80),
-            41..=48 => tables!(W96),
-            49..=64 => tables!(W128),
-            65..=96 => tables!(W192),
-            97..=128 => tables!(W256),
-            129..=160 => tables!(W320),
-            161..=192 => tables!(W384),
-            193..=224 => tables!(W448),
-            225..=MAX_WIDE_K => tables!(W512),
-            _ => unreachable!("wide tables handle 33 <= k <= {MAX_WIDE_K}"),
-        })
+        let tables = wide_of!(k, PackedCountsWide::with_capacity(partition_bits, capacity, load)?);
+        Ok(tables)
     }
 
     pub(crate) fn table_count(&self) -> usize {
@@ -290,28 +309,19 @@ impl WideCounts {
     }
 
     fn merge(&mut self, other: &Self) -> Result<(), Error> {
-        fn merge_inner<H: HighKey>(
-            target: &mut PackedCountsWide<H>,
-            source: &PackedCountsWide<H>,
-        ) -> Result<(), Error> {
-            for ((hi, lo), delta) in source.entries() {
-                target.add_key(hi, lo, delta)?;
-            }
-            Ok(())
+        macro_rules! merge {
+            ($($width:ident)*) => {
+                match (self, other) {
+                    $((Self::$width(target), Self::$width(source)) => source
+                        .entries()
+                        .try_for_each(|((hi, lo), delta)| target.add_key(hi, lo, delta)),)*
+                    _ => unreachable!("matching k selects matching wide representation"),
+                }
+            };
         }
-        match (self, other) {
-            (Self::W80(t), Self::W80(s)) => merge_inner(t, s),
-            (Self::W96(t), Self::W96(s)) => merge_inner(t, s),
-            (Self::W128(t), Self::W128(s)) => merge_inner(t, s),
-            (Self::W192(t), Self::W192(s)) => merge_inner(t, s),
-            (Self::W256(t), Self::W256(s)) => merge_inner(t, s),
-            (Self::W320(t), Self::W320(s)) => merge_inner(t, s),
-            (Self::W384(t), Self::W384(s)) => merge_inner(t, s),
-            (Self::W448(t), Self::W448(s)) => merge_inner(t, s),
-            (Self::W512(t), Self::W512(s)) => merge_inner(t, s),
-            _ => unreachable!("matching k selects matching wide representation"),
-        }
+        merge!(W80 W96 W128 W192 W256 W320 W384 W448 W512)
     }
+
     #[cfg(test)]
     fn set_counts(&mut self, count: u64) {
         dispatch_wide!(self, c => c.tables_mut().iter_mut().for_each(|t| t.set_counts(count)));

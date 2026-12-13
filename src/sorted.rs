@@ -25,11 +25,11 @@ use std::sync::{Condvar, Mutex};
 
 use crate::database::Summary;
 use crate::disk::Spill;
-use crate::histogram::Tallies;
-use crate::sink::{Output, push_row, push_rows, push_wide_row, write_ordered};
-use crate::table::{self, Buckets, PackedCounts};
-use crate::table_wide::{self, HighKey, PackedCountsWide};
-use crate::{CountFilter, Counter, Counts, MAX_WIDE_K, dispatch_wide, lock};
+use crate::histogram::{Tallies, Tally};
+use crate::sink::{Output, push_row, push_rows, push_word_rows, write_ordered};
+use crate::table::{self, Buckets, CompactTable, PackedCounts};
+use crate::table_wide::{self, CompactTableWide, HighKey, PackedCountsWide};
+use crate::{CountFilter, Counter, Counts, dispatch_wide, lock};
 
 mod long;
 
@@ -66,30 +66,82 @@ fn fits(records: u64, bytes: u64, memory: u64) -> bool {
     records.saturating_mul(2 * bytes) <= memory / 2
 }
 
-/// How a sorter with a temporary file divides `memory` on `threads` threads
-/// for up to `records` records of `bytes` each: into how many buckets, at
-/// most; bytes of a bucket's block, which is moved on when full; and bytes to
-/// sort buckets in.
-fn disk_plan(records: u64, bytes: u64, memory: u64, threads: usize) -> (u64, usize, u64) {
-    // Up to half the memory holds the buckets being sorted, minus room for
-    // the open bucket buffers, ordered output pipeline, and allocator
-    // headroom. One bucket should fit an eighth of sorting memory per
-    // thread even if it is several times the average.
-    let open_bytes = memory / 8;
-    let output_bytes = (5 * threads.max(1) * crate::OUTPUT_CHUNK) as u64;
-    let headroom = (memory / 10).clamp(64 << 20, 256 << 20);
-    let sorting = memory
-        .saturating_sub(open_bytes + output_bytes + headroom)
-        .min(memory / 2)
-        .max(memory / 4)
-        .max(1);
-    let bucket = (sorting / 8 / threads.max(1) as u64 / bytes).max(1);
-    let most = 1_u64 << (open_bytes / MIN_BLOCK as u64).max(1).ilog2();
-    let buckets = records.div_ceil(bucket).min(most);
-    let block = usize::try_from(open_bytes / buckets.max(1).next_power_of_two())
-        .unwrap_or(MAX_BLOCK)
-        .clamp(MIN_BLOCK, MAX_BLOCK);
-    (buckets, block, sorting)
+/// How a sorter keeps its records.
+struct Storage {
+    /// Buckets to divide them into, or somewhat more.
+    buckets: u64,
+    /// Bytes of a bucket's block, which is moved on when full.
+    block: usize,
+    /// Where blocks go, unless they stay in memory.
+    spill: Option<Spill>,
+    /// What decides the order in which buckets are sorted at once.
+    admission: Option<Admission>,
+}
+
+impl Storage {
+    fn in_memory(buckets: u64) -> Self {
+        Self {
+            buckets,
+            block: MAX_BLOCK,
+            spill: None,
+            admission: None,
+        }
+    }
+
+    /// In a temporary file under `directory`, to be sorted within about
+    /// `memory` bytes on `threads` threads: up to `records` records of `bytes`
+    /// each.
+    fn on_disk(
+        records: u64,
+        bytes: u64,
+        memory: u64,
+        threads: usize,
+        directory: &Path,
+    ) -> io::Result<Self> {
+        // Up to half the memory holds the buckets being sorted, minus room for
+        // the open bucket buffers, ordered output pipeline, and allocator
+        // headroom. One bucket should fit an eighth of sorting memory per
+        // thread even if it is several times the average.
+        let open_bytes = memory / 8;
+        let output_bytes = (5 * threads.max(1) * crate::OUTPUT_CHUNK) as u64;
+        let headroom = (memory / 10).clamp(64 << 20, 256 << 20);
+        let sorting = memory
+            .saturating_sub(open_bytes + output_bytes + headroom)
+            .min(memory / 2)
+            .max(memory / 4)
+            .max(1);
+        let bucket = (sorting / 8 / threads.max(1) as u64 / bytes).max(1);
+        let most = 1_u64 << (open_bytes / MIN_BLOCK as u64).max(1).ilog2();
+        let buckets = records.div_ceil(bucket).min(most);
+        let block = usize::try_from(open_bytes / buckets.max(1).next_power_of_two())
+            .unwrap_or(MAX_BLOCK)
+            .clamp(MIN_BLOCK, MAX_BLOCK);
+        Ok(Self {
+            buckets,
+            block,
+            spill: Some(Spill::create(directory)?),
+            admission: Some(Admission::new(sorting)),
+        })
+    }
+
+    /// Sort a bucket, with `sort`, when it is its turn and there is room for
+    /// `bytes` bytes.
+    fn admit(
+        &self,
+        bucket: usize,
+        bytes: u64,
+        sort: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let admission = self.admission.as_ref();
+        let _admitted = admission.map(|admission| admission.enter(bucket, bytes)).transpose()?;
+        let result = sort();
+        // A thread that stops here never takes its later buckets; the threads
+        // waiting for their turn after those must stop as well.
+        if let (Err(_), Some(admission)) = (&result, admission) {
+            admission.fail();
+        }
+        result
+    }
 }
 
 /// The bytes of `words`, as they are kept in the temporary file.
@@ -146,10 +198,7 @@ pub(crate) struct Sorter {
     buckets: Vec<Mutex<Bucket>>,
     /// Records at which a bucket's open ones are moved on.
     block: usize,
-    /// Where they go, unless they stay in memory.
-    spill: Option<Spill>,
-    /// What decides the order in which buckets are sorted at once.
-    admission: Option<Admission>,
+    storage: Storage,
     /// Buffers of buckets that have been written, to sort the next in.
     spare: Mutex<Vec<(Vec<u64>, Vec<u64>)>>,
 }
@@ -157,37 +206,12 @@ pub(crate) struct Sorter {
 impl Sorter {
     /// A sorter that keeps `records` records of `key_bits` bits in memory.
     pub(crate) fn in_memory(key_bits: u32, records: u64) -> Self {
-        Self::new(
-            key_bits,
-            records.div_ceil(BUCKET_RECORDS),
-            MAX_BLOCK,
-            None,
-            None,
-        )
-    }
-
-    /// A sorter that keeps its records in a temporary file under
-    /// `directory`, and sorts within about `memory` bytes on `threads`
-    /// threads. `records` is the most it will be given.
-    pub(crate) fn on_disk(
-        key_bits: u32,
-        records: u64,
-        memory: u64,
-        threads: usize,
-        directory: &Path,
-    ) -> io::Result<Self> {
-        let (buckets, block, sorting) = disk_plan(records, WORD as u64, memory, threads);
-        Ok(Self::new(
-            key_bits,
-            buckets,
-            block,
-            Some(Spill::create(directory)?),
-            Some(Admission::new(sorting)),
-        ))
+        Self::new(key_bits, Storage::in_memory(records.div_ceil(BUCKET_RECORDS)))
     }
 
     /// A sorter of up to `records` records in `memory`, if they fit, and
-    /// otherwise with a temporary file under `directory`.
+    /// otherwise with a temporary file under `directory`, that sorts them on
+    /// `threads` threads.
     pub(crate) fn within(
         key_bits: u32,
         records: u64,
@@ -195,26 +219,20 @@ impl Sorter {
         threads: usize,
         directory: &Path,
     ) -> io::Result<Self> {
-        match fits(records, WORD as u64, memory) {
-            true => Ok(Self::in_memory(key_bits, records)),
-            false => Self::on_disk(key_bits, records, memory, threads, directory),
+        if fits(records, WORD as u64, memory) {
+            return Ok(Self::in_memory(key_bits, records));
         }
+        let storage = Storage::on_disk(records, WORD as u64, memory, threads, directory)?;
+        Ok(Self::new(key_bits, storage))
     }
 
-    /// A sorter with at least `buckets` buckets, if the key has the bits,
-    /// that moves a bucket's records on every `block` bytes.
-    fn new(
-        key_bits: u32,
-        buckets: u64,
-        block: usize,
-        spill: Option<Spill>,
-        admission: Option<Admission>,
-    ) -> Self {
+    fn new(key_bits: u32, storage: Storage) -> Self {
         // The bits that choose a bucket are what a record has for its count
         // beyond the unused bits of a key: enough of them, but not the
         // whole key.
         let fewest = (COUNT_BITS + key_bits).saturating_sub(64);
-        let bits = buckets
+        let bits = storage
+            .buckets
             .max(1)
             .next_power_of_two()
             .trailing_zeros()
@@ -225,9 +243,8 @@ impl Sorter {
             low_bits,
             count_bits: 64 - low_bits,
             buckets: (0..1_usize << bits).map(|_| Mutex::default()).collect(),
-            block: block / WORD,
-            spill,
-            admission,
+            block: storage.block / WORD,
+            storage,
             spare: Mutex::default(),
         }
     }
@@ -242,23 +259,35 @@ impl Sorter {
         self.buckets.len()
     }
 
-    /// Add a record to `batch`, handing the batch on when it is full.
+    pub(crate) fn is_in_memory(&self) -> bool {
+        self.storage.spill.is_none()
+    }
+
+    /// Add records of keys and counts to `batch`, handing the batch on when it
+    /// is full.
     #[inline(always)]
-    pub(crate) fn push(&self, batch: &mut Batch, key: u64, count: u64) -> io::Result<()> {
-        let bucket = (key >> self.low_bits) as u32;
-        let low = key & (u64::MAX >> self.count_bits);
-        let field = if count < self.marker() {
-            count
-        } else {
-            batch.large.push((bucket, [low, count]));
-            self.marker()
-        };
-        batch.buckets.push(bucket);
-        batch.words.push((low << self.count_bits) | field);
-        if batch.words.len() >= BATCH {
-            self.flush(batch)?;
-        }
-        Ok(())
+    pub(crate) fn push(
+        &self,
+        batch: &mut Batch,
+        entries: impl IntoIterator<Item = (u64, u64)>,
+    ) -> io::Result<()> {
+        let (low_bits, count_bits, marker) = (self.low_bits, self.count_bits, self.marker());
+        entries.into_iter().try_for_each(|(key, count)| {
+            let bucket = (key >> low_bits) as u32;
+            let low = key & (u64::MAX >> count_bits);
+            let field = if count < marker {
+                count
+            } else {
+                batch.large.push((bucket, [low, count]));
+                marker
+            };
+            batch.buckets.push(bucket);
+            batch.words.push((low << count_bits) | field);
+            match batch.words.len() >= BATCH {
+                true => self.flush(batch),
+                false => Ok(()),
+            }
+        })
     }
 
     /// Hand the records of `batch` to their buckets, leaving it empty.
@@ -272,7 +301,9 @@ impl Sorter {
         } = batch;
         // Group the records by bucket, a counting sort, so that each bucket
         // is locked once for all of its records.
-        scatter_by_bucket(buckets, words, self.buckets.len(), grouped, starts);
+        grouped.resize(words.len(), 0);
+        let place = &mut grouped[..words.len()];
+        scatter(buckets, words.iter(), self.buckets.len(), starts, |at, &word| place[at] = word);
         buckets.clear();
         words.clear();
         for (bucket, bounds) in self.buckets.iter().zip(starts.windows(2)) {
@@ -283,35 +314,30 @@ impl Sorter {
             let mut bucket = bucket.lock().map_err(poisoned)?;
             let bucket = &mut *bucket;
             bucket.records += run.len() as u64;
-            match &self.spill {
+            match &self.storage.spill {
                 Some(spill) => {
-                    let spill_slice = |bucket: &mut Bucket, slice: &[u64]| -> io::Result<()> {
-                        // (A number of records fits 32 bits: split more.)
-                        for part in slice.chunks(1 << 27) {
-                            let offset = spill.append(bytes(part))?;
-                            bucket.written.push((offset, part.len() as u32));
-                        }
-                        Ok(())
+                    // (A number of records fits 32 bits: split more.)
+                    let spill_slice = |written: &mut Vec<(u64, u32)>, slice: &[u64]| {
+                        slice.chunks(1 << 27).try_for_each(|part| {
+                            written.push((spill.append(bytes(part))?, part.len() as u32));
+                            io::Result::Ok(())
+                        })
                     };
                     if bucket.open.len() + run.len() >= self.block {
+                        let together = !bucket.open.is_empty()
+                            && bucket.open.len() + run.len() <= bucket.open.capacity();
+                        if together {
+                            bucket.open.extend_from_slice(run);
+                        }
                         if !bucket.open.is_empty() {
-                            if bucket.open.len() + run.len() <= bucket.open.capacity() {
-                                bucket.open.extend_from_slice(run);
-                                let open = std::mem::take(&mut bucket.open);
-                                let result = spill_slice(bucket, &open);
-                                bucket.open = open;
-                                bucket.open.clear();
-                                result?;
-                                continue;
-                            }
-                            let open = std::mem::take(&mut bucket.open);
-                            let result = spill_slice(bucket, &open);
-                            bucket.open = open;
+                            spill_slice(&mut bucket.written, &bucket.open)?;
                             bucket.open.clear();
-                            result?;
+                        }
+                        if together {
+                            continue;
                         }
                         if run.len() >= self.block {
-                            spill_slice(bucket, run)?;
+                            spill_slice(&mut bucket.written, run)?;
                             continue;
                         }
                     }
@@ -351,7 +377,7 @@ impl Sorter {
         }
         for &(offset, length) in &bucket.written {
             let end = pos + length as usize;
-            let spill = self.spill.as_ref().expect("written blocks have a file");
+            let spill = self.storage.spill.as_ref().expect("written blocks have a file");
             spill.read(bytes_mut(&mut words[pos..end]), offset)?;
             pos = end;
         }
@@ -375,37 +401,16 @@ impl Sorter {
         threads: usize,
     ) -> io::Result<()> {
         let (mixer, layout) = (counts.mixer(), counts.layout());
-        let tables = counts.into_tables();
-        let workers_count = threads.clamp(1, tables.len());
-        let tables = Mutex::new(tables.into_iter().enumerate());
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..workers_count)
-                .map(|_| {
-                    scope.spawn(|| -> io::Result<()> {
-                        let mut batch = Batch::default();
-                        let mut tally = tallies.take();
-                        loop {
-                            let next = tables.lock().map_err(poisoned)?.next();
-                            let Some((partition, table)) = next else {
-                                break;
-                            };
-                            let base = (partition as u64) << layout.remainder_bits;
-                            for (remainder, count) in table.iter() {
-                                tally.add(count, 1);
-                                if filter.matches(count) {
-                                    self.push(&mut batch, mixer.unmix(base | remainder), count)?;
-                                }
-                            }
-                        }
-                        tallies.put(tally);
-                        self.flush(&mut batch)
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .try_for_each(|worker| worker.join().map_err(poisoned)?)
-        })
+        let add = |batch: &mut Batch, tally: &mut Tally, partition, table: CompactTable| {
+            let base = (partition as u64) << layout.remainder_bits;
+            let kept = table.iter().filter_map(|(remainder, count)| {
+                tally.add(count, 1);
+                let kept = filter.matches(count);
+                kept.then(|| (mixer.unmix(base | remainder), count))
+            });
+            self.push(batch, kept)
+        };
+        take_apart(counts.into_tables(), threads, tallies, add, |batch| self.flush(batch))
     }
 
     /// Sort the buckets on up to `threads` threads and write each, in key
@@ -417,14 +422,9 @@ impl Sorter {
         encode: impl Fn(Sorted<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         write_ordered(threads, self.buckets(), writer, |bucket, output| {
-            let result = (|| {
-                // A bucket is sorted from one buffer into another.
-                let records = self.buckets[bucket].lock().map_err(poisoned)?.records;
-                let bytes = 2 * records * WORD as u64;
-                let _admitted = match &self.admission {
-                    Some(admission) => Some(admission.enter(bucket, bytes)?),
-                    None => None,
-                };
+            // A bucket is sorted from one buffer into another.
+            let records = self.buckets[bucket].lock().map_err(poisoned)?.records;
+            self.storage.admit(bucket, 2 * records * WORD as u64, || {
                 let taken = std::mem::take(&mut *self.buckets[bucket].lock().map_err(poisoned)?);
                 let len = taken.records as usize;
                 let sort = |words: &mut [u64], scratch: &mut [u64]| {
@@ -438,10 +438,10 @@ impl Sorter {
                     };
                     encode(entries, output)
                 };
-                if self.spill.is_some() {
+                if self.storage.spill.is_some() {
                     // Back disk-sort buffers with `Buckets` so large buckets
-                    // are unmapped as soon as they finish, before `_admitted`
-                    // releases their budget.
+                    // are unmapped as soon as they finish, before
+                    // their budget is released.
                     let mut words = Buckets::<u64>::zeroed(len)?;
                     let mut scratch = if len >= RADIX_VALUES {
                         Buckets::<u64>::zeroed(len)?
@@ -464,13 +464,7 @@ impl Sorter {
                     self.spare.lock().map_err(poisoned)?.push((words, scratch));
                     result
                 }
-            })();
-            // A thread that stops here never takes its later buckets; the
-            // threads waiting for their turn after those must stop as well.
-            if let (Err(_), Some(admission)) = (&result, &self.admission) {
-                admission.fail();
-            }
-            result
+            })
         })
     }
 }
@@ -618,14 +612,15 @@ impl Drop for Admitted<'_> {
     }
 }
 
-/// Group `items` by `buckets` into `grouped`, leaving bucket `b` at
-/// `grouped[starts[b]..starts[b + 1]]`.
-fn scatter_by_bucket<T: Copy>(
+/// Group `items` by `buckets`: `place` is given where each goes. Those of
+/// bucket `b` go to `starts[b]..starts[b + 1]`.
+#[inline(always)]
+fn scatter<T>(
     buckets: &[u32],
-    items: &[T],
+    items: impl Iterator<Item = T>,
     num_buckets: usize,
-    grouped: &mut Vec<T>,
     starts: &mut Vec<usize>,
+    mut place: impl FnMut(usize, T),
 ) {
     starts.clear();
     starts.resize(num_buckets + 1, 0);
@@ -636,126 +631,70 @@ fn scatter_by_bucket<T: Copy>(
     for next in starts.iter_mut() {
         start += std::mem::replace(next, start);
     }
-    grouped.clear();
-    // Every place is written below; the first item only fills them until then.
-    if let Some(&first) = items.first() {
-        grouped.resize(items.len(), first);
-    }
-    for (&bucket, &item) in buckets.iter().zip(items) {
+    for (&bucket, item) in buckets.iter().zip(items) {
         // Entry `bucket + 1` holds the bucket's start until its items are
         // placed, and its end (the next bucket's start) after.
         let next = &mut starts[bucket as usize + 1];
-        grouped[*next] = item;
+        place(*next, item);
         *next += 1;
     }
 }
 
-/// Parallel bucketed sort for wide packed keys (33 <= k <= 128).
-///
-/// Tables are freed as their entries are scattered into leading-bit buckets,
-/// then each bucket is sorted and encoded in parallel. Each of `unseen`, the
-/// words of a k-mer and a zero, is a row among them.
-fn write_sorted_wide<H: HighKey>(
+/// Give `add` every table, with its number, on up to `threads` threads, each
+/// with a batch of its own that `flush` is given at the end. A table is let go
+/// of once it has been added.
+fn take_apart<T: Send, B: Default>(
+    tables: Vec<T>,
+    threads: usize,
+    tallies: &Tallies,
+    add: impl Fn(&mut B, &mut Tally, usize, T) -> io::Result<()> + Sync,
+    flush: impl Fn(&mut B) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    let workers = threads.clamp(1, tables.len());
+    let tables = Mutex::new(tables.into_iter().enumerate());
+    let work = || {
+        let mut batch = B::default();
+        tallies.with(|tally| {
+            loop {
+                let next = tables.lock().map_err(poisoned)?.next();
+                let Some((partition, table)) = next else {
+                    return flush(&mut batch);
+                };
+                add(&mut batch, tally, partition, table)?;
+            }
+        })
+    };
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+        let mut workers = workers.into_iter();
+        workers.try_for_each(|worker| worker.join().map_err(poisoned)?)
+    })
+}
+
+/// Hand every entry of `counts`, of k-mers of 33 to 256 bases, to `sorter`, as
+/// [`Sorter::consume`] does for shorter ones.
+fn consume_wide<H: HighKey>(
+    sorter: &LongSorter,
     counts: PackedCountsWide<H>,
-    k: usize,
     filter: CountFilter,
-    unseen: &[u64],
     tallies: &Tallies,
     threads: usize,
-    writer: &mut dyn Write,
 ) -> io::Result<()> {
-    let words = k.div_ceil(32);
-    let total = (counts.len() + unseen.len() / (words + 1)) as u64;
-    if total == 0 {
-        return Ok(());
-    }
-    let bucket_bits = total
-        .div_ceil(BUCKET_RECORDS)
-        .max(1)
-        .next_power_of_two()
-        .trailing_zeros()
-        .clamp(8, MAX_BUCKET_BITS);
-    let num_buckets = 1_usize << bucket_bits;
-
-    let buckets: Vec<Mutex<Vec<(H, u64, u64)>>> =
-        (0..num_buckets).map(|_| Mutex::default()).collect();
     let layout = counts.layout();
-    let tables = counts.into_tables();
-    let workers_count = threads.clamp(1, tables.len());
-    let tables = Mutex::new(tables.into_iter().enumerate());
-    std::thread::scope(|scope| -> io::Result<()> {
-        let workers: Vec<_> = (0..workers_count)
-            .map(|_| {
-                scope.spawn(|| -> io::Result<()> {
-                    let (mut b_ids, mut items, mut grouped, mut starts) =
-                        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-                    let flush = |b_ids: &mut Vec<u32>,
-                                 items: &mut Vec<(H, u64, u64)>,
-                                 grouped: &mut Vec<(H, u64, u64)>,
-                                 starts: &mut Vec<usize>|
-                     -> io::Result<()> {
-                        if items.is_empty() {
-                            return Ok(());
-                        }
-                        scatter_by_bucket(b_ids, items, num_buckets, grouped, starts);
-                        b_ids.clear();
-                        items.clear();
-                        for (bucket, bounds) in buckets.iter().zip(starts.windows(2)) {
-                            let run = &grouped[bounds[0]..bounds[1]];
-                            if !run.is_empty() {
-                                bucket.lock().map_err(poisoned)?.extend_from_slice(run);
-                            }
-                        }
-                        Ok(())
-                    };
-                    let mut tally = tallies.take();
-                    loop {
-                        let next = tables.lock().map_err(poisoned)?.next();
-                        let Some((partition, table)) = next else {
-                            break;
-                        };
-                        let base = (partition as u64) << layout.l_rem_bits;
-                        for (l_rem, hi, count) in table.iter() {
-                            tally.add(count, 1);
-                            if !filter.matches(count) {
-                                continue;
-                            }
-                            let lo = table_wide::unmix_lo(hi, base | l_rem);
-                            b_ids.push(hi.top_bits(lo, k, bucket_bits) as u32);
-                            items.push((hi, lo, count));
-                            if items.len() >= BATCH {
-                                flush(&mut b_ids, &mut items, &mut grouped, &mut starts)?;
-                            }
-                        }
-                    }
-                    tallies.put(tally);
-                    flush(&mut b_ids, &mut items, &mut grouped, &mut starts)
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .try_for_each(|worker| worker.join().map_err(poisoned)?)
-    })?;
-    for record in unseen.chunks_exact(words + 1) {
-        // The words of the k-mer, the lowest first.
-        let mut lowest = [0; MAX_WIDE_K / 32];
-        for (word, &from) in lowest.iter_mut().zip(record[..words].iter().rev()) {
-            *word = from;
-        }
-        let (hi, lo) = H::of_words(&lowest);
-        let bucket = hi.top_bits(lo, k, bucket_bits);
-        buckets[bucket].lock().map_err(poisoned)?.push((hi, lo, 0));
-    }
-
-    write_ordered(threads, num_buckets, writer, |bucket_index, output| {
-        let mut bucket = std::mem::take(&mut *buckets[bucket_index].lock().map_err(poisoned)?);
-        bucket.sort_unstable_by(|a, b| a.0.cmp_key(a.1, b.0, b.1));
-        for (hi, lo, count) in bucket {
-            push_wide_row(hi, lo, k, count, output)?;
+    let add = |batch: &mut LongBatch, tally: &mut Tally, partition, table: CompactTableWide<H>| {
+        let base = (partition as u64) << layout.l_rem_bits;
+        for (l_rem, hi, count) in table.iter() {
+            tally.add(count, 1);
+            if filter.matches(count) {
+                sorter.push_with(batch, |words| {
+                    hi.push_words(table_wide::unmix_lo(hi, base | l_rem), words);
+                    words.push(count);
+                })?;
+            }
         }
         Ok(())
-    })
+    };
+    take_apart(counts.into_tables(), threads, tallies, add, |batch| sorter.flush(batch))
 }
 
 /// Write the entries of packed keys, sorted, as rows of text.
@@ -816,16 +755,22 @@ impl Counter {
                 let sorter = Sorter::in_memory(table::key_bits(k), records);
                 sorter.consume(counts, filter, &tallies, threads)?;
                 let mut batch = Batch::default();
-                for &key in unseen {
-                    sorter.push(&mut batch, mixer.unmix(key), 0)?;
-                }
+                sorter.push(&mut batch, unseen.iter().map(|&key| (mixer.unmix(key), 0)))?;
                 sorter.flush(&mut batch)?;
                 sorter.write(threads, writer, tsv_rows(k))?;
             }
             Counts::Wide(counts) => {
-                dispatch_wide!(counts, c => {
-                    write_sorted_wide(c, k, filter, unseen, &tallies, threads, writer)
-                })?;
+                let words = k.div_ceil(32);
+                let first_bits = (2 * k - 64 * (words - 1)) as u32;
+                let records = counts.len() + unseen.len() / (words + 1);
+                let sorter = LongSorter::in_memory(words + 1, first_bits, records as u64);
+                dispatch_wide!(counts, c => consume_wide(&sorter, c, filter, &tallies, threads))?;
+                let mut batch = LongBatch::default();
+                for record in unseen.chunks_exact(words + 1) {
+                    sorter.push(&mut batch, record)?;
+                }
+                sorter.flush(&mut batch)?;
+                sorter.write(threads, writer, |_, records, output| push_word_rows(records, k, output))?;
             }
             Counts::Bytes(counts) => {
                 let mut entries: Vec<(Vec<u8>, u64)> =
@@ -899,12 +844,16 @@ mod tests {
                     _ => (key, key % 200 + 1),
                 })
                 .collect();
+            let on_disk = |memory| {
+                let records = expected.len() as u64;
+                Sorter::new(key_bits, Storage::on_disk(records, 8, memory, 3, &directory).unwrap())
+            };
             let sorters = [
                 Sorter::in_memory(key_bits, expected.len() as u64),
                 // Many buckets and small blocks: nearly everything is written.
-                Sorter::on_disk(key_bits, expected.len() as u64, 1 << 20, 3, &directory).unwrap(),
+                on_disk(1 << 20),
                 // A limit so small that it allows the fewest buckets.
-                Sorter::on_disk(key_bits, expected.len() as u64, 4096, 3, &directory).unwrap(),
+                on_disk(4096),
             ];
             for (index, sorter) in sorters.iter().enumerate() {
                 // Fed in arbitrary order from several threads.
@@ -917,7 +866,7 @@ mod tests {
                         scope.spawn(move || {
                             let mut batch = Batch::default();
                             for (index, &(key, count)) in part.iter().enumerate() {
-                                sorter.push(&mut batch, key, count).unwrap();
+                                sorter.push(&mut batch, [(key, count)]).unwrap();
                                 // Batches of every size, not only full ones.
                                 if index % 5000 == 4999 {
                                     sorter.flush(&mut batch).unwrap();
@@ -984,7 +933,7 @@ mod tests {
                 ];
                 let mut batch = Batch::default();
                 for &(key, count) in expected.iter().rev() {
-                    sorter.push(&mut batch, key, count).unwrap();
+                    sorter.push(&mut batch, [(key, count)]).unwrap();
                 }
                 sorter.flush(&mut batch).unwrap();
                 if key_bits > 2 {
@@ -996,11 +945,12 @@ mod tests {
 
     #[test]
     fn a_failing_encoder_stops_the_others_waiting_for_their_turn() {
-        let sorter = Sorter::on_disk(40, 100_000, 1 << 20, 4, &std::env::temp_dir()).unwrap();
+        let storage = Storage::on_disk(100_000, 8, 1 << 20, 4, &std::env::temp_dir()).unwrap();
+        let sorter = Sorter::new(40, storage);
         assert!(sorter.buckets() >= 16);
         let mut batch = Batch::default();
         for key in 0..100_000_u64 {
-            sorter.push(&mut batch, key << 23, 1).unwrap();
+            sorter.push(&mut batch, [(key << 23, 1)]).unwrap();
         }
         sorter.flush(&mut batch).unwrap();
         // The third bucket fails; the thread that owns it never asks for its

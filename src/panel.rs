@@ -47,17 +47,15 @@ use crate::database::{Keys, Positioned, Summary, Tail};
 use crate::dump::{Dump, Records};
 use crate::parallel::{ParallelCounter, ParallelInput};
 use crate::query::{CountFilter, revcomp64};
+use crate::routes::{Routes, WideRoutes, on_threads};
 use crate::sink::{push_mixed_rows, push_word_rows, write_ordered};
 use crate::superkmer::{Cutter, Lookups, MAX_K, Minimizers, Scratches};
 use crate::table::{
-    Buckets, CompactTable, Layout, Load, MASK_BITS, PackedCounts, TableSlots, bucket_masks_8,
-    prefetch, prefetch_read,
+    Buckets, CompactTable, MASK_BITS, PackedCounts, bucket_masks_8, prefetch, prefetch_read,
 };
-use crate::table_wide::{
-    HighKey, LayoutWide, M3, PackedCountsWide, WideSlots, mix_folded, mix_lo, unmix_folded,
-};
+use crate::table_wide::{HighKey, M3, PackedCountsWide, mix_folded, unmix_folded};
 use crate::{
-    Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts, refused, invalid,
+    Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts, refused, wide_of, invalid,
 };
 
 /// K-mers that wait to be looked up before they are, all at once: enough for
@@ -91,10 +89,6 @@ const MAX_WORDS: usize = MAX_K.div_ceil(32);
 /// many m-mers further those start that have every m-mer between them.
 const HASHED: usize = 32;
 const HASHED_STEP: usize = HASHED - 16 + 1;
-/// K-mers of a table that wait to be added to those of the others, and long
-/// ones.
-const ROUTED: usize = 256;
-const ROUTED_WIDE: usize = 64;
 /// Parts that the k-mers are added to tables in at the end, each let go of
 /// once it has been.
 const ROUTED_PARTS: usize = 16;
@@ -145,9 +139,12 @@ fn long_hash(of_bases: &Minimizers, kmer: &[u64], k: usize) -> u32 {
     }
 }
 
+/// How often the counts of slots, which hold 16 bits, have wrapped around.
+type Wrapped = HashMap<u32, u64, foldhash::fast::RandomState>;
+
 /// How many times the k-mer of a slot was seen.
 #[inline(always)]
-fn seen(counts: &[AtomicU16], wrapped: &HashMap<u32, u64>, at: usize) -> u64 {
+fn seen(counts: &[AtomicU16], wrapped: &Wrapped, at: usize) -> u64 {
     let count = u64::from(counts[at].load(Ordering::Relaxed));
     count + (wrapped.get(&(at as u32)).copied().unwrap_or(0) << 16)
 }
@@ -188,7 +185,7 @@ pub(crate) struct Panel {
     /// of the tables, has been seen, modulo 2^16.
     counts: Buckets<AtomicU16>,
     /// How many times a count has reached 2^16.
-    wrapped: Mutex<HashMap<u32, u64>>,
+    wrapped: Mutex<Wrapped>,
 }
 
 /// A run of k-mers that wait to be looked up.
@@ -227,115 +224,6 @@ pub(crate) struct PanelBuffers {
     /// Which counts to add to: those of the k-mers that were found, each as
     /// many times as it was.
     found: Vec<u32>,
-}
-
-/// What `make` makes of each of `items`, given its index too, in their order,
-/// on up to `threads` threads.
-fn on_threads<I: Send, T: Send>(
-    threads: usize,
-    items: Vec<I>,
-    make: impl Fn(usize, I) -> T + Sync,
-) -> Vec<T> {
-    let each = items.len().div_ceil(threads.max(1)).max(1);
-    let mut items = items.into_iter().enumerate();
-    let mut shares = Vec::new();
-    loop {
-        let share: Vec<(usize, I)> = items.by_ref().take(each).collect();
-        if share.is_empty() {
-            break;
-        }
-        shares.push(share);
-    }
-    let make = &make;
-    let work = move |share: Vec<(usize, I)>| -> Vec<T> {
-        share.into_iter().map(|(index, item)| make(index, item)).collect()
-    };
-    if shares.len() <= 1 {
-        return shares.into_iter().flat_map(work).collect();
-    }
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = shares
-            .into_iter()
-            .map(|share| scope.spawn(move || work(share)))
-            .collect();
-        let made = workers.into_iter().flat_map(|worker| match worker.join() {
-            Ok(made) => made,
-            Err(panic) => std::panic::resume_unwind(panic),
-        });
-        made.collect()
-    })
-}
-
-/// The slots of the tables of a [`PackedCounts`], to which threads add keys
-/// some at a time.
-struct Routes {
-    layout: Layout,
-    slots: Vec<Mutex<TableSlots>>,
-}
-
-/// The keys of one thread that have not been added to those of a [`Routes`].
-struct Routed<'a> {
-    routes: &'a Routes,
-    keys: Vec<Vec<u64>>,
-    counts: Vec<Vec<u64>>,
-}
-
-impl Routes {
-    fn new(layout: Layout, partitions: usize) -> Self {
-        Self {
-            layout,
-            slots: (0..partitions).map(|_| Mutex::default()).collect(),
-        }
-    }
-
-    fn routed(&self) -> Routed<'_> {
-        Routed {
-            routes: self,
-            keys: self.slots.iter().map(|_| Vec::new()).collect(),
-            counts: self.slots.iter().map(|_| Vec::new()).collect(),
-        }
-    }
-
-    /// Add keys of table `index`, of which at least the remainders are given.
-    fn extend(&self, index: usize, keys: &[u64], counts: &[u64]) -> Result<(), Error> {
-        let mut slots = self.slots[index].lock().map_err(|_| Error::WorkerFailed)?;
-        slots.extend(self.layout, keys, counts)
-    }
-
-    /// The tables of the keys, made on `threads` threads.
-    fn build(self, threads: usize) -> Result<Vec<CompactTable>, Error> {
-        let (layout, partitions) = (self.layout, self.slots.len());
-        let tables = on_threads(threads, self.slots, |index, slots| {
-            let slots = slots.into_inner().map_err(|_| Error::WorkerFailed)?;
-            slots.build(layout, index, partitions)
-        });
-        tables.into_iter().collect()
-    }
-}
-
-impl Routed<'_> {
-    /// Add a key as the tables have it, mixed.
-    #[inline(always)]
-    fn push(&mut self, mixed: u64, count: u64) -> Result<(), Error> {
-        let index = (mixed >> self.routes.layout.remainder_bits) as usize;
-        self.keys[index].push(mixed);
-        self.counts[index].push(count);
-        if self.keys[index].len() >= ROUTED {
-            self.flush(index)?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self, index: usize) -> Result<(), Error> {
-        self.routes.extend(index, &self.keys[index], &self.counts[index])?;
-        self.keys[index].clear();
-        self.counts[index].clear();
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<(), Error> {
-        (0..self.keys.len()).try_for_each(|index| self.flush(index))
-    }
 }
 
 impl Panel {
@@ -1118,47 +1006,25 @@ impl Panel {
     ) -> Result<(WideCounts, Vec<u64>), Error> {
         self.minimizers = Buckets::new();
         self.ends = Buckets::new();
-        macro_rules! tables {
-            ($width:ident) => {{
-                let (counts, missed) = self.route_wide(threads, unseen)?;
-                (WideCounts::$width(counts), missed)
-            }};
-        }
-        Ok(match self.k {
-            33..=40 => tables!(W80),
-            41..=48 => tables!(W96),
-            49..=64 => tables!(W128),
-            65..=96 => tables!(W192),
-            97..=128 => tables!(W256),
-            129..=160 => tables!(W320),
-            161..=192 => tables!(W384),
-            193..=224 => tables!(W448),
-            225..=MAX_K => tables!(W512),
-            k => unreachable!("wide tables hold k from 33 to {MAX_K}, not {k}"),
-        })
+        let mut missed = Vec::new();
+        let counts = wide_of!(self.k, self.route_wide(threads, unseen, &mut missed)?);
+        Ok((counts, missed))
     }
 
-    /// The wide tables, of high parts `H`, of the k-mers that were seen, and
-    /// those that were not if they are wanted.
+    /// The wide tables, of high parts `H`, of the k-mers that were seen.
+    /// Those that were not are added to `missed` if they are wanted.
     fn route_wide<H: HighKey>(
         &mut self,
         threads: usize,
         unseen: bool,
-    ) -> Result<(PackedCountsWide<H>, Vec<u64>), Error> {
-        let layout = LayoutWide::new(PACKED_PARTITION_BITS);
-        let partitions = 1_usize << PACKED_PARTITION_BITS;
-        let slots: Vec<Mutex<WideSlots<H>>> = (0..partitions).map(|_| Mutex::default()).collect();
-        let add = |table: usize, staged: &mut Vec<(u64, H, u64)>| -> Result<(), Error> {
-            let mut slots = slots[table].lock().map_err(|_| Error::WorkerFailed)?;
-            slots.extend(layout, staged)?;
-            staged.clear();
-            Ok(())
-        };
+        missed: &mut Vec<u64>,
+    ) -> Result<PackedCountsWide<H>, Error> {
+        let routes = WideRoutes::new();
         let wrapped = self.wrapped.get_mut().map_err(|_| Error::WorkerFailed)?;
         let wrapped = std::mem::take(wrapped);
         let high = self.high;
-        let missed = self.drain(threads, |panel, share| {
-            let mut staged: Vec<Vec<(u64, H, u64)>> = vec![Vec::new(); partitions];
+        *missed = self.drain(threads, |panel, share| {
+            let mut routed = routes.routed();
             let mut missed = Vec::new();
             for at in share {
                 let count = seen(&panel.counts, &wrapped, at);
@@ -1178,24 +1044,12 @@ impl Panel {
                     missed.push(0);
                     continue;
                 }
-                let (hi, lo) = H::of_words(&words);
-                let mixed = mix_lo(hi, lo);
-                let table = (mixed >> layout.l_rem_bits) as usize;
-                staged[table].push((mixed & layout.l_rem_mask(), hi, count));
-                if staged[table].len() >= ROUTED_WIDE {
-                    add(table, &mut staged[table])?;
-                }
+                routed.push(&words, count)?;
             }
-            let rest = staged.iter_mut().enumerate().filter(|(_, staged)| !staged.is_empty());
-            rest.into_iter().try_for_each(|(table, staged)| add(table, staged))?;
+            routed.finish();
             Ok(missed)
         })?;
-        let tables = on_threads(threads, slots, |index, slots| {
-            let slots = slots.into_inner().map_err(|_| Error::WorkerFailed)?;
-            slots.build(layout, Load::Dense, index, partitions)
-        });
-        let tables: Result<Vec<_>, Error> = tables.into_iter().collect();
-        Ok((PackedCountsWide::from_tables(layout, tables?), missed))
+        routes.build(threads)
     }
 }
 

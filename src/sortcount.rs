@@ -22,15 +22,16 @@ mod long;
 
 use std::io;
 
-pub(crate) use long::{LongUpdates, Shape};
+pub(crate) use long::Shape;
 
 use crate::histogram::Tally;
-use crate::superkmer::{MAX_RUN, record_bytes};
+use crate::sink::{Output, push_mixed_rows};
+use crate::superkmer::{MAX_K, MAX_RUN, record_bytes};
 use crate::table::{Buckets, Mixer, key_bits};
-use crate::{CountFilter, Error};
+use crate::{CountFilter, Error, invalid};
 
 /// Bytes after the last record of a block that must be readable: a record's
-/// bases are read as three words whatever its length.
+/// bases are read as whole words whatever its length.
 pub(crate) const RECORD_SLACK: usize = 32;
 
 /// Updates per group, on average.
@@ -60,36 +61,24 @@ const MIN_PART: usize = if cfg!(test) { 8 } else { 256 };
 /// The low bit of every two-bit base.
 const ODD_BITS: u64 = 0x5555_5555_5555_5555;
 
-/// The bases of a record, the first in the top bits of the first word.
-type Words = [u64; 3];
-
-/// For every number of bases, the bits they occupy in a record's words.
-static BASES: [Words; MAX_RUN + 32] = {
-    let mut masks = [[0; 3]; MAX_RUN + 32];
-    let mut bases = 0;
-    while bases < MAX_RUN + 32 {
-        let mut bits = 2 * bases;
-        let mut word = 0;
-        while word < 3 {
-            let kept = if bits > 64 { 64 } else { bits };
-            masks[bases][word] = if kept == 0 { 0 } else { u64::MAX << (64 - kept) };
-            bits -= kept;
-            word += 1;
-        }
-        bases += 1;
-    }
-    masks
-};
-
-/// Visit the records of `block`: the number of k-mers and the bases of each,
-/// the latter followed by arbitrary bits. The block's bytes end
-/// [`RECORD_SLACK`] before the end of the slice.
+/// Complement every base of a word and reverse their order.
 #[inline(always)]
-fn for_each_record(
+fn reverse_bases(word: u64) -> u64 {
+    let reversed = (!word).reverse_bits();
+    ((reversed >> 1) & ODD_BITS) | ((reversed & ODD_BITS) << 1)
+}
+
+/// Visit the records of `block` of k-mers of `k` bases: the number of k-mers
+/// of each and the first `R` words of its bases, of which the bits past them
+/// are arbitrary. The block's bytes end [`RECORD_SLACK`] before the end of the
+/// slice.
+#[inline(always)]
+fn for_each_record<const R: usize>(
     block: &[u8],
     k: usize,
-    mut visit: impl FnMut(usize, Words) -> Result<(), Error>,
+    mut visit: impl FnMut(usize, &[u64; R]) -> Result<(), Error>,
 ) -> io::Result<()> {
+    debug_assert!(R >= (MAX_RUN + k - 1).div_ceil(32));
     let end = block.len() - RECORD_SLACK;
     let mut at = 0;
     while at < end {
@@ -97,261 +86,183 @@ fn for_each_record(
         let kmers = usize::from(unsafe { *block.get_unchecked(at) } & (MAX_RUN - 1) as u8) + 1;
         let next = at + record_bytes(kmers, k);
         if next > end {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated record in the temporary bin file",
-            ));
+            return Err(invalid("truncated record in the temporary bin file"));
         }
-        // SAFETY: a record starts before `end`, and 25 bytes from there are
-        // within the slack.
-        let word = |index: usize| unsafe {
+        // SAFETY: a record starts before `end`. Its bases take at least
+        // `8 (R - 3) + 1` bytes, as `R` words hold the longest record of k
+        // bases, so the words end within the slack after it.
+        let words = std::array::from_fn(|index| unsafe {
             let bases = block.as_ptr().add(at + 1 + 8 * index);
             u64::from_be(bases.cast::<u64>().read_unaligned())
-        };
-        visit(kmers, [word(0), word(1), word(2)])?;
+        });
+        visit(kmers, &words)?;
         at = next;
     }
     Ok(())
 }
 
-/// Where a group's updates are in the arena: the next is stored at `next`.
-#[derive(Clone, Copy, Default)]
-struct Group {
-    next: usize,
-    end: usize,
+/// How the k-mers of records are made keys that updates are sorted by:
+/// [`Mixed`] for k <= 32, and [`Shape`] for longer k.
+pub(crate) trait Keys: Copy + Send + Sync {
+    type Update: Update;
+    type Kmer: AsRef<[u64]>;
+
+    fn new(k: usize) -> Self;
+    fn k(&self) -> usize;
+    /// Bits of an update that a key leaves for its weight, before those of
+    /// its group are taken off.
+    fn free(&self) -> u32;
+    /// The k-mer of a key, as a number of two bits a base in as many words as
+    /// that takes, the most significant first.
+    fn kmer(&self, key: &Self::Update) -> Self::Kmer;
+    /// The values that keys have in a database, perhaps put in `values`, and
+    /// what they have there beside them added to `extra`.
+    fn columns<'a>(
+        &self,
+        keys: &'a [Self::Update],
+        values: &'a mut Vec<u64>,
+        extra: &mut Vec<u8>,
+    ) -> &'a [u64];
+    /// Append the rows of keys and their counts.
+    fn push_rows(
+        &self,
+        keys: &[Self::Update],
+        counts: &[u64],
+        output: &mut Output<'_>,
+    ) -> io::Result<()>;
+    /// Add `copies` occurrences of each of the `kmers` k-mers of a record. If
+    /// `RARE`, only those of the pass, and more copies than a weight holds.
+    fn expand<const R: usize, const CANONICAL: bool, const RARE: bool>(
+        updates: &mut Updates<Self, R>,
+        words: &[u64; R],
+        kmers: usize,
+        copies: u64,
+    ) -> Result<(), Error>;
 }
 
-/// The k-mers of one bin as updates, which are counted by sorting them.
-pub(crate) struct Updates {
+/// A key without the bits that choose its group, at the top, and a weight in
+/// the lowest `weight_bits`: a word for k <= 32, and several for longer k.
+pub(crate) trait Update: Copy + Ord + Send {
+    const ZERO: Self;
+
+    /// The word of an update that sorts first, or of a key its value.
+    fn first(&self) -> u64;
+    /// The word of an update that ends in its weight.
+    fn last(&self) -> u64;
+    /// An update that differs in its first word.
+    fn flipped(self) -> Self;
+    fn same_key(&self, other: &Self, weight_bits: u32) -> bool;
+    /// Bits of a key's value below those that choose its group.
+    fn low_bits(group_bits: u32, weight_bits: u32) -> u32;
+    /// Sort `updates` into `sorted`, as long.
+    fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>);
+    /// What to keep of an update until [`Update::restore`]: for a key that is
+    /// one word, already the key.
+    fn kept(self, group: u64, weight_bits: u32) -> Self;
+    /// Make keys of what was kept of updates of `group`.
+    fn restore(kept: &mut [Self], group: u64, group_bits: u32, weight_bits: u32);
+}
+
+impl Update for u64 {
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn first(&self) -> u64 {
+        *self
+    }
+
+    #[inline(always)]
+    fn last(&self) -> u64 {
+        *self
+    }
+
+    fn flipped(self) -> Self {
+        !self
+    }
+
+    #[inline(always)]
+    fn same_key(&self, other: &Self, weight_bits: u32) -> bool {
+        (self ^ other) >> weight_bits == 0
+    }
+
+    #[inline(always)]
+    fn low_bits(_: u32, weight_bits: u32) -> u32 {
+        64 - weight_bits
+    }
+
+    fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>) {
+        sort_updates(updates, sorted, buckets);
+    }
+
+    #[inline(always)]
+    fn kept(self, group: u64, weight_bits: u32) -> Self {
+        (group << (64 - weight_bits)) | (self >> weight_bits)
+    }
+
+    #[inline(always)]
+    fn restore(_: &mut [Self], _: u64, _: u32, _: u32) {}
+}
+
+/// The keys of k-mers of at most 32 bases: a k-mer's bits, mixed.
+#[derive(Clone, Copy)]
+pub(crate) struct Mixed {
     k: usize,
-    canonical: bool,
     mixer: Mixer,
-    /// Updates by group: the key bits below the group index, then the
-    /// weight. Group `g` starts at `g * room` and has room for that many;
-    /// any more go to `overflow[g]`. The arena is mapped, so its memory
-    /// returns to the OS as soon as it is dropped.
-    arena: Buckets<u64>,
-    room: usize,
-    groups: Vec<Group>,
-    overflow: Vec<Vec<u64>>,
-    overflowed: bool,
-    /// Key bits below the group index, and the bits left for the weight.
-    low_bits: u32,
-    weight_bits: u32,
-    /// Mixed keys with the part of their weight that did not fit an update.
-    heavy: Vec<(u64, u64)>,
-    /// Which keys to count: those that are `pass` modulo `passes`.
-    passes: u64,
-    pass: u64,
-    /// Updates added since the arena was sized.
-    added: u64,
-    scratch: GroupScratch,
 }
 
-/// Arrays for counting one group.
-#[derive(Default)]
-struct GroupScratch {
-    /// Its updates where they are not already together, and once sorted.
-    joined: Vec<u64>,
-    sorted: Vec<u64>,
-    buckets: Vec<u32>,
-    /// Its distinct keys, and their counts.
-    keys: Vec<u64>,
-    counts: Vec<u64>,
-}
+impl Keys for Mixed {
+    type Update = u64;
+    type Kmer = [u64; 1];
 
-impl BinCounter for Updates {
-    type Record = Entry;
-
-    fn new(k: usize, canonical: bool) -> Self {
-        Self {
-            k,
-            canonical,
-            mixer: Mixer::new(key_bits(k), crate::table::SEED),
-            arena: Buckets::new(),
-            room: 0,
-            groups: Vec::new(),
-            overflow: Vec::new(),
-            overflowed: false,
-            low_bits: 0,
-            weight_bits: 0,
-            heavy: Vec::new(),
-            passes: 1,
-            pass: 0,
-            added: 0,
-            scratch: GroupScratch::default(),
-        }
-    }
-
-    /// Bytes to reserve for a bin of `updates` updates at most.
-    fn needed(updates: u64) -> u64 {
-        // The updates with room to spare, and the arrays for one group.
-        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
-        updates.saturating_mul(9) + group * 40 + (64 << 10)
-    }
-
-    /// Make room for about `updates` updates, spread evenly over as many
-    /// groups as keep each in the cache. Drops any updates held.
-    fn reserve(&mut self, updates: u64) -> Result<(), Error> {
-        let bits = key_bits(self.k);
-        let updates = usize::try_from(updates).map_err(|_| Error::ReserveFailed)?;
-        let groups = (updates / GROUP_UPDATES)
-            .next_power_of_two()
-            .clamp(MIN_GROUPS, MAX_GROUPS);
-        // Every key keeps at least one bit below its group, and the weight
-        // at least one bit.
-        let group_bits = groups.trailing_zeros().min(bits - 1);
-        self.low_bits = bits - group_bits;
-        self.weight_bits = 64 - self.low_bits;
-        let groups = 1 << group_bits;
-        self.room = updates / groups * 9 / 8 + 64;
-        if self.arena.len() < self.room * groups {
-            self.arena = Buckets::new();
-            self.arena = Buckets::zeroed(self.room * groups)?;
-        }
-        self.groups.resize(groups, Group::default());
-        self.overflow.resize_with(groups, Vec::new);
-        self.clear();
-        Ok(())
-    }
-
-    /// Count only the keys that are `pass` modulo `passes`.
-    fn set_pass(&mut self, pass: u64, passes: u64) {
-        (self.pass, self.passes) = (pass, passes);
-    }
-
-    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
-    /// once.
-    #[inline]
-    fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        for_each_record(block, self.k, |kmers, words| self.add(words, kmers, 1))
-    }
-
-    /// Updates added since the last [`Updates::reserve`].
-    fn added(&self) -> u64 {
-        self.added
-    }
-
-    /// Bytes allocated for updates and scratch.
-    fn bytes(&self) -> u64 {
-        let scratch = &self.scratch;
-        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
-        let words = self.arena.len()
-            + overflow
-            + scratch.joined.capacity()
-            + scratch.sorted.capacity()
-            + scratch.keys.capacity()
-            + scratch.counts.capacity();
-        (8 * words + 4 * scratch.buckets.capacity()) as u64
-    }
-
-    /// Drop all updates.
-    fn clear(&mut self) {
-        for (index, group) in self.groups.iter_mut().enumerate() {
-            *group = Group {
-                next: index * self.room,
-                end: (index + 1) * self.room,
-            };
-        }
-        if std::mem::take(&mut self.overflowed) {
-            for overflow in &mut self.overflow {
-                // Overflow is rare; do not keep its memory.
-                *overflow = Vec::new();
-            }
-        }
-        self.heavy = Vec::new();
-        self.added = 0;
-    }
-
-    #[inline]
-    fn merge_block(&mut self, merger: &mut Merger<Entry>, block: &[u8]) -> io::Result<()> {
-        let k = self.k;
-        for_each_record(block, k, |kmers, words| {
-            let mask = &BASES[kmers + k - 1];
-            let entry = Entry {
-                words: [words[0] & mask[0], words[1] & mask[1], words[2] & mask[2]],
-                copies: COPY | (kmers - 1) as u64,
-            };
-            merger.add(entry, |entry| self.add_merged(entry))
-        })
-    }
-
-    fn finish_merging(&mut self, merger: &mut Merger<Entry>) -> Result<(), Error> {
-        merger.finish(|entry| self.add_merged(entry))
-    }
-}
-
-impl Updates {
-    pub(crate) fn mixer(&self) -> Mixer {
-        self.mixer
-    }
-
-    /// Which keys are counted: the pass, and how many there are.
-    pub(crate) fn pass(&self) -> (u64, u64) {
-        (self.pass, self.passes)
-    }
-
-    /// The bits of keys that those drained one time may differ in, and those
-    /// drained at other times do not.
-    pub(crate) fn group_bits(&self) -> u32 {
-        self.low_bits
-    }
-
-    /// Add the `kmers` k-mers of a record, with `copies` occurrences each.
-    #[inline(always)]
-    fn add(&mut self, words: Words, kmers: usize, copies: u64) -> Result<(), Error> {
-        if copies >> self.weight_bits != 0 || self.passes > 1 {
-            self.add_rare(words, kmers, copies)
-        } else if self.canonical {
-            self.expand::<true, false>(words, kmers, copies)
-        } else {
-            self.expand::<false, false>(words, kmers, copies)
-        }
-    }
-
-    /// Add the k-mers of a merged record.
-    #[inline(always)]
-    fn add_merged(&mut self, entry: &Entry) -> Result<(), Error> {
-        let kmers = (entry.copies & (COPY - 1)) as usize + 1;
-        self.add(entry.words, kmers, entry.copies >> 8)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn add_rare(&mut self, words: Words, kmers: usize, copies: u64) -> Result<(), Error> {
-        if self.canonical {
-            self.expand::<true, true>(words, kmers, copies)
-        } else {
-            self.expand::<false, true>(words, kmers, copies)
-        }
+    fn new(k: usize) -> Self {
+        let mixer = Mixer::new(key_bits(k), crate::table::SEED);
+        Self { k, mixer }
     }
 
     #[inline(always)]
-    fn expand<const CANONICAL: bool, const RARE: bool>(
-        &mut self,
-        words: Words,
+    fn k(&self) -> usize {
+        self.k
+    }
+
+    fn free(&self) -> u32 {
+        64 - key_bits(self.k)
+    }
+
+    #[inline(always)]
+    fn kmer(&self, key: &u64) -> [u64; 1] {
+        [self.mixer.unmix(*key)]
+    }
+
+    fn columns<'a>(&self, keys: &'a [u64], _: &'a mut Vec<u64>, _: &mut Vec<u8>) -> &'a [u64] {
+        keys
+    }
+
+    fn push_rows(&self, keys: &[u64], counts: &[u64], output: &mut Output<'_>) -> io::Result<()> {
+        push_mixed_rows(keys, counts, self.k, self.mixer, output)
+    }
+
+    #[inline(always)]
+    fn expand<const R: usize, const CANONICAL: bool, const RARE: bool>(
+        updates: &mut Updates<Self, R>,
+        words: &[u64; R],
         kmers: usize,
         copies: u64,
     ) -> Result<(), Error> {
-        let k = self.k;
+        let Self { k, mixer } = updates.keys;
         let mask = u64::MAX >> (64 - 2 * k);
         let high = 2 * (k - 1);
         let mut forward = words[0] >> (64 - 2 * k);
-        // Its reverse complement: complement every base, then reverse the
-        // order of the two-bit bases.
-        let flipped = (!forward).reverse_bits();
-        let mut reverse =
-            (((flipped >> 1) & ODD_BITS) | ((flipped & ODD_BITS) << 1)) >> (64 - 2 * k);
+        let mut reverse = reverse_bases(forward) >> (64 - 2 * k);
         // The bases after the first k-mer. The shift by up to 64 is done in
         // two steps.
         let after = |index: usize| {
             ((words[index] << (2 * k - 1)) << 1) | (words[index + 1] >> (64 - 2 * k))
         };
-        let (mixer, low_bits, weight_bits) = (self.mixer, self.low_bits, self.weight_bits);
+        let weight_bits = updates.weight_bits;
+        let low_bits = 64 - weight_bits;
         let heaviest = u64::MAX >> low_bits;
         let weight = copies.min(heaviest);
-        debug_assert!(kmers <= MAX_RUN && self.groups.len() >= 1 << (key_bits(k) - low_bits));
-        self.added += kmers as u64;
+        debug_assert!(kmers <= MAX_RUN && updates.groups.len() >= 1 << (key_bits(k) - low_bits));
         let mut left = kmers;
         let mut index = 0;
         loop {
@@ -368,29 +279,19 @@ impl Updates {
                 reverse = (reverse >> 2) | ((base ^ 3) << high);
                 let mixed = mixer.mix(key);
                 if RARE {
-                    if self.passes > 1 && mixed % self.passes != self.pass {
+                    if updates.passes > 1 && mixed % updates.passes != updates.pass {
                         continue;
                     }
                     if copies > heaviest {
-                        self.heavy.push((mixed, copies - heaviest));
+                        updates.heavy.push((mixed, copies - heaviest));
                     }
                 }
-                let index = (mixed >> low_bits) as usize;
                 // The group bits leave at the top.
                 let update = (mixed << weight_bits) | weight;
                 // SAFETY: a mixed key has `key_bits(k)` bits, which leaves
                 // `low_bits` fewer for the index: it is below the number of
-                // groups. A group's `next` is below its `end`, which is in
-                // the arena.
-                unsafe {
-                    let group = self.groups.get_unchecked_mut(index);
-                    if group.next != group.end {
-                        *self.arena.get_unchecked_mut(group.next) = update;
-                        group.next += 1;
-                        continue;
-                    }
-                }
-                self.overflow(index, update)?;
+                // groups.
+                unsafe { updates.push((mixed >> low_bits) as usize, update)? };
             }
             if left <= 32 {
                 return Ok(());
@@ -399,10 +300,240 @@ impl Updates {
             index += 1;
         }
     }
+}
+
+/// Where a group's updates are in the arena: the next is stored at `next`.
+#[derive(Clone, Copy, Default)]
+struct Group {
+    next: usize,
+    end: usize,
+}
+
+/// The k-mers of one bin as updates, which are counted by sorting them;
+/// records have up to `R` words of bases.
+pub(crate) struct Updates<K: Keys = Mixed, const R: usize = 3> {
+    keys: K,
+    canonical: bool,
+    /// Updates by group. Group `g` starts at `g * room` and has room for that
+    /// many; any more go to `overflow[g]`. The arena is mapped, so its memory
+    /// returns to the OS as soon as it is dropped.
+    arena: Buckets<K::Update>,
+    room: usize,
+    groups: Vec<Group>,
+    overflow: Vec<Vec<K::Update>>,
+    overflowed: bool,
+    /// Bits of a value that choose its group, and the low bits of an update
+    /// that hold its weight.
+    group_bits: u32,
+    weight_bits: u32,
+    /// Keys with the part of their weight that did not fit an update.
+    heavy: Vec<(K::Update, u64)>,
+    /// Which keys to count: those whose values are `pass` modulo `passes`.
+    passes: u64,
+    pass: u64,
+    /// Updates added since the arena was sized.
+    added: u64,
+    scratch: GroupScratch<K::Update>,
+}
+
+/// Arrays for counting one group.
+struct GroupScratch<U> {
+    /// Its updates where they are not already together, and once sorted.
+    joined: Vec<U>,
+    sorted: Vec<U>,
+    buckets: Vec<u32>,
+    /// Its distinct keys, and their counts.
+    keys: Vec<U>,
+    counts: Vec<u64>,
+}
+
+impl<K: Keys, const R: usize> Updates<K, R> {
+    pub(crate) fn new(k: usize, canonical: bool) -> Self {
+        Self {
+            keys: K::new(k),
+            canonical,
+            arena: Buckets::new(),
+            room: 0,
+            groups: Vec::new(),
+            overflow: Vec::new(),
+            overflowed: false,
+            group_bits: 0,
+            weight_bits: 0,
+            heavy: Vec::new(),
+            passes: 1,
+            pass: 0,
+            added: 0,
+            scratch: GroupScratch {
+                joined: Vec::new(),
+                sorted: Vec::new(),
+                buckets: Vec::new(),
+                keys: Vec::new(),
+                counts: Vec::new(),
+            },
+        }
+    }
+
+    /// Bytes to reserve for a bin of `updates` updates at most.
+    pub(crate) fn needed(updates: u64) -> u64 {
+        // The updates with room to spare, and the arrays for one group.
+        let group = (updates / MAX_GROUPS as u64).max(GROUP_UPDATES as u64 / 4);
+        let update = size_of::<K::Update>() as u64;
+        updates.saturating_mul(update / 8 * 9) + group * (4 * update + 8) + (64 << 10)
+    }
+
+    /// Make room for about `updates` updates, spread evenly over as many
+    /// groups as keep each in the cache. Drops any updates held.
+    pub(crate) fn reserve(&mut self, updates: u64) -> Result<(), Error> {
+        let updates = usize::try_from(updates).map_err(|_| Error::ReserveFailed)?;
+        let groups = (updates / GROUP_UPDATES)
+            .next_power_of_two()
+            .clamp(MIN_GROUPS, MAX_GROUPS);
+        // Every key keeps at least one bit below its group.
+        let key_bits = 8 * size_of::<K::Update>() as u32 - self.keys.free();
+        self.group_bits = groups.trailing_zeros().min(key_bits - 1);
+        self.weight_bits = (self.group_bits + self.keys.free()).min(63);
+        let groups = 1 << self.group_bits;
+        self.room = updates / groups * 9 / 8 + 64;
+        if self.arena.len() < self.room * groups {
+            self.arena = Buckets::new();
+            self.arena = Buckets::zeroed(self.room * groups)?;
+        }
+        self.groups.resize(groups, Group::default());
+        self.overflow.resize_with(groups, Vec::new);
+        self.clear();
+        Ok(())
+    }
+
+    pub(crate) fn keys(&self) -> K {
+        self.keys
+    }
+
+    /// Count only the keys whose values are `pass` modulo `passes`.
+    pub(crate) fn set_pass(&mut self, pass: u64, passes: u64) {
+        (self.pass, self.passes) = (pass, passes);
+    }
+
+    /// Which keys are counted: the pass, and how many there are.
+    pub(crate) fn pass(&self) -> (u64, u64) {
+        (self.pass, self.passes)
+    }
+
+    /// The bits of values that those drained one time may differ in, and
+    /// those drained at other times do not.
+    pub(crate) fn low_bits(&self) -> u32 {
+        K::Update::low_bits(self.group_bits, self.weight_bits)
+    }
+
+    /// Updates added since the last [`Updates::reserve`].
+    pub(crate) fn added(&self) -> u64 {
+        self.added
+    }
+
+    /// Bytes allocated for updates and scratch.
+    pub(crate) fn bytes(&self) -> u64 {
+        let scratch = &self.scratch;
+        let overflow: usize = self.overflow.iter().map(Vec::capacity).sum();
+        let updates = self.arena.len()
+            + overflow
+            + scratch.joined.capacity()
+            + scratch.sorted.capacity()
+            + scratch.keys.capacity();
+        let other = 8 * scratch.counts.capacity() + 4 * scratch.buckets.capacity();
+        (size_of::<K::Update>() * updates + other) as u64
+    }
+
+    /// Drop all updates.
+    pub(crate) fn clear(&mut self) {
+        for (index, group) in self.groups.iter_mut().enumerate() {
+            *group = Group {
+                next: index * self.room,
+                end: (index + 1) * self.room,
+            };
+        }
+        if std::mem::take(&mut self.overflowed) {
+            // Overflow is rare; do not keep its memory.
+            self.overflow.fill_with(Vec::new);
+        }
+        self.heavy = Vec::new();
+        self.added = 0;
+    }
+
+    /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
+    /// once.
+    // Its loop over records is compiled once, with all it does of each.
+    #[inline(never)]
+    pub(crate) fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        for_each_record(block, self.keys.k(), |kmers, words| self.add(words, kmers, 1))
+    }
+
+    /// Add every record of `block` (see [`RECORD_SLACK`]) to `merger`, and
+    /// the k-mers of those that it has no more room for.
+    // Its loop over records is compiled once, with all it does of each.
+    #[inline(never)]
+    pub(crate) fn merge_block(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
+        let k = self.keys.k();
+        for_each_record(block, k, |kmers, words| {
+            let entry = Entry::new(words, kmers, k);
+            merger.add(entry, |entry| self.add_merged(entry))
+        })
+    }
+
+    /// Add the k-mers of all the records that `merger` still holds.
+    pub(crate) fn finish_merging(&mut self, merger: &mut Merger<R>) -> Result<(), Error> {
+        merger.finish(|entry| self.add_merged(entry))
+    }
+
+    /// Add the `kmers` k-mers of a record, with `copies` occurrences each.
+    #[inline(always)]
+    fn add(&mut self, words: &[u64; R], kmers: usize, copies: u64) -> Result<(), Error> {
+        self.added += kmers as u64;
+        if copies >> self.weight_bits != 0 || self.passes > 1 {
+            self.add_rare(words, kmers, copies)
+        } else if self.canonical {
+            K::expand::<R, true, false>(self, words, kmers, copies)
+        } else {
+            K::expand::<R, false, false>(self, words, kmers, copies)
+        }
+    }
+
+    /// Add the k-mers of a merged record.
+    #[inline(always)]
+    fn add_merged(&mut self, entry: &Entry<R>) -> Result<(), Error> {
+        let kmers = (entry.copies & (COPY - 1)) as usize + 1;
+        self.add(&entry.words, kmers, entry.copies >> 8)
+    }
 
     #[cold]
     #[inline(never)]
-    fn overflow(&mut self, group: usize, update: u64) -> Result<(), Error> {
+    fn add_rare(&mut self, words: &[u64; R], kmers: usize, copies: u64) -> Result<(), Error> {
+        match self.canonical {
+            true => K::expand::<R, true, true>(self, words, kmers, copies),
+            false => K::expand::<R, false, true>(self, words, kmers, copies),
+        }
+    }
+
+    /// Add an update to a group.
+    ///
+    /// # Safety
+    /// `group` is below the number of groups, `1 << group_bits`.
+    #[inline(always)]
+    unsafe fn push(&mut self, group: usize, update: K::Update) -> Result<(), Error> {
+        // SAFETY: the caller's. A group's `next` is below its `end`, which is
+        // in the arena.
+        unsafe {
+            let group = self.groups.get_unchecked_mut(group);
+            if group.next != group.end {
+                *self.arena.get_unchecked_mut(group.next) = update;
+                group.next += 1;
+                return Ok(());
+            }
+        }
+        self.overflow(group, update)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn overflow(&mut self, group: usize, update: K::Update) -> Result<(), Error> {
         let overflow = &mut self.overflow[group];
         overflow.try_reserve(1)?;
         overflow.push(update);
@@ -411,36 +542,39 @@ impl Updates {
     }
 
     /// Visit every distinct k-mer whose count matches `filter`, as arrays of
-    /// mixed keys and of their counts, in ascending order of the keys, and
-    /// drop all updates. The counts of all are added to `tally`, if there is
-    /// one.
+    /// keys and of their counts, in ascending order of the keys, and drop all
+    /// updates. The counts of all are added to `tally`, if there is one.
     pub(crate) fn drain(
         &mut self,
         filter: CountFilter,
         mut tally: Option<&mut Tally>,
-        mut visit: impl FnMut(&[u64], &[u64]) -> io::Result<()>,
+        mut visit: impl FnMut(&[K::Update], &[u64]) -> io::Result<()>,
     ) -> io::Result<()> {
         self.heavy.sort_unstable();
+        let low_bits = self.low_bits();
         let mut heavy = &self.heavy[..];
-        for (index, group) in self.groups.iter().enumerate() {
-            let stored = &self.arena[index * self.room..group.next];
-            let base = (index as u64) << self.low_bits;
-            let scratch = &mut self.scratch;
-            let overflow = &self.overflow[index];
-            let mut found = scratch.count::<true>(stored, overflow, base, self.weight_bits);
+        for group in 0..self.groups.len() {
+            let mut found = self.scratch.count::<true>(
+                &self.arena[group * self.room..self.groups[group].next],
+                &self.overflow[group],
+                group as u64,
+                self.group_bits,
+                self.weight_bits,
+            );
             if found == 0 {
                 continue;
             }
+            let scratch = &mut self.scratch;
             // Weights that did not fit belong to keys that are there.
             while let Some(&(key, weight)) = heavy.first()
-                && key >> self.low_bits == index as u64
+                && key.first() >> low_bits == group as u64
             {
                 heavy = &heavy[1..];
                 let at = scratch.keys[..found].binary_search(&key);
                 let at = at.map_err(|_| io::Error::other("lost a key while counting"))?;
                 scratch.counts[at] = scratch.counts[at]
                     .checked_add(weight)
-                    .ok_or_else(|| io::Error::other(Error::CountOverflow))?;
+                    .ok_or(Error::CountOverflow)?;
             }
             if let Some(tally) = &mut tally {
                 tally.add_all(&scratch.counts[..found]);
@@ -460,39 +594,19 @@ impl Updates {
             // Which keys these belong to has to be known.
             return self.drain(CountFilter::default(), Some(tally), |_, _| Ok(()));
         }
-        for (index, group) in self.groups.iter().enumerate() {
-            let stored = &self.arena[index * self.room..group.next];
-            let scratch = &mut self.scratch;
-            let overflow = &self.overflow[index];
-            let found = scratch.count::<false>(stored, overflow, 0, self.weight_bits);
-            tally.add_all(&scratch.counts[..found]);
+        for group in 0..self.groups.len() {
+            let found = self.scratch.count::<false>(
+                &self.arena[group * self.room..self.groups[group].next],
+                &self.overflow[group],
+                group as u64,
+                self.group_bits,
+                self.weight_bits,
+            );
+            tally.add_all(&self.scratch.counts[..found]);
         }
         self.clear();
         Ok(())
     }
-}
-
-/// What counts the k-mers of a bin, a pass at a time: [`Updates`] for
-/// k <= 32 and [`LongUpdates`] for longer k, each with its merger of records.
-pub(crate) trait BinCounter: Send + Sized {
-    /// A record of its k-mers as a [`Merger`] holds it.
-    type Record: Record;
-
-    fn new(k: usize, canonical: bool) -> Self;
-    /// Bytes to reserve for a bin of `updates` updates at most.
-    fn needed(updates: u64) -> u64;
-    fn reserve(&mut self, updates: u64) -> Result<(), Error>;
-    fn set_pass(&mut self, pass: u64, passes: u64);
-    fn add_block(&mut self, block: &[u8]) -> io::Result<()>;
-    fn added(&self) -> u64;
-    fn bytes(&self) -> u64;
-    fn clear(&mut self);
-
-    /// Add every record of `block` (see [`RECORD_SLACK`]) to `merger`, and
-    /// the k-mers of those that it has no more room for.
-    fn merge_block(&mut self, merger: &mut Merger<Self::Record>, block: &[u8]) -> io::Result<()>;
-    /// Add the k-mers of all the records that `merger` still holds.
-    fn finish_merging(&mut self, merger: &mut Merger<Self::Record>) -> Result<(), Error>;
 }
 
 fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
@@ -503,15 +617,16 @@ fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
     }
 }
 
-impl GroupScratch {
-    /// Sort the updates of `stored` and `overflow` and sum those with equal
-    /// keys. Leaves the distinct keys (if `KEYS`), with `base` added to each,
-    /// in `keys` and their counts in `counts`, and returns their number.
+impl<U: Update> GroupScratch<U> {
+    /// Sort the updates of `stored` and `overflow`, of group `group`, and sum
+    /// those of equal keys. Leaves the distinct keys (if `KEYS`) in `keys` and
+    /// their counts in `counts`, and returns their number.
     fn count<const KEYS: bool>(
         &mut self,
-        stored: &[u64],
-        overflow: &[u64],
-        base: u64,
+        stored: &[U],
+        overflow: &[U],
+        group: u64,
+        group_bits: u32,
         weight_bits: u32,
     ) -> usize {
         let updates = if overflow.is_empty() {
@@ -526,31 +641,33 @@ impl GroupScratch {
         if length == 0 {
             return 0;
         }
-        grow(&mut self.sorted, length + 1, 0);
-        grow(&mut self.keys, length, 0);
+        grow(&mut self.sorted, length + 1, U::ZERO);
+        if KEYS {
+            grow(&mut self.keys, length, U::ZERO);
+        }
         grow(&mut self.counts, length, 0);
-        sort_updates(updates, &mut self.sorted[..length], &mut self.buckets);
+        U::sort(updates, &mut self.sorted[..length], &mut self.buckets);
         // A key that differs from the last one ends it.
-        self.sorted[length] = !self.sorted[length - 1];
-        let weight_mask = (1 << weight_bits) - 1;
+        self.sorted[length] = self.sorted[length - 1].flipped();
+        let weight_mask = u64::MAX >> (64 - weight_bits);
         let sorted = &self.sorted[..length + 1];
-        let (keys, counts) = (&mut self.keys[..length], &mut self.counts[..length]);
+        let (keys, counts) = (&mut self.keys[..], &mut self.counts[..length]);
         // Every update is stored with the weight up to it, and kept if the
         // next has another key: whether it does is data, not a branch.
         let (mut found, mut total) = (0_usize, 0_u64);
         let mut update = sorted[0];
         for &next in &sorted[1..] {
-            total = total.wrapping_add(update & weight_mask);
+            total = total.wrapping_add(update.last() & weight_mask);
             debug_assert!(found < length);
             // SAFETY: at most one entry has been kept for each of the
             // updates before this one, so `found` is below their number.
             unsafe {
                 if KEYS {
-                    *keys.get_unchecked_mut(found) = base | (update >> weight_bits);
+                    *keys.get_unchecked_mut(found) = update.kept(group, weight_bits);
                 }
                 *counts.get_unchecked_mut(found) = total;
             }
-            found += usize::from((update ^ next) >> weight_bits != 0);
+            found += usize::from(!update.same_key(&next, weight_bits));
             update = next;
         }
         // Counts are the differences between the totals.
@@ -559,6 +676,9 @@ impl GroupScratch {
             let total = *count;
             *count = total.wrapping_sub(previous);
             previous = total;
+        }
+        if KEYS {
+            U::restore(&mut keys[..found], group, group_bits, weight_bits);
         }
         found
     }
@@ -579,32 +699,23 @@ impl GroupScratch {
     }
 }
 
-/// Sort `updates` into `sorted`, as long: first by their top bits into
-/// buckets of a few updates each, which are nearly all in order then. Rounds
-/// of exchanges between neighbours, which take no branches, put most of the
-/// rest in place, so that the insertion sort after them is rarely surprised.
-/// A bucket far larger than the rest (many copies of one k-mer with different
-/// weights) is sorted on its own.
-pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
-    debug_assert_eq!(updates.len(), sorted.len());
-    let length = sorted.len();
-    if length <= 32 {
-        sorted.copy_from_slice(updates);
-        insertion_sort(sorted);
-        return;
-    }
+/// Sort `updates` into `sorted`, as long, by their top bits: into buckets of
+/// a few updates each, on average. `counts[bucket]` is then where the bucket
+/// ends. Returns the number of buckets and the size of the largest.
+#[inline(always)]
+fn divide<U: Update>(updates: &[U], sorted: &mut [U], counts: &mut Vec<u32>) -> (usize, u32) {
     // A power of two above a quarter of the updates per bucket wanted and up
     // to all of them.
-    let bits = (length / UPDATES_PER_BUCKET)
+    let bits = (sorted.len() / UPDATES_PER_BUCKET)
         .next_power_of_two()
         .trailing_zeros()
         .min(20);
     let shift = 64 - bits;
     counts.clear();
     counts.resize((1 << bits) + 1, 0);
-    for &update in updates {
+    for update in updates {
         // SAFETY: the top `bits` bits index `1 << bits` buckets.
-        unsafe { *counts.get_unchecked_mut((update >> shift) as usize + 1) += 1 };
+        unsafe { *counts.get_unchecked_mut((update.first() >> shift) as usize + 1) += 1 };
     }
     let mut largest = 0;
     let mut total = 0;
@@ -617,15 +728,31 @@ pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec
         // SAFETY: as above; a bucket's cursor starts at the number of updates
         // before the bucket and moves once for each of its own.
         unsafe {
-            let cursor = counts.get_unchecked_mut((update >> shift) as usize);
+            let cursor = counts.get_unchecked_mut((update.first() >> shift) as usize);
             *sorted.get_unchecked_mut(*cursor as usize) = update;
             *cursor += 1;
         }
     }
+    (1 << bits, largest)
+}
+
+/// Sort `updates` into `sorted`, as long: first by their top bits into
+/// buckets of a few updates each, which are nearly all in order then. Rounds
+/// of exchanges between neighbours, which take no branches, put most of the
+/// rest in place, so that the insertion sort after them is rarely surprised.
+/// A bucket far larger than the rest (many copies of one k-mer with different
+/// weights) is sorted on its own.
+pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
+    debug_assert_eq!(updates.len(), sorted.len());
+    if sorted.len() <= 32 {
+        sorted.copy_from_slice(updates);
+        insertion_sort(sorted);
+        return;
+    }
+    let (buckets, largest) = divide(updates, sorted, counts);
     if largest > LARGE_BUCKET {
-        // `counts[bucket]` is now where the bucket ends.
         let mut begin = 0;
-        for &end in &counts[..1 << bits] {
+        for &end in &counts[..buckets] {
             if end - begin > LARGE_BUCKET {
                 sorted[begin as usize..end as usize].sort_unstable();
             }
@@ -641,7 +768,7 @@ pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec
 }
 
 #[inline(always)]
-fn insertion_sort(values: &mut [u64]) {
+fn insertion_sort<U: Copy + Ord>(values: &mut [U]) {
     for index in 1..values.len() {
         let value = values[index];
         let mut at = index;
@@ -654,46 +781,74 @@ fn insertion_sort(values: &mut [u64]) {
 }
 
 /// A distinct record of a part of a [`Merger`], or one not yet merged with
-/// those before it: its bases, followed by zeros, and its number of copies
-/// above eight bits for its k-mers less one.
-pub(crate) trait Record: Copy + Send {
-    fn hash(&self) -> u64;
-    /// Whether these are the same record, of however many copies.
-    fn same_record(&self, other: &Self) -> bool;
-    /// Add the copies of `other`, the same record.
-    fn add_copies(&mut self, other: &Self);
-}
-
-/// A [`Record`] of k-mers of at most 32 bases.
+/// those before it: up to `R` words of bases, the first in the top bits of the
+/// first word, followed by zeros, and its number of copies above eight bits
+/// for its k-mers less one.
 #[derive(Clone, Copy)]
-#[repr(C, align(32))]
-pub(crate) struct Entry {
-    words: Words,
+#[repr(C)]
+struct Entry<const R: usize> {
+    words: [u64; R],
     copies: u64,
 }
 
 const COPY: u64 = 1 << 8;
 
-impl Record for Entry {
+impl<const R: usize> Entry<R> {
+    /// For every number of bases, the bits they occupy in a record's words.
+    const BASES: &[[u64; R]; MAX_RUN + MAX_K] = &{
+        let mut masks = [[0; R]; MAX_RUN + MAX_K];
+        let mut bases = 0;
+        while bases < MAX_RUN + MAX_K {
+            let mut word = 0;
+            while word < R && 32 * word < bases {
+                let kept = 2 * (bases - 32 * word);
+                masks[bases][word] = if kept < 64 { !(u64::MAX >> kept) } else { u64::MAX };
+                word += 1;
+            }
+            bases += 1;
+        }
+        masks
+    };
+
+    /// One copy of a record read from a block.
+    #[inline(always)]
+    fn new(words: &[u64; R], kmers: usize, k: usize) -> Self {
+        let mask = &Self::BASES[kmers + k - 1];
+        Self {
+            words: std::array::from_fn(|index| words[index] & mask[index]),
+            copies: COPY | (kmers - 1) as u64,
+        }
+    }
+
+    /// A hash of folded products of pairs of words, each mixed with a
+    /// constant.
     #[inline(always)]
     fn hash(&self) -> u64 {
-        // Folded products of the words, each mixed with a constant.
-        let [first, second, third] = self.words;
-        let kmers = self.copies & (COPY - 1);
-        let left = first ^ 0x9e37_79b9_7f4a_7c15;
-        let right = second ^ third.rotate_left(23) ^ (kmers << 7) ^ 0xd1b5_4a32_d192_ed03;
-        let product = u128::from(left) * u128::from(right);
-        (product as u64) ^ (product >> 64) as u64
+        let fold = |left: u64, right: u64| {
+            let left = left ^ 0x9e37_79b9_7f4a_7c15;
+            let product = u128::from(left) * u128::from(right ^ 0xd1b5_4a32_d192_ed03);
+            (product as u64) ^ (product >> 64) as u64
+        };
+        let (words, kmers) = (&self.words, (self.copies & (COPY - 1)) << 7);
+        if R == 3 {
+            return fold(words[0], words[1] ^ words[2].rotate_left(23) ^ kmers);
+        }
+        words.chunks(2).fold(kmers, |hash, pair| {
+            hash.rotate_left(23) ^ fold(pair[0], pair.get(1).copied().unwrap_or(0))
+        })
     }
 
+    /// Whether these are the same record, of however many copies.
     #[inline(always)]
     fn same_record(&self, other: &Self) -> bool {
-        let words = (self.words[0] ^ other.words[0])
-            | (self.words[1] ^ other.words[1])
-            | (self.words[2] ^ other.words[2]);
-        words | ((self.copies ^ other.copies) & (COPY - 1)) == 0
+        let mut differ = (self.copies ^ other.copies) & (COPY - 1);
+        for index in 0..R {
+            differ |= self.words[index] ^ other.words[index];
+        }
+        differ == 0
     }
 
+    /// Add the copies of `other`, the same record.
     #[inline(always)]
     fn add_copies(&mut self, other: &Self) {
         self.copies += other.copies & !(COPY - 1);
@@ -707,9 +862,9 @@ impl Record for Entry {
 /// one, with the number of copies. A part that stays nearly full is expanded
 /// and starts again empty; copies on either side of that are merely counted
 /// separately.
-pub(crate) struct Merger<E> {
+pub(crate) struct Merger<const R: usize = 3> {
     /// Parts of `room` entries each, of which `lengths` are in use.
-    entries: Buckets<E>,
+    entries: Buckets<Entry<R>>,
     room: usize,
     lengths: Vec<u32>,
     part_shift: u32,
@@ -722,7 +877,7 @@ pub(crate) struct Merger<E> {
     distinct: u64,
 }
 
-impl<E: Record> Merger<E> {
+impl<const R: usize> Merger<R> {
     /// A merger that takes about `bytes` bytes at most.
     pub(crate) fn new(bytes: u64) -> Self {
         Self {
@@ -731,7 +886,7 @@ impl<E: Record> Merger<E> {
             lengths: Vec::new(),
             part_shift: 0,
             table: Vec::new(),
-            limit: usize::try_from(bytes / std::mem::size_of::<E>() as u64).unwrap_or(usize::MAX),
+            limit: usize::try_from(bytes / size_of::<Entry<R>>() as u64).unwrap_or(usize::MAX),
             added: 0,
             distinct: 0,
         }
@@ -739,7 +894,7 @@ impl<E: Record> Merger<E> {
 
     /// Bytes taken by a bin of `records` records, if there are that many.
     pub(crate) fn needed(records: u64) -> u64 {
-        (records + records / 4 + 16 * MAX_PARTS as u64) * std::mem::size_of::<E>() as u64
+        (records + records / 4 + 16 * MAX_PARTS as u64) * size_of::<Entry<R>>() as u64
     }
 
     /// Prepare for a bin of `records` records.
@@ -767,10 +922,10 @@ impl<E: Record> Merger<E> {
 
     /// Add a record, and give `expand` those that there is no more room for.
     #[inline(always)]
-    pub(crate) fn add(
+    fn add(
         &mut self,
-        entry: E,
-        expand: impl FnMut(&E) -> Result<(), Error>,
+        entry: Entry<R>,
+        expand: impl FnMut(&Entry<R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         // With one part the shift is by 64, and the product zero.
         let part = entry.hash().checked_shr(self.part_shift).unwrap_or(0) as usize;
@@ -796,7 +951,7 @@ impl<E: Record> Merger<E> {
     fn full(
         &mut self,
         part: usize,
-        expand: impl FnMut(&E) -> Result<(), Error>,
+        expand: impl FnMut(&Entry<R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let distinct = self.merge(part);
         self.lengths[part] = distinct as u32;
@@ -841,7 +996,7 @@ impl<E: Record> Merger<E> {
     fn expand(
         &mut self,
         part: usize,
-        expand: impl FnMut(&E) -> Result<(), Error>,
+        expand: impl FnMut(&Entry<R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let start = part * self.room;
         let length = std::mem::take(&mut self.lengths[part]) as usize;
@@ -850,9 +1005,9 @@ impl<E: Record> Merger<E> {
     }
 
     /// Give `expand` all the records still held.
-    pub(crate) fn finish(
+    fn finish(
         &mut self,
-        mut expand: impl FnMut(&E) -> Result<(), Error>,
+        mut expand: impl FnMut(&Entry<R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         for part in 0..self.lengths.len() {
             self.lengths[part] = self.merge(part) as u32;
@@ -924,7 +1079,7 @@ mod tests {
     }
 
     fn drained(updates: &mut Updates, filter: CountFilter, counts: &mut BTreeMap<u64, u64>) {
-        let mixer = updates.mixer();
+        let mixer = updates.keys().mixer;
         let mut previous = None;
         updates
             .drain(filter, None, |keys, values| {
@@ -962,7 +1117,7 @@ mod tests {
         reads.push(vec![b'A'; 2000]);
         let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
         for (k, strand) in [(1, forward), (9, canonical), (21, forward), (32, canonical)] {
-            let canonical = strand == StrandMode::Canonical;
+            let canonical = strand.is_canonical();
             let mut expected = BTreeMap::new();
             for read in &reads {
                 crate::visit_packed(read, k, strand, |key| {
@@ -973,7 +1128,7 @@ mod tests {
             }
             let (block, records, kmers) = block(&reads, k, canonical);
             assert_eq!(kmers, expected.values().sum::<u64>());
-            let mut updates = Updates::new(k, canonical);
+            let mut updates = <Updates>::new(k, canonical);
             for (merge, passes, room) in [
                 (false, 1, kmers),
                 (true, 1, kmers),
@@ -1018,7 +1173,7 @@ mod tests {
     #[test]
     fn a_truncated_block_is_an_error() {
         let (block, ..) = block(&[vec![b'C'; 300]], 31, true);
-        let mut updates = Updates::new(31, true);
+        let mut updates = <Updates>::new(31, true);
         updates.reserve(1000).unwrap();
         updates.add_block(&block).unwrap();
         assert!(updates.add_block(&block[..block.len() - 1]).is_err());

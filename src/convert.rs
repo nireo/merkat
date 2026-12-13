@@ -266,9 +266,7 @@ impl Convert {
         let source = &*self.source;
         let batches = each_chunk(source, self.threads, Batch::default, |batch, chunk| {
             let records = chunk.keys.iter().zip(&chunk.counts);
-            records
-                .into_iter()
-                .try_for_each(|(&kmer, &count)| sorter.push(batch, key(kmer), count))
+            sorter.push(batch, records.map(|(&kmer, &count)| (key(kmer), count)))
         })?;
         for mut batch in batches {
             sorter.flush(&mut batch)?;

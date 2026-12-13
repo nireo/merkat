@@ -36,10 +36,9 @@
 //! bin, and most later bins skip the merging.
 //!
 //! K-mers of 33 to [`MAX_K`] bases go the same way, in records of more words,
-//! and are counted as updates of several words each (see
-//! `crate::sortcount::LongUpdates`); `long` writes them out.
+//! and are counted as updates of several words each. `write` has the outputs.
 
-mod long;
+mod write;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -50,18 +49,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
-use crate::convert::{KffFile, KmcWriter, Sections};
-use crate::database::{Binning, DatabaseHeader, DatabaseWriter, Group, SectionWriter, Summary};
-use crate::histogram::{Histogram, Tallies};
+use crate::database::{DatabaseHeader, Group};
 use crate::parallel::{ParallelCounter, ParallelInput};
-use crate::sink::{Output, push_mixed_rows};
-use crate::sortcount::{BinCounter, Merger, RECORD_SLACK, Updates};
-use crate::sorted::{self, Sorter};
+use crate::sink::Output;
+use crate::sortcount::{Keys, Merger, RECORD_SLACK, Updates};
 use crate::superkmer::{
     BINS, Cutter, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
 };
-use crate::table::{Buckets, PackedCounts, TableSlots, key_bits};
-use crate::{CountFilter, Error, StrandMode, lock, refused};
+use crate::table::Buckets;
+use crate::{CountFilter, Error, StrandMode, lock};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
@@ -602,7 +598,7 @@ impl Bins {
     }
 }
 
-struct BudgetState<U> {
+struct BudgetState<K: Keys, const R: usize> {
     /// Bytes currently available for active and pooled updates. Grows as
     /// in-memory bin blocks are freed during pass 2.
     limit: u64,
@@ -611,27 +607,27 @@ struct BudgetState<U> {
     /// Emptied updates awaiting reuse by the next worker. Keeping them in a
     /// shared pool prevents idle threads waiting for budget from holding onto
     /// grown allocations.
-    pool: Vec<U>,
+    pool: Vec<Updates<K, R>>,
 }
 
-/// Memory for updates, and reusable updates (see [`BinCounter`]), shared by
+/// Memory for updates, and reusable updates (see [`Updates`]), shared by
 /// the counting workers.
-struct Budget<U> {
+struct Budget<K: Keys, const R: usize> {
     max_limit: u64,
-    state: Mutex<BudgetState<U>>,
+    state: Mutex<BudgetState<K, R>>,
     released: Condvar,
 }
 
 /// An active worker's leased updates and its reservation in [`Budget`].
-struct Lease<'a, U: BinCounter> {
-    budget: &'a Budget<U>,
-    updates: Option<U>,
+struct Lease<'a, K: Keys, const R: usize> {
+    budget: &'a Budget<K, R>,
+    updates: Option<Updates<K, R>>,
     reserved: u64,
     /// Bytes of a bin in memory that were freed meanwhile.
     freed: u64,
 }
 
-impl<U: BinCounter> Budget<U> {
+impl<K: Keys, const R: usize> Budget<K, R> {
     fn new(initial_limit: u64, max_limit: u64) -> Self {
         let max_limit = max_limit.max(1);
         let initial_limit = initial_limit.clamp(1, max_limit);
@@ -657,11 +653,11 @@ impl<U: BinCounter> Budget<U> {
         canonical: bool,
         needed: u64,
         mut free: impl FnMut() -> io::Result<bool>,
-    ) -> io::Result<Lease<'_, U>> {
+    ) -> io::Result<Lease<'_, K, R>> {
         let mut state = lock(&self.state);
         let mut can_free = true;
         let (reused, reserved) = loop {
-            let total_pool: u64 = state.pool.iter().map(U::bytes).sum();
+            let total_pool: u64 = state.pool.iter().map(Updates::bytes).sum();
             let candidate = state
                 .pool
                 .iter()
@@ -733,7 +729,7 @@ impl<U: BinCounter> Budget<U> {
         drop(state);
         let updates = match reused {
             Some(updates) => updates,
-            None => U::new(k, canonical),
+            None => Updates::new(k, canonical),
         };
         Ok(Lease {
             budget: self,
@@ -743,7 +739,7 @@ impl<U: BinCounter> Budget<U> {
         })
     }
 
-    fn release_raw(&self, updates: Option<U>, reserved: u64, freed_bin_bytes: u64) {
+    fn release_raw(&self, updates: Option<Updates<K, R>>, reserved: u64, freed_bin_bytes: u64) {
         let mut evicted = None;
         {
             let mut state = lock(&self.state);
@@ -754,7 +750,7 @@ impl<U: BinCounter> Budget<U> {
                 .min(self.max_limit);
             if let Some(mut updates) = updates {
                 updates.clear();
-                let total_pool: u64 = state.pool.iter().map(U::bytes).sum();
+                let total_pool: u64 = state.pool.iter().map(Updates::bytes).sum();
                 let tiny_fallback = state.pool.is_empty() && updates.bytes() <= 16 * 1024;
                 if state.reserved + total_pool + updates.bytes() <= state.limit || tiny_fallback {
                     state.pool.push(updates);
@@ -774,8 +770,8 @@ impl<U: BinCounter> Budget<U> {
     }
 }
 
-impl<U: BinCounter> Lease<'_, U> {
-    fn updates(&mut self) -> &mut U {
+impl<K: Keys, const R: usize> Lease<'_, K, R> {
+    fn updates(&mut self) -> &mut Updates<K, R> {
         self.updates.as_mut().expect("active lease holds updates")
     }
 
@@ -786,7 +782,7 @@ impl<U: BinCounter> Lease<'_, U> {
     }
 }
 
-impl<U: BinCounter> Drop for Lease<'_, U> {
+impl<K: Keys, const R: usize> Drop for Lease<'_, K, R> {
     fn drop(&mut self) {
         self.budget
             .release_raw(self.updates.take(), self.reserved, self.freed);
@@ -928,210 +924,17 @@ impl DiskCounts {
 
     /// K-mers in the input, counting repeats.
     pub fn kmers(&self) -> u64 {
-        self.bins
-            .iter()
-            .map(|bin| bin.lock().map_or(0, |bin| bin.kmers))
-            .sum()
+        self.of_bins(|bin| bin.kmers).sum()
+    }
+
+    /// What `of` tells of each bin.
+    fn of_bins(&self, of: fn(&Bin) -> u64) -> impl Iterator<Item = u64> + '_ {
+        self.bins.iter().map(move |bin| of(&lock(bin)))
     }
 
     /// Bytes written to the temporary file.
     pub fn temporary_bytes(&self) -> u64 {
         self.spill.end.load(Ordering::Relaxed)
-    }
-
-    /// Count every bin and return how many k-mers have which counts, without
-    /// writing any.
-    pub fn histogram(self) -> io::Result<Histogram> {
-        if self.k > 32 {
-            return long::histogram(self);
-        }
-        let tallies = Tallies::default();
-        self.count::<Updates>(&mut io::sink(), 0, |_, updates, _| {
-            tallies.with(|tally| updates.tally(tally))
-        })?;
-        Ok(tallies.finish())
-    }
-
-    /// Count every bin and write headerless `KMER<TAB>COUNT` rows, in
-    /// unspecified order. Does not flush; failures may leave partial output.
-    pub fn write_tsv(self, mut writer: impl Write) -> io::Result<Summary> {
-        if self.k > 32 {
-            return long::write_tsv(self, &mut writer);
-        }
-        let (k, filter) = (self.k, self.filter);
-        if self.sorted {
-            return self.count_sorted(&mut writer, sorted::tsv_rows(k));
-        }
-        let tallies = Tallies::default();
-        self.count::<Updates>(&mut writer, 0, |_, updates, output| {
-            let mixer = updates.mixer();
-            tallies.with(|tally| {
-                updates.drain(filter, Some(tally), |keys, counts| {
-                    push_mixed_rows(keys, counts, k, mixer, output)
-                })
-            })
-        })?;
-        Ok(Summary::of(tallies.finish(), filter))
-    }
-
-    /// Count every bin and write a database (see [`crate::database`]). Does not
-    /// flush; failures may leave partial output. Databases are in an order of
-    /// their own, so this fails after [`DiskCounts::sorted`].
-    pub fn write_binary(self, mut writer: impl Write) -> io::Result<Summary> {
-        if self.sorted {
-            return Err(refused("databases are not sorted; dump them sorted instead"));
-        }
-        if self.k > 32 {
-            return long::write_binary(self, &mut writer);
-        }
-        let (filter, header) = (self.filter, self.database_header());
-        let mut writer = DatabaseWriter::new(&mut writer, header)?;
-        let tallies = Tallies::default();
-        self.count::<Updates>(&mut writer, 0, |bin, updates, output| {
-            let group = pass_group(&header, bin, updates.pass(), updates.group_bits())?;
-            let mut tally = tallies.take();
-            if filter.is_all() {
-                // Encoding the counts comes by what there is to tally.
-                let mut sections = SectionWriter::new(group, Some(tally));
-                updates.drain(filter, None, |keys, counts| {
-                    sections.add(keys, counts, &[], output)
-                })?;
-                let tally = sections.finish(output)?;
-                tally.into_iter().for_each(|tally| tallies.put(tally));
-            } else {
-                let mut sections = SectionWriter::new(group, None);
-                updates.drain(filter, Some(&mut tally), |keys, counts| {
-                    sections.add(keys, counts, &[], output)
-                })?;
-                sections.finish(output)?;
-                tallies.put(tally);
-            }
-            Ok(())
-        })?;
-        let summary = Summary::of(tallies.finish(), filter);
-        writer.finish(&summary)?;
-        Ok(summary)
-    }
-
-    /// The header of a database of what is counted, a bin after another.
-    fn database_header(&self) -> DatabaseHeader {
-        DatabaseHeader {
-            k: self.k,
-            strand: self.strand,
-            binning: Binning::Minimizer,
-            bins: BINS as u32,
-        }
-    }
-
-    /// Count every bin and write a KMC database, of the first version, to its
-    /// two files: that of prefixes (`.kmc_pre`) and that of suffixes
-    /// (`.kmc_suf`). K-mers are sorted as [`DiskCounts::sorted`] sorts them.
-    /// Counts above 4294967295, which KMC does not hold, are written as that.
-    /// Does not flush; failures may leave partial output.
-    pub fn write_kmc(self, mut prefixes: impl Write, mut suffixes: impl Write) -> io::Result<Summary> {
-        if self.k > 32 {
-            return long::write_kmc(self, &mut prefixes, &mut suffixes);
-        }
-        // Every k-mer of the input may be a distinct one, and of any count.
-        let (k, kmers) = (self.k, self.kmers());
-        let kmc = KmcWriter::new(k, self.strand, kmers, u64::MAX, self.filter, &mut suffixes)?;
-        let summary = self.count_sorted(&mut suffixes, |entries, output| {
-            kmc.encode(entries.map(|(key, count)| ([key], count)), output)
-        })?;
-        kmc.finish(&mut prefixes, &mut suffixes)?;
-        Ok(summary)
-    }
-
-    /// Count every bin and write a KFF file, of sections of up to 65,536
-    /// k-mers as they are counted, each sorted, which is what KMC needs of
-    /// them. Counts above 4294967295 are written as that, as KMC does. Does
-    /// not flush; failures may leave partial output.
-    pub fn write_kff(self, mut writer: impl Write) -> io::Result<Summary> {
-        /// Records of a section, at most.
-        const SECTION: usize = 1 << 16;
-        if self.k > 32 {
-            return long::write_kff(self, &mut writer);
-        }
-        let (k, filter) = (self.k, self.filter);
-        let sections = Sections::new(k, u64::from(u32::MAX), filter);
-        let mut file = KffFile::new(&mut writer, self.strand, true, sections)?;
-        let tallies = Tallies::default();
-        // A section, of records of a k-mer and its count, sorted and written.
-        let section = |records: &mut Vec<u64>, output: &mut Output<'_>| {
-            sorted::sort_records(records, 2);
-            sections.push(records, output.buffer());
-            records.clear();
-            output.added()
-        };
-        self.count::<Updates>(&mut file, 0, |_, updates, output| {
-            let mixer = updates.mixer();
-            let mut records = Vec::with_capacity(2 * SECTION);
-            tallies.with(|tally| {
-                updates.drain(filter, Some(tally), |keys, counts| {
-                    for (&key, &count) in keys.iter().zip(counts) {
-                        records.extend_from_slice(&[mixer.unmix(key), count]);
-                        if records.len() == 2 * SECTION {
-                            section(&mut records, output)?;
-                        }
-                    }
-                    Ok(())
-                })
-            })?;
-            match records.is_empty() {
-                true => Ok(()),
-                false => section(&mut records, output),
-            }
-        })?;
-        file.finish()?;
-        Ok(Summary::of(tallies.finish(), filter))
-    }
-
-    /// Count every bin into a sorter, then write its buckets, each as
-    /// `encode` makes of its records.
-    ///
-    /// The sorter's records wait in memory if there is plenty, and otherwise
-    /// in a second temporary file, 8 bytes per distinct k-mer; sorting them
-    /// takes about half the memory limit.
-    fn count_sorted(
-        &self,
-        writer: &mut dyn Write,
-        encode: impl Fn(sorted::Sorted<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
-    ) -> io::Result<Summary> {
-        // Every k-mer of the input may be a distinct one. If they fit in half
-        // the memory, with room for the sorter's buffers to grow, no file is
-        // needed.
-        let kmers = self.kmers();
-        let in_memory = kmers.saturating_mul(16) <= self.memory / 2;
-        let (sorter, reserved) = if in_memory {
-            (
-                Sorter::in_memory(key_bits(self.k), kmers),
-                self.memory / 2,
-            )
-        } else {
-            let sorter = Sorter::on_disk(
-                key_bits(self.k),
-                kmers,
-                self.memory,
-                self.threads,
-                &self.spill.directory,
-            )?;
-            (sorter, self.memory / 8)
-        };
-        let tallies = Tallies::default();
-        self.count::<Updates>(writer, reserved, |_, updates, _| {
-            let mixer = updates.mixer();
-            let mut batch = sorted::Batch::default();
-            tallies.with(|tally| {
-                updates.drain(self.filter, Some(tally), |keys, counts| {
-                    keys.iter()
-                        .zip(counts)
-                        .try_for_each(|(&key, &count)| sorter.push(&mut batch, mixer.unmix(key), count))
-                })
-            })?;
-            sorter.flush(&mut batch)
-        })?;
-        sorter.write(self.threads, writer, encode)?;
-        Ok(Summary::of(tallies.finish(), self.filter))
     }
 
     /// Write the blocks still in memory of the last bin in order not yet
@@ -1141,7 +944,11 @@ impl DiskCounts {
     /// Blocks kept in memory spare the disk only while the updates have room:
     /// counting a large input needs every byte for updates, and a thread that
     /// would wait for memory does better to write blocks out than to idle.
-    fn spill_held<U: BinCounter>(&self, progress: &Progress, budget: &Budget<U>) -> io::Result<bool> {
+    fn spill_held<K: Keys, const R: usize>(
+        &self,
+        progress: &Progress,
+        budget: &Budget<K, R>,
+    ) -> io::Result<bool> {
         while let Ok(spilled) =
             progress
                 .spilled
@@ -1153,9 +960,7 @@ impl DiskCounts {
             if position < progress.next.load(Ordering::Relaxed) {
                 break;
             }
-            let mut bin = self.bins[progress.order[position]]
-                .lock()
-                .map_err(|_| io::Error::other("poisoned"))?;
+            let mut bin = lock(&self.bins[progress.order[position]]);
             let freed = Self::bin_bytes(&bin);
             if freed == 0 {
                 continue;
@@ -1180,72 +985,6 @@ impl DiskCounts {
         Ok(false)
     }
 
-    /// Count every bin into tables in memory, from which counts can be looked
-    /// up.
-    ///
-    /// A bin holds a few k-mers of every table, and adding them one bin at a
-    /// time would miss the cache with each. They are collected by table first,
-    /// as the slots they are going to be, and then each table is built at once.
-    pub(crate) fn into_packed(self) -> Result<PackedCounts, Error> {
-        debug_assert!(self.k <= 32, "only k <= 32 is counted into packed tables");
-        let bits = crate::PACKED_PARTITION_BITS;
-        let (mixer, layout, partitions) = PackedCounts::shape(self.k, bits);
-        let slots: Vec<Mutex<TableSlots>> = (0..partitions).map(|_| Mutex::default()).collect();
-        let failed = || io::Error::other(Error::WorkerFailed);
-        let counted = self.count::<Updates>(&mut io::sink(), 0, |_, updates, _| {
-            updates.drain(CountFilter::default(), None, |keys, counts| {
-                // Keys ascend, so those of a table follow each other.
-                let table_of = |key: u64| (key >> layout.remainder_bits) as usize;
-                let mut rest = 0;
-                while let Some(&first) = keys.get(rest) {
-                    let table = table_of(first);
-                    let end = rest + keys[rest..].partition_point(|&key| table_of(key) == table);
-                    let mut slots = slots[table].lock().map_err(|_| failed())?;
-                    slots.extend(layout, &keys[rest..end], &counts[rest..end])?;
-                    rest = end;
-                }
-                Ok(())
-            })
-        });
-        counted.map_err(|error| {
-            let inner = error.get_ref().and_then(|error| error.downcast_ref());
-            inner.copied().unwrap_or(Error::TemporaryFile)
-        })?;
-        // Every thread builds each `threads`-th table.
-        let threads = self.threads.min(partitions);
-        let mut built = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|first| {
-                    let slots = &slots;
-                    scope.spawn(move || {
-                        (first..partitions)
-                            .step_by(threads)
-                            .map(|table| {
-                                let mut slots =
-                                    slots[table].lock().map_err(|_| Error::WorkerFailed)?;
-                                std::mem::take(&mut *slots).build(layout, table, partitions)
-                            })
-                            .collect::<Result<Vec<_>, Error>>()
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| Ok(worker.join().map_err(|_| Error::WorkerFailed)??.into_iter()))
-                .collect::<Result<Vec<_>, Error>>()
-        })?;
-        let tables = (0..partitions)
-            .map(|table| built[table % threads].next().ok_or(Error::WorkerFailed))
-            .collect::<Result<_, _>>()?;
-        Ok(PackedCounts::from_tables(mixer, layout, tables))
-    }
-
-    /// Count every bin into wide tables in memory (33 <= k <= 256), as
-    /// [`Self::into_packed`] does for shorter k-mers.
-    pub(crate) fn into_wide(self) -> Result<crate::WideCounts, Error> {
-        long::into_wide(self)
-    }
-
     /// Bytes currently held in RAM by one bin's in-memory blocks.
     fn bin_bytes(bin: &Bin) -> u64 {
         let held: usize = bin.held.iter().map(Block::capacity).sum();
@@ -1256,36 +995,24 @@ impl DiskCounts {
     /// given its number and drains its updates (of one pass, if there are
     /// several), and writing the encoded chunks, in no particular order, from
     /// this thread.
-    fn count<U: BinCounter>(
+    fn count<K: Keys, const R: usize>(
         &self,
         writer: &mut dyn Write,
         extra_reserved: u64,
-        encode: impl Fn(usize, &mut U, &mut Output<'_>) -> io::Result<()> + Sync,
+        encode: impl Fn(usize, &mut Updates<K, R>, &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<()> {
         // An eighth of the memory, between the threads, merges equal records.
         // The largest bin, counted first, sets how much of that is used.
-        let largest = self
-            .bins
-            .iter()
-            .map(|bin| bin.lock().map_or(0, |bin| bin.records))
-            .max()
-            .unwrap_or(0);
+        let largest = self.of_bins(|bin| bin.records).max().unwrap_or(0);
         let merger_bytes =
-            (self.memory / 8 / self.threads as u64).min(Merger::<U::Record>::needed(largest).max(1));
+            (self.memory / 8 / self.threads as u64).min(Merger::<R>::needed(largest).max(1));
         let repeats_bytes = merger_bytes * self.threads as u64;
         // Bounded output channel plus one in-flight buffer per worker.
         let output_bytes = (3 * self.threads * crate::OUTPUT_CHUNK) as u64;
         // Reserve headroom for allocator retention (e.g. pass-1 buffers) and
         // transient resize spikes, clamped so both small and large limits behave well.
         let headroom = (self.memory / 10).clamp(64 << 20, 256 << 20);
-        let held_bytes: u64 = self
-            .bins
-            .iter()
-            .map(|bin| {
-                bin.lock()
-                    .map_or(0, |bin| Self::bin_bytes(&bin))
-            })
-            .sum();
+        let held_bytes: u64 = self.of_bins(Self::bin_bytes).sum();
         let max_limit = self
             .memory
             .saturating_sub(repeats_bytes + output_bytes + headroom + extra_reserved)
@@ -1296,15 +1023,10 @@ impl DiskCounts {
             .max(self.memory / 8)
             .min(max_limit)
             .max(1);
-        let budget = Budget::<U>::new(initial_limit, max_limit);
+        let budget = Budget::new(initial_limit, max_limit);
         // The largest bins first, so that no large one is left for the end
         // while the other threads idle.
-        let mut order: Vec<(u64, usize)> = self
-            .bins
-            .iter()
-            .enumerate()
-            .map(|(index, bin)| (bin.lock().map_or(0, |bin| bin.kmers), index))
-            .collect();
+        let mut order: Vec<(u64, usize)> = self.of_bins(|bin| bin.kmers).zip(0..).collect();
         order.sort_unstable_by(|a, b| b.cmp(a));
         let progress = Progress {
             order: order.into_iter().map(|(_, index)| index).collect(),
@@ -1374,17 +1096,17 @@ impl DiskCounts {
     }
 
     /// One counting thread: take bins until none are left.
-    fn count_bins<U: BinCounter>(
+    fn count_bins<K: Keys, const R: usize>(
         &self,
-        budget: &Budget<U>,
+        budget: &Budget<K, R>,
         progress: &Progress,
         merger_bytes: u64,
-        encode: &(impl Fn(usize, &mut U, &mut Output<'_>) -> io::Result<()> + Sync),
+        encode: &(impl Fn(usize, &mut Updates<K, R>, &mut Output<'_>) -> io::Result<()> + Sync),
         sender: &crossbeam_channel::Sender<BinChunk>,
         recycled: &crossbeam_channel::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let canonical = self.strand == StrandMode::Canonical;
-        let mut merger = Merger::<U::Record>::new(merger_bytes);
+        let canonical = self.strand.is_canonical();
+        let mut merger = Merger::new(merger_bytes);
         // Bins this thread still counts without merging; see below.
         let mut unmerged = 0;
         // Updates per k-mer of the last bin counted with merging, in 256ths.
@@ -1411,9 +1133,8 @@ impl DiskCounts {
                 send(Some(std::mem::replace(buffer, replacement)))
             };
             let mut output = Output::new(std::mem::take(&mut buffer), &mut hand_on);
-            let bin = &self.bins[index];
             // Taking the bin frees its blocks once it has been counted.
-            let bin = std::mem::take(&mut *bin.lock().map_err(|_| io::Error::other("poisoned"))?);
+            let bin = std::mem::take(&mut *lock(&self.bins[index]));
             let freed_bin_bytes = Self::bin_bytes(&bin);
             if bin.kmers == 0 {
                 drop(bin);
@@ -1427,9 +1148,9 @@ impl DiskCounts {
             // A bin has at most one update per k-mer. One too large for the
             // whole budget is counted in passes, each taking the k-mers whose
             // mixed key falls in one residue class.
-            let passes = U::needed(bin_kmers).div_ceil(budget.max_limit);
+            let passes = Updates::<K, R>::needed(bin_kmers).div_ceil(budget.max_limit);
             let updates_per_pass = bin_kmers.div_ceil(passes);
-            let needed = U::needed(updates_per_pass);
+            let needed = Updates::<K, R>::needed(updates_per_pass);
             let mut lease = budget.acquire(self.k, canonical, needed, || {
                 self.spill_held(progress, budget)
             })?;
@@ -1476,7 +1197,6 @@ impl DiskCounts {
             send(None)?;
             drop(bin);
             lease.release(freed_bin_bytes);
-            progress.kmers.fetch_add(bin_kmers, Ordering::Relaxed);
             // Bins are alike: where few of a bin's records were copies,
             // merging costs more than it saves, so the next bins go without
             // it until one is tried again.
@@ -1520,7 +1240,6 @@ struct Progress {
     next: AtomicUsize,
     /// Bins, from the last in order, whose blocks have been written out.
     spilled: AtomicUsize,
-    kmers: AtomicU64,
     /// Where bins are written in order, the one being written.
     turn: Mutex<usize>,
     turned: Condvar,
@@ -1557,6 +1276,8 @@ impl Drop for ReleaseTurns<'_> {
 mod tests {
     use super::*;
     use crate::Counter;
+    use crate::database::Summary;
+    use crate::histogram::Histogram;
     use std::collections::BTreeMap;
 
     /// What there is to say of these k-mers, all of which are written.
@@ -1679,11 +1400,10 @@ mod tests {
         let before = counts.temporary_bytes();
         let mut tsv = Vec::new();
         counts
-            .count::<Updates>(&mut tsv, 0, |_, updates, output| {
-                let mixer = updates.mixer();
-                updates.drain(CountFilter::default(), None, |keys, counts| {
-                    push_mixed_rows(keys, counts, k, mixer, output)
-                })
+            .count(&mut tsv, 0, |_, updates: &mut Updates, output| {
+                let shape = updates.keys();
+                let all = CountFilter::default();
+                updates.drain(all, None, |keys, counts| shape.push_rows(keys, counts, output))
             })
             .unwrap();
         assert!(

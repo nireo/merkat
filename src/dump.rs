@@ -449,9 +449,7 @@ impl Dump {
             Batch::default,
             |batch, records, _| {
                 let records = records.values.iter().zip(records.counts);
-                records
-                    .into_iter()
-                    .try_for_each(|(&value, &count)| sorter.push(batch, mixer.unmix(value), count))
+                sorter.push(batch, records.map(|(&value, &count)| (mixer.unmix(value), count)))
             },
             |mut batch| sorter.flush(&mut batch),
         )?;
@@ -681,6 +679,8 @@ fn keep(
 }
 
 /// Append the rows of keys of 33 to 128 bases.
+// Inlined into its caller, which has one for each width, it is slower.
+#[inline(never)]
 fn push_wide_rows<H: HighKey>(
     records: &Records<'_>,
     k: usize,

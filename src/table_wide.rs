@@ -69,19 +69,6 @@ pub(crate) fn unmix_folded(fold: u64, l: u64) -> u64 {
     x ^ fold ^ SEED
 }
 
-/// Extract the top `bucket_bits` (`1..=16`) bits of a key whose most
-/// significant word `top` holds `rem` (`2..=64`) valid bits above a full
-/// 64-bit word `below`.
-#[inline(always)]
-fn extract_top_bits(top: u64, below: u64, rem: u32, bucket_bits: u32) -> usize {
-    if rem >= bucket_bits {
-        (top >> (rem - bucket_bits)) as usize
-    } else {
-        let need = bucket_bits - rem;
-        ((top << need) | (below >> (64 - need))) as usize
-    }
-}
-
 /// The most bytes that a wide key has beside its value.
 pub(crate) const MAX_EXTRA: usize = 24;
 
@@ -125,8 +112,6 @@ pub(crate) trait HighKey: Copy + Eq + Hash + Send + Sync + 'static {
         // SAFETY: that has just been checked, and these bytes are written.
         unsafe { self.write_dna(lo, dna.len(), dna.as_mut_ptr()) }
     }
-    /// Extract the top `bucket_bits` (`1..=16`) of `(self, lo)` for radix bucketing.
-    fn top_bits(self, lo: u64, k: usize, bucket_bits: u32) -> usize;
     /// Lexicographic ordering of `(self, lo)` as unsigned base-4 integers.
     fn cmp_key(self, lo: u64, other_hi: Self, other_lo: u64) -> Ordering;
 }
@@ -212,11 +197,6 @@ macro_rules! impl_scalar_high_key {
             }
 
             #[inline(always)]
-            fn top_bits(self, lo: u64, k: usize, bucket_bits: u32) -> usize {
-                extract_top_bits(u64::from(self), lo, (2 * k - 64) as u32, bucket_bits)
-            }
-
-            #[inline(always)]
             fn cmp_key(self, lo: u64, other_hi: Self, other_lo: u64) -> Ordering {
                 (self, lo).cmp(&(other_hi, other_lo))
             }
@@ -295,12 +275,6 @@ impl<const N: usize> HighKey for [u64; N] {
         words[N] = lo;
         // SAFETY: guaranteed by the caller.
         unsafe { write_word_slice(at, k, &words[..=N]) }
-    }
-
-    #[inline(always)]
-    fn top_bits(self, _lo: u64, k: usize, bucket_bits: u32) -> usize {
-        let rem = (2 * k - 64 * N) as u32;
-        extract_top_bits(self[N - 1], self[N - 2], rem, bucket_bits)
     }
 
     #[inline(always)]
