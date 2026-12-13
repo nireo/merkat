@@ -32,32 +32,43 @@ SRR065390 (6.76 Gbp, 488 million distinct 31-mers):
 
 A Google Colab machine with 8 threads on 4 cores of an Intel Xeon (Broadwell) at
 2.2 GHz, which has AVX2 but not AVX-512, and 50 GB of memory. merkat is the
-default build, and KMC the 3.2.4 binary that its authors release. The reads, the
-temporary files and the outputs were all in memory, so disks play no part. Medians
-of 5 runs, which took turns; other machines on the same hardware took at most 0.1%
-of the CPU time.
+default build, KMC the 3.2.4 binary that its authors release, and
+[MKC](https://github.com/iczelia/mkc) is built from commit `7d9ebc2` and uses AVX2
+too. The reads, the temporary files and the outputs were all in memory, so disks
+play no part, and the files do not count as memory of the tools. Medians of 5
+runs; other machines on the same hardware took at most 0.1% of the CPU time.
 
-All C. elegans reads (6.76 Gbp, gzipped), 8 threads. The runs of each differ by
-less than 2%, and both tools find the same number of k-mers of every count:
+All C. elegans reads (6.76 Gbp, gzipped), 8 threads. merkat took turns first with
+KMC and then with MKC, which left its own medians within 1% of each other; the
+table has the first ones. The runs of merkat and KMC differ by less than 3%, and
+those of MKC by about 4%, but for one that took 85 s. The peak memory of MKC is from
+one more run. merkat and KMC find the same number of k-mers of every count, and MKC
+finds as many distinct k-mers, and as many in all:
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
 | merkat | **30.4 s** | 221 s | 5.8 GiB |
 | KMC | 100.3 s | 718 s | 11.2 GiB |
 | KMC, without temporary files (`-r`) | 101.4 s | 721 s | 13.9 GiB |
+| MKC | 58.0 s | 428 s | **0.8 GiB** |
 | merkat, within 4 GiB | **30.9 s** | 222 s | 2.6 GiB |
 | KMC, within 4 GiB | 98.8 s | 683 s | 3.8 GiB |
+| MKC, within 4 GiB | 57.6 s | 428 s | **0.8 GiB** |
 
-The first 10 million reads (1 Gbp) as plain FASTQ, medians of 3 runs. merkat reads
-the file on one thread more than it is told to count on, which matters most for
-few threads:
+The first 10 million reads (1 Gbp) as plain FASTQ. With 4 and 8 threads these are
+medians of 5 runs in which the tools took turns, and with 1 and 2 of 3 runs of one
+tool after the other. merkat reads the file on one thread more than it is told to
+count on, which matters most for few threads:
 
-| Threads | merkat | KMC |
-|---:|---:|---:|
-| 1 | **13.2 s** | 58.5 s |
-| 2 | **5.4 s** | 38.5 s |
-| 4 | **4.1 s** | 18.8 s |
-| 8 | **3.8 s** | 14.2 s |
+| Threads | merkat | MKC | KMC |
+|---:|---:|---:|---:|
+| 1 | **13.2 s** | 48.3 s | 58.5 s |
+| 2 | **5.4 s** | 24.3 s | 38.5 s |
+| 4 | **3.9 s** | 12.8 s | 17.7 s |
+| 8 | **3.8 s** | 10.5 s | 13.2 s |
+
+KMC is at times much slower with 8 threads: three runs of it in a row took 25 to
+39 s, for reasons we did not find, and are not in the table.
 
 What the instruction sets are worth, at 8 threads. The default build finds AVX2
 when it runs; `MERKAT_NO_AVX2` hides it. Runs on the plain reads differ by up to

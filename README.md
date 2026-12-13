@@ -33,11 +33,11 @@ Against KMC on C. elegans reads, on the same machine:
 Counting the same reads on an x86 server, with 8 threads on 4 cores of an Intel
 Xeon (Broadwell) at 2.2 GHz:
 
-| | merkat | KMC |
-|---|---:|---:|
-| Wall time | **30.4 s** | 100.3 s |
-| Peak memory | **5.8 GiB** | 11.2 GiB |
-| Wall time within 4 GiB | **30.9 s** | 98.8 s |
+| | merkat | [MKC](https://github.com/iczelia/mkc) | KMC |
+|---|---:|---:|---:|
+| Wall time | **30.4 s** | 58.0 s | 100.3 s |
+| Peak memory | 5.8 GiB | **0.8 GiB** | 11.2 GiB |
+| Wall time within 4 GiB | **30.9 s** | 57.6 s | 98.8 s |
 
 [docs/benchmarks.md](docs/benchmarks.md) has all the numbers and how they were
 measured.
