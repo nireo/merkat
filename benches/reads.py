@@ -80,7 +80,8 @@ PART = 32 << 20
 
 
 def fetch_file(name, size, md5):
-    """Download in parallel ranges (ENA is slow per connection) and check MD5."""
+    """Download in parallel ranges (ENA is slow per connection) and check MD5.
+    What is done of a download that failed is not downloaded again."""
     target = DATA / name
     if target.exists() and target.stat().st_size == size:
         print(f"{name}: already present", flush=True)
@@ -88,8 +89,13 @@ def fetch_file(name, size, md5):
     partial = target.with_name(name + ".part")
     descriptor = os.open(partial, os.O_RDWR | os.O_CREAT, 0o644)
     os.ftruncate(descriptor, size)
+    # The starts of the ranges that are there, one to a line.
+    record = partial.with_name(partial.name + "s")
+    done = set(map(int, record.read_text().split())) if record.exists() else set()
 
     def part(start):
+        if start in done:
+            return
         end = min(start + PART, size) - 1
         for attempt in range(8):
             try:
@@ -102,6 +108,8 @@ def fetch_file(name, size, md5):
                         os.pwrite(descriptor, block, offset)
                         offset += len(block)
                 if offset == end + 1:
+                    with record.open("a") as starts:
+                        starts.write(f"{start}\n")
                     return
             except OSError:
                 time.sleep(2 + attempt)
@@ -115,8 +123,9 @@ def fetch_file(name, size, md5):
         for block in iter(lambda: source.read(1 << 22), b""):
             checksum.update(block)
     if checksum.hexdigest() != md5:
-        sys.exit(f"{name}: MD5 mismatch ({checksum.hexdigest()}); delete {partial} and retry")
+        sys.exit(f"{name}: MD5 mismatch ({checksum.hexdigest()}); delete {partial}* and retry")
     partial.rename(target)
+    record.unlink()
     print(f"{name}: downloaded, MD5 verified", flush=True)
 
 

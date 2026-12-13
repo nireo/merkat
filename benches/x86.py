@@ -48,6 +48,7 @@ from dataset import ROOT, measure, positive
 DATA = ROOT / "data/celegans"
 FILES = ["SRR065390_1.fastq.gz", "SRR065390_2.fastq.gz"]
 BUILDS = WORK / "x86"
+PREBUILT = False
 X86 = platform.machine() in ("x86_64", "AMD64")
 
 
@@ -84,6 +85,8 @@ def machine():
 
 def build(name, rustflags=None, source=ROOT):
     target = BUILDS / name
+    if PREBUILT:
+        return target / "release/merkat"
     environment = dict(os.environ, CARGO_TARGET_DIR=str(target))
     # Even if empty, it would replace the flags of .cargo/config.toml.
     environment.pop("RUSTFLAGS", None)
@@ -251,7 +254,7 @@ def check_histograms(merkat, kmc, inputs, threads):
 
 
 def main():
-    global DATA, INPUTS, OUT, TMP
+    global DATA, INPUTS, OUT, TMP, PREBUILT
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--experiments", nargs="+",
@@ -263,6 +266,8 @@ def main():
     parser.add_argument("--rounds", type=positive, default=5)
     parser.add_argument("--ram", type=Path, metavar="DIRECTORY",
                         help="keep reads, temporary files and output here, in memory")
+    parser.add_argument("--prebuilt", action="store_true",
+                        help="use the builds that are in target/compare/x86 as they are")
     parser.add_argument("--kmc", type=Path, default=WORK / "tools/kmc/bin/kmc")
     parser.add_argument("--output", type=Path, default=WORK / "x86-results.json")
     args = parser.parse_args()
@@ -270,6 +275,7 @@ def main():
     missing = [name for name in FILES if not (DATA / name).exists()]
     if missing:
         sys.exit(f"missing {', '.join(missing)} under {DATA}; run benches/reads.py --fetch first")
+    PREBUILT = args.prebuilt
     if args.ram:
         INPUTS, OUT, TMP = (args.ram / name for name in ("inputs", "out", "tmp"))
     for directory in (INPUTS, OUT, TMP, BUILDS):
