@@ -213,6 +213,16 @@ def quietly(*command):
                    stderr=subprocess.DEVNULL)
 
 
+def digest(path):
+    """SHA-256 of a file, in pieces: Linux counts the most memory this script
+    ever had as the peak of every tool it starts after that."""
+    found = hashlib.sha256()
+    with open(path, "rb") as file:
+        while piece := file.read(1 << 20):
+            found.update(piece)
+    return found.hexdigest()
+
+
 def check_outputs(builds, kmc, mkc, sample):
     """Every build, and KMC, count the sample to the same sorted output."""
     print("\nchecking that all builds give identical output", flush=True)
@@ -225,20 +235,20 @@ def check_outputs(builds, kmc, mkc, sample):
                                    env={**os.environ, **environment(name)})
         if completed.returncode:
             sys.exit(f"{name}: exit {completed.returncode}: {completed.stderr.strip()}")
-        digests[name] = hashlib.sha256(out.read_bytes()).hexdigest()
+        digests[name] = digest(out)
         out.unlink()
     if kmc:
         out = OUT / "check-kmc.tsv"
         quietly(*kmc_command(kmc, [sample], 4))
         quietly(kmc.with_name("kmc_tools"), "transform", OUT / "x86_kmc", "dump", "-s", out)
-        digests["kmc"] = hashlib.sha256(out.read_bytes()).hexdigest()
+        digests["kmc"] = digest(out)
         out.unlink()
     if mkc:
         out = OUT / "check-mkc.tsv"
         quietly(*mkc_command(mkc, [sample], 4))
         subprocess.run(f"'{mkc}' dump '{OUT / 'x86.mkc'}' | tr ' ' '\\t' | sort > '{out}'",
                        shell=True, check=True, env={**os.environ, "LC_ALL": "C"})
-        digests["mkc"] = hashlib.sha256(out.read_bytes()).hexdigest()
+        digests["mkc"] = digest(out)
         out.unlink()
     for label, value in digests.items():
         print(f"  {label:<16} {value[:16]}")
