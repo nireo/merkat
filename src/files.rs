@@ -1,4 +1,4 @@
-//! What the command and the bindings to Python and R share about the files
+//! What the command and the bindings to other languages share about the files
 //! they read and write, and the resources they work with. Not a public API.
 
 use std::fs::File;

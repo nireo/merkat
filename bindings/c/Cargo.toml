@@ -1,0 +1,18 @@
+[package]
+name = "merkat-c"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# libmerkat.so, .dylib or .dll, and libmerkat.a. Rust code uses the crate itself.
+[lib]
+name = "merkat"
+crate-type = ["cdylib", "staticlib"]
+doc = false
+
+[dependencies]
+counting = { package = "merkat", path = "../.." }
+
+# Stripping breaks libraries on macOS 27+ (rust-lang/rust#157750).
+[profile.release]
+strip = false

@@ -5,7 +5,7 @@ counter written in Rust, built with [extendr](https://extendr.github.io).
 
 ## Installation
 
-Requires Rust (`rustc` >= 1.85 and `cargo`):
+Requires Rust (`rustc` >= 1.88 and `cargo`):
 
 ```sh
 R CMD INSTALL bindings/r

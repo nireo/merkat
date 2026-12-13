@@ -2,7 +2,7 @@
 
 merkat counts k-mers in DNA: every substring of length k, and how often it
 occurs. Counts are exact. It reads FASTA and FASTQ, gzipped or not, and BAM,
-and works from the command line, Rust, Python and R.
+and works from the command line, Rust, Python, R, C and C++.
 
 It is made for ordinary machines. It stays within the memory you give it, and
 puts what does not fit in a temporary file.
@@ -76,11 +76,12 @@ merkat convert counts.kmc_pre -o counts.merkat
   `profile`, which writes the count of every k-mer of every read. `merkat
   <command> --help` explains each one, with examples.
 
-## Python and R
+## Python, R, C and C++
 
 ```sh
 cd bindings/python && maturin develop --release
 R CMD INSTALL bindings/r
+make -C bindings/c install
 ```
 
 ```python
@@ -97,8 +98,16 @@ counts <- merkat_count_files(c("sample_R1.fastq.gz", "sample_R2.fastq.gz"), k = 
 counts["ACGTACGTACGTACGTACGTACGTACGTACG"]
 ```
 
-Both can do what the command line does; their READMEs show how, for
-[Python](bindings/python/README.md) and [R](bindings/r/README.md).
+```cpp
+#include <merkat.hpp>
+
+merkat::Counter counts = merkat::count_files({"sample_R1.fastq.gz", "sample_R2.fastq.gz"}, 31);
+counts["ACGTACGTACGTACGTACGTACGTACGTACG"];
+```
+
+They can do nearly all that the command line does; their READMEs show how, for
+[Python](bindings/python/README.md), [R](bindings/r/README.md), and
+[C and C++](bindings/c/README.md).
 
 ## Rust
 

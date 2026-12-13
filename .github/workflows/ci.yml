@@ -35,6 +35,7 @@ jobs:
           workspaces: |
             . -> target
             bindings/python -> target
+            bindings/c -> target
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
       # Code for AVX2 is in every x86-64 build and chosen when it runs, but
@@ -56,6 +57,11 @@ jobs:
       - name: Clippy for the Python bindings
         working-directory: bindings/python
         run: cargo clippy --locked --release --all-targets -- -D warnings
+      - name: Clippy for the C bindings
+        working-directory: bindings/c
+        run: |
+          cargo clippy --locked --release --all-targets -- -D warnings
+          cargo clippy --locked --release --target x86_64-pc-windows-msvc -- -D warnings
 
   test:
     name: Test (${{ matrix.name }})
@@ -133,6 +139,35 @@ jobs:
           pip install maturin pytest numpy
           maturin develop --release
           pytest -q tests
+
+  c:
+    name: C and C++ bindings (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/c -> target
+      - name: Build and test
+        working-directory: bindings/c
+        run: |
+          cargo test --locked --release
+          make test
+      - name: Install, and build with what was installed
+        working-directory: bindings/c
+        run: |
+          make install PREFIX="$RUNNER_TEMP/merkat"
+          root="$RUNNER_TEMP/merkat"
+          c++ -std=c++17 examples/lookup.cpp -I"$root/include" -L"$root/lib" -lmerkat \
+            -Wl,-rpath,"$root/lib" -o "$RUNNER_TEMP/lookup"
+          "$RUNNER_TEMP/lookup" missing.merkat ACGT 2>&1 | grep "No such file"
 
   r:
     name: R bindings
