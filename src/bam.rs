@@ -13,6 +13,7 @@ use std::io::{self, BufRead, Read};
 
 use crate::input::NO_HEADER;
 use crate::invalid;
+use crate::simd::{Simd, vectorized};
 
 /// How a file starts, once it is decompressed.
 pub(crate) const MAGIC: [u8; 4] = *b"BAM\x01";
@@ -81,13 +82,13 @@ impl<'a> Sequenced<'a> {
         let start = output.len();
         let reverse = self.flags & REVERSE != 0;
         output.reserve(self.length + STEP);
-        // SAFETY: there is room for the bases and a step more, which is less
+        let to = output.spare_capacity_mut().as_mut_ptr().cast();
+        let bases = if reverse { &COMPLEMENTS } else { &BASES };
+        // SAFETY: there is room for the bases and a step more, which is more
         // than what is written past them.
-        unsafe {
-            let to = output.as_mut_ptr().add(start);
-            unpack(self.packed, if reverse { &COMPLEMENTS } else { &BASES }, to);
-            output.set_len(start + self.length);
-        }
+        vectorized!(simd => unsafe { unpack(simd, self.packed, bases, to) });
+        // SAFETY: so many have just been written.
+        unsafe { output.set_len(start + self.length) };
         if reverse {
             output[start..].reverse();
         }
@@ -125,12 +126,12 @@ impl<'a> Sequenced<'a> {
 /// # Safety
 /// `output` has room for `STEP` bases more than `packed` holds.
 #[inline(always)]
-unsafe fn unpack(packed: &[u8], bases: &[u8; 16], mut output: *mut u8) {
+unsafe fn unpack(simd: impl Simd, packed: &[u8], bases: &[u8; 16], mut output: *mut u8) {
     let mut steps = packed.chunks_exact(STEP / 2);
     for step in &mut steps {
         // SAFETY: guaranteed by the caller; so many bytes are written.
         unsafe {
-            unpack_step(step.try_into().expect("as many"), bases, output);
+            unpack_step(simd, step.try_into().expect("as many"), bases, output);
             output = output.add(STEP);
         }
     }
@@ -139,14 +140,14 @@ unsafe fn unpack(packed: &[u8], bases: &[u8; 16], mut output: *mut u8) {
         let mut step = [0; STEP / 2];
         step[..rest.len()].copy_from_slice(rest);
         // SAFETY: less than a step is written past the bases.
-        unsafe { unpack_step(&step, bases, output) };
+        unsafe { unpack_step(simd, &step, bases, output) };
     }
 }
 
 /// [`unpack`] 32 bases.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn unpack_step(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
+unsafe fn unpack_step(_: impl Simd, packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
     use core::arch::aarch64::*;
     // SAFETY: NEON is part of the baseline, and the caller has the room.
     unsafe {
@@ -158,11 +159,20 @@ unsafe fn unpack_step(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn unpack_step(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
+unsafe fn unpack_step<S: Simd>(
+    _: S,
+    packed: &[u8; STEP / 2],
+    bases: &[u8; 16],
+    output: *mut u8,
+) {
     use core::arch::x86_64::*;
-    // SAFETY: the target has SSSE3, and the caller has the room.
+    if !S::AVX2 && cfg!(not(target_feature = "ssse3")) {
+        // SAFETY: guaranteed by the caller.
+        return unsafe { unpack_pairs(packed, bases, output) };
+    }
+    // SAFETY: there is SSSE3, and the caller has the room.
     unsafe {
         let bases = _mm_loadu_si128(bases.as_ptr().cast());
         let packed = _mm_loadu_si128(packed.as_ptr().cast());
@@ -174,12 +184,17 @@ unsafe fn unpack_step(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8
     }
 }
 
-#[cfg(not(any(
-    target_arch = "aarch64",
-    all(target_arch = "x86_64", target_feature = "ssse3")
-)))]
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline(always)]
-unsafe fn unpack_step(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
+unsafe fn unpack_step(_: impl Simd, packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { unpack_pairs(packed, bases, output) };
+}
+
+/// [`unpack_step`] where there is no byte shuffle.
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn unpack_pairs(packed: &[u8; STEP / 2], bases: &[u8; 16], output: *mut u8) {
     for (index, &pair) in packed.iter().enumerate() {
         let pair = [bases[usize::from(pair >> 4)], bases[usize::from(pair & 15)]];
         // SAFETY: the caller has the room.
@@ -368,6 +383,7 @@ mod tests {
     use std::io::{BufReader, Cursor};
 
     use super::*;
+    use crate::simd::Built;
     use crate::bgzf::tests::bgzip;
     use crate::reads::{Action, Filter, Limit};
     use crate::testing::{
@@ -527,10 +543,15 @@ mod tests {
         let packed: Vec<u8> = (0..=255).collect();
         for (bases, other) in [(&BASES, &COMPLEMENTS), (&COMPLEMENTS, &BASES)] {
             for length in 0..packed.len() {
+                let packed = &packed[..length];
                 let mut output = vec![b'!'; 2 * length + STEP + 1];
+                let mut built = output.clone();
                 // SAFETY: there is room for a step more.
-                unsafe { unpack(&packed[..length], bases, output.as_mut_ptr()) };
-                let expected = packed[..length].iter().flat_map(|pair| {
+                unsafe { unpack(Built, packed, bases, built.as_mut_ptr()) };
+                // SAFETY: as above.
+                vectorized!(simd => unsafe { unpack(simd, packed, bases, output.as_mut_ptr()) });
+                assert!(output == built);
+                let expected = packed.iter().flat_map(|pair| {
                     [bases[usize::from(pair >> 4)], bases[usize::from(pair & 15)]]
                 });
                 assert!(

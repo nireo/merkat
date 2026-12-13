@@ -150,11 +150,11 @@ Breaking it again is fine: older versions are no longer read either.
 - **Missing:** releases. `Cargo.toml` lacks the description and license that
   crates.io requires.
 - **Done:** CI: clippy, tests on Linux x86-64 (SSE2, AVX2), Linux Arm and macOS,
-  ASan, and the Python and R bindings.
+  ASan, and the Python and R bindings. One x86 binary that picks AVX2 when it
+  runs.
 - **Add:** release binaries for Linux, macOS and Windows; crates.io; wheels on
   PyPI for every platform (the module is abi3, so one per platform serves every
-  Python); a Bioconda recipe; R from r-universe; one x86 binary that picks AVX2
-  when it runs.
+  Python); a Bioconda recipe; R from r-universe.
 - **Better:** `pip install` and `conda install` with nothing to compile. KMC's
   Python module must be compiled by the user and is, by its README, very slow.
 

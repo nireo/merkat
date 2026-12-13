@@ -7,6 +7,7 @@ use super::{
     hash_whole, unpack_bases,
 };
 use crate::block::{Block, MAX_RECORDS, SLACK};
+use crate::simd::vectorized;
 use crate::sink::{Output, push_row};
 use crate::table::{Mixer, PackedCounts};
 use crate::table_wide::{HighKey, PackedCountsWide, unmix_lo};
@@ -229,6 +230,11 @@ impl Decoded {
     /// Decode a block, and return how many records it has.
     #[inline(always)]
     pub(crate) fn decode(&mut self, block: &Block<'_>, base: u64) -> io::Result<usize> {
+        vectorized!(_simd => self.decode_with(block, base))
+    }
+
+    #[inline(always)]
+    fn decode_with(&mut self, block: &Block<'_>, base: u64) -> io::Result<usize> {
         let n = block
             .values(base, &mut self.values)
             .ok_or_else(|| invalid("invalid keys in database section"))?;

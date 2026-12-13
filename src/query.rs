@@ -7,9 +7,10 @@ use std::io::{self, Write};
 
 use crate::database::Summary;
 use crate::histogram::{Histogram, Tallies, Tally};
+use crate::simd::{Simd, vectorized};
 use crate::sink::{push_mixed_rows, push_row, write_ordered};
-use crate::table::PackedCounts;
-use crate::table_wide::{HighKey, PackedCountsWide};
+use crate::table::{CompactTable, PackedCounts};
+use crate::table_wide::{CompactTableWide, HighKey, PackedCountsWide};
 use crate::{Counter, Counts, DNA_BASES, StrandMode, decode_packed, dispatch_wide};
 
 /// Prefetch distance for batched queries.
@@ -173,13 +174,48 @@ pub(crate) fn normalize_bytes<'a>(
     Some(fwd.as_slice())
 }
 
-/// The count of each of `routed` in order, which `get` reads where it was
-/// routed to, and 0 of those that were not. They are routed a batch at a
-/// time, and `prefetch` asks for what is read [`QUERY_AHEAD`] later.
-fn get_routed<R: Copy>(
-    mut routed: impl Iterator<Item = Option<R>>,
-    prefetch: impl Fn(R),
-    get: impl Fn(R) -> u64,
+/// A table that keys are looked up in.
+trait Lookup {
+    /// What a key is in it.
+    type Key: Copy;
+    fn prefetch(&self, simd: impl Simd, key: Self::Key);
+    fn get(&self, simd: impl Simd, key: Self::Key) -> u64;
+}
+
+impl Lookup for CompactTable {
+    type Key = u64;
+
+    #[inline(always)]
+    fn prefetch(&self, simd: impl Simd, key: u64) {
+        self.prefetch(simd, key);
+    }
+
+    #[inline(always)]
+    fn get(&self, simd: impl Simd, key: u64) -> u64 {
+        self.get(simd, key)
+    }
+}
+
+impl<H: HighKey> Lookup for CompactTableWide<H> {
+    type Key = (u64, H);
+
+    #[inline(always)]
+    fn prefetch(&self, simd: impl Simd, (l_rem, _): (u64, H)) {
+        self.prefetch(simd, l_rem);
+    }
+
+    #[inline(always)]
+    fn get(&self, simd: impl Simd, (l_rem, hi): (u64, H)) -> u64 {
+        self.get(simd, l_rem, hi)
+    }
+}
+
+/// The count of each of `routed` in order, in the table of `tables` that it
+/// was routed to, and 0 of those that were not. They are routed a batch at a
+/// time, and what is read [`QUERY_AHEAD`] later is asked for.
+fn get_routed<T: Lookup>(
+    tables: &[T],
+    mut routed: impl Iterator<Item = Option<(usize, T::Key)>>,
 ) -> Vec<u64> {
     let mut out = Vec::with_capacity(routed.size_hint().0);
     let mut batch = Vec::with_capacity(QUERY_CHUNK);
@@ -189,23 +225,23 @@ fn get_routed<R: Copy>(
         if batch.is_empty() {
             return out;
         }
-        for (index, &entry) in batch.iter().enumerate() {
-            if let Some(&Some(ahead)) = batch.get(index + QUERY_AHEAD) {
-                prefetch(ahead);
+        vectorized!(simd => {
+            for (index, &entry) in batch.iter().enumerate() {
+                if let Some(&Some((table, key))) = batch.get(index + QUERY_AHEAD) {
+                    tables[table].prefetch(simd, key);
+                }
+                out.push(match entry {
+                    Some((table, key)) => tables[table].get(simd, key),
+                    None => 0,
+                });
             }
-            out.push(entry.map_or(0, &get));
-        }
+        });
     }
 }
 
 /// The count of each packed key in order, and 0 where there is none.
 fn get_packed_keys(counts: &PackedCounts, keys: impl Iterator<Item = Option<u64>>) -> Vec<u64> {
-    let tables = counts.tables();
-    get_routed(
-        keys.map(|key| key.map(|key| counts.route(key))),
-        |(partition, remainder)| tables[partition].prefetch(remainder),
-        |(partition, remainder)| tables[partition].get(remainder),
-    )
+    get_routed(counts.tables(), keys.map(|key| key.map(|key| counts.route(key))))
 }
 
 /// Fold each of `tables` into a `T` with `visit`, a run of them on every
@@ -379,16 +415,12 @@ impl Counter {
                 get_packed_keys(counts, kmers.map(|kmer| pack_kmer64(whole(kmer)?, strand)))
             }
             Counts::Wide(counts) => dispatch_wide!(counts, c, WORDS => {
-                let tables = c.tables();
-                get_routed(
-                    kmers.map(|kmer| {
-                        let (hi, lo) = pack_words::<WORDS, _>(whole(kmer)?, strand)?;
-                        let (partition, l_rem) = c.route(hi, lo);
-                        Some((partition, l_rem, hi))
-                    }),
-                    |(partition, l_rem, _)| tables[partition].prefetch(l_rem),
-                    |(partition, l_rem, hi)| tables[partition].get(l_rem, hi),
-                )
+                let routed = kmers.map(|kmer| {
+                    let (hi, lo) = pack_words::<WORDS, _>(whole(kmer)?, strand)?;
+                    let (partition, l_rem) = c.route(hi, lo);
+                    Some((partition, (l_rem, hi)))
+                });
+                get_routed(c.tables(), routed)
             }),
             Counts::Bytes(counts) => {
                 let (mut fwd, mut rev) = (Vec::new(), Vec::new());

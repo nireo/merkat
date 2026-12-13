@@ -127,8 +127,9 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-On x86-64, builds in this repository target x86-64-v2 (SSE4.2 and POPCNT,
-any processor since 2009; see `.cargo/config.toml`).
-`RUSTFLAGS="-C target-cpu=native"` builds for the machine's own vector
-instructions, such as AVX2 or AVX-512, and `-C target-cpu=x86-64` for the
-oldest.
+On x86-64, one build runs on every processor: its hot loops use AVX2 and BMI2
+where it finds them when it runs (`MERKAT_NO_AVX2=1` turns that off). The rest
+targets x86-64-v2 in this repository (SSE4.2 and POPCNT, any processor since
+2009; see `.cargo/config.toml`), and the plain x86-64 level when installed with
+`cargo install`. `RUSTFLAGS="-C target-cpu=native"` builds for one machine,
+and is the only way to use AVX-512.

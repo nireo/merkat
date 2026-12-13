@@ -17,6 +17,7 @@ use crate::database::{
     DatabaseHeader, Decoded, HEADER_BYTES, Keys, Kind, PART_HEADER, PartHeader, Positioned, Section,
     Sections, Summary, Tail, unpack_bases,
 };
+use crate::simd::vectorized;
 use crate::sink::{Output, push_mixed_rows, push_row, push_wide_row, push_word_rows};
 use crate::convert::{LongKeys, first_bits};
 use crate::sorted::{self, Batch, LongBatch, LongSorter, Sorter};
@@ -633,7 +634,9 @@ fn decode_run(
             let mut kept = n;
             if !filter.is_all() {
                 kept_extra.clear();
-                kept = keep(decoded, n, filter, extra, size, &mut kept_extra);
+                kept = vectorized!(_simd => {
+                    keep(decoded, n, filter, extra, size, &mut kept_extra)
+                });
                 extra = &kept_extra;
             }
             visit(Records {

@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 
 use crate::histogram::Tally;
+use crate::simd::{Built, Simd, vectorized};
 use crate::{CountFilter, Error};
 
 pub(crate) const C1: u64 = 0xbf58_476d_1ce4_e5b9;
@@ -466,14 +467,14 @@ pub(crate) const MASK_BITS: u32 = 8;
 /// Per-slot masks (see `MASK_BITS`) of slots equal to `key` after clearing
 /// their count bits, and of empty slots.
 ///
-/// On x86-64 the widest instruction set enabled for the build is used:
-/// AVX-512 compares a whole bucket at once, AVX2 half of it, and SSE a
-/// quarter (with a 64-bit compare from SSE4.1, in the x86-64-v2 level that
-/// `.cargo/config.toml` builds for by default). Unaligned loads have zero
-/// penalty on aligned addresses and keep this safe for 8-byte-aligned wide
-/// buckets as well. Build with `-C target-cpu=native` (or `x86-64-v3`,
-/// `x86-64-v4`) to select the wider ones; the choice is made at compile time
-/// so that the comparison stays inlined in every update loop.
+/// On x86-64, AVX-512 compares a whole bucket at once, AVX2 half of it, and
+/// SSE a quarter (with a 64-bit compare from SSE4.1, in the x86-64-v2 level
+/// that `.cargo/config.toml` builds for by default). `simd` says whether there
+/// is AVX2: loops over many keys are compiled with and without it (see
+/// `crate::simd`), so that the comparison stays inlined in them. AVX-512 is
+/// used by builds for processors that have it (`-C target-cpu=native` or
+/// `x86-64-v4`). Unaligned loads have zero penalty on aligned addresses and
+/// keep this safe for 8-byte-aligned wide buckets as well.
 ///
 /// On Skylake-SP and Cascade Lake, any 512-bit instruction lowers the core's
 /// clock for the following milliseconds, and this compare runs on every
@@ -483,7 +484,12 @@ pub(crate) const MASK_BITS: u32 = 8;
 /// AVX-512 build beats an `x86-64-v3` (AVX2) build on those processors has
 /// to be measured.
 #[inline(always)]
-pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (u64, u64) {
+pub(crate) fn bucket_masks_8<S: Simd>(
+    _simd: S,
+    slots_arr: &[u64; 8],
+    key: u64,
+    key_mask: u64,
+) -> (u64, u64) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is mandatory on aarch64, and the slice holds 8 u64s.
     unsafe {
@@ -525,32 +531,12 @@ pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (
         let empty = _mm512_testn_epi64_mask(slots, slots);
         (u64::from(matches), u64::from(empty))
     }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512f")
-    ))]
-    // SAFETY: AVX2 is enabled; unaligned loads need no 32-byte alignment.
-    unsafe {
-        use core::arch::x86_64::*;
-        let pointer = slots_arr.as_ptr().cast::<__m256i>();
-        let (low, high) = (
-            _mm256_loadu_si256(pointer),
-            _mm256_loadu_si256(pointer.add(1)),
-        );
-        let key = _mm256_set1_epi64x(key as i64);
-        let key_mask = _mm256_set1_epi64x(key_mask as i64);
-        let zero = _mm256_setzero_si256();
-        // One bit per 64-bit lane.
-        let bits = |equal| _mm256_movemask_pd(_mm256_castsi256_pd(equal)) as u32 as u64;
-        let matches = |slots| bits(_mm256_cmpeq_epi64(_mm256_and_si256(slots, key_mask), key));
-        let empty = |slots| bits(_mm256_cmpeq_epi64(slots, zero));
-        (
-            matches(low) | (matches(high) << 4),
-            empty(low) | (empty(high) << 4),
-        )
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f")))]
+    if S::AVX2 {
+        // SAFETY: there is AVX2; the loads need no 32-byte alignment.
+        return unsafe { halves(slots_arr, key, key_mask) };
     }
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f")))]
     // SAFETY: SSE2 is part of the x86-64 baseline, and SSE4.1 is used only
     // where it is enabled; unaligned loads need no 16-byte alignment.
     unsafe {
@@ -588,6 +574,35 @@ pub(crate) fn bucket_masks_8(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (
     }
 }
 
+/// [`bucket_masks_8`] with AVX2.
+///
+/// # Safety
+/// The processor must have it.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512f")))]
+#[inline(always)]
+unsafe fn halves(slots_arr: &[u64; 8], key: u64, key_mask: u64) -> (u64, u64) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        use core::arch::x86_64::*;
+        let pointer = slots_arr.as_ptr().cast::<__m256i>();
+        let (low, high) = (
+            _mm256_loadu_si256(pointer),
+            _mm256_loadu_si256(pointer.add(1)),
+        );
+        let key = _mm256_set1_epi64x(key as i64);
+        let key_mask = _mm256_set1_epi64x(key_mask as i64);
+        let zero = _mm256_setzero_si256();
+        // One bit per 64-bit lane.
+        let bits = |equal| _mm256_movemask_pd(_mm256_castsi256_pd(equal)) as u32 as u64;
+        let matches = |slots| bits(_mm256_cmpeq_epi64(_mm256_and_si256(slots, key_mask), key));
+        let empty = |slots| bits(_mm256_cmpeq_epi64(slots, zero));
+        (
+            matches(low) | (matches(high) << 4),
+            empty(low) | (empty(high) << 4),
+        )
+    }
+}
+
 /// Hint that the cache line at `pointer` will soon be read.
 #[inline(always)]
 pub(crate) fn prefetch_read<T>(pointer: *const T) {
@@ -611,7 +626,7 @@ pub(crate) fn prefetch_read<T>(pointer: *const T) {
 
 /// Hint that the cache line at `pointer` will soon be written.
 #[inline(always)]
-pub(crate) fn prefetch<T>(pointer: *const T) {
+pub(crate) fn prefetch<S: Simd, T>(_simd: S, pointer: *const T) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: a prefetch is a hint; it never faults or changes memory.
     unsafe {
@@ -628,29 +643,24 @@ pub(crate) fn prefetch<T>(pointer: *const T) {
     //
     // LLVM emits PREFETCHW only where the `prfchw` feature is enabled, which
     // `-C target-cpu=x86-64-v3` and `x86-64-v4` do not do: there it falls back
-    // to PREFETCHT0. So AVX2 builds emit it themselves. Every processor with
-    // AVX2 runs it: Broadwell and later and all of AMD's have the feature,
+    // to PREFETCHT0. So where there is AVX2 it is emitted here. Every processor
+    // with AVX2 runs it: Broadwell and later and all of AMD's have the feature,
     // and Haswell, which does not report it, runs the instruction as a no-op.
-    #[cfg(all(
-        target_arch = "x86_64",
-        any(target_feature = "avx2", target_feature = "prfchw")
-    ))]
-    // SAFETY: as above; the instruction exists on every processor that
-    // runs this build.
-    unsafe {
-        core::arch::asm!(
-            "prefetchw [{0}]",
-            in(reg) pointer,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(any(target_feature = "avx2", target_feature = "prfchw"))
-    ))]
-    // SAFETY: as above; SSE is part of the x86_64 baseline.
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_ET0);
+    #[cfg(target_arch = "x86_64")]
+    if S::AVX2 || cfg!(target_feature = "prfchw") {
+        // SAFETY: as above; the processor has the instruction.
+        unsafe {
+            core::arch::asm!(
+                "prefetchw [{0}]",
+                in(reg) pointer,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+    } else {
+        // SAFETY: as above; SSE is part of the x86_64 baseline.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(pointer.cast::<i8>(), core::arch::x86_64::_MM_HINT_ET0);
+        }
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let _ = pointer;
@@ -746,9 +756,9 @@ impl CompactTable {
 
     /// Prefetch the home bucket of `remainder`, if the table is allocated.
     #[inline(always)]
-    pub(crate) fn prefetch(&self, remainder: u64) {
+    pub(crate) fn prefetch(&self, simd: impl Simd, remainder: u64) {
         if !self.buckets.is_empty() {
-            prefetch(self.buckets.as_ptr().wrapping_add(self.home(remainder)));
+            prefetch(simd, self.buckets.as_ptr().wrapping_add(self.home(remainder)));
         }
     }
 
@@ -768,11 +778,11 @@ impl CompactTable {
 
     /// Which of the slots holds `remainder`, if any does.
     #[inline(always)]
-    pub(crate) fn slot_of(&self, remainder: u64) -> Option<usize> {
+    pub(crate) fn slot_of(&self, simd: impl Simd, remainder: u64) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
-        let (found, slot) = self.find(remainder);
+        let (found, slot) = self.find(simd, remainder);
         found.then_some(slot)
     }
 
@@ -859,15 +869,15 @@ impl CompactTable {
     /// Locate `remainder`: `(true, slot)` if present, otherwise
     /// `(false, first empty slot)` on its probe path.
     #[inline(always)]
-    fn find(&self, remainder: u64) -> (bool, usize) {
+    fn find(&self, simd: impl Simd, remainder: u64) -> (bool, usize) {
         let key = remainder << self.layout.count_bits;
         let key_mask = !self.layout.count_marker();
         let mut bucket = self.home(remainder);
         loop {
             // SAFETY: `home` is below the bucket count, and the wrap below
             // keeps `bucket` in bounds; the load factor guarantees an empty slot.
-            let (matches, empty) =
-                bucket_masks_8(&unsafe { self.buckets.get_unchecked(bucket) }.0, key, key_mask);
+            let slots = &unsafe { self.buckets.get_unchecked(bucket) }.0;
+            let (matches, empty) = bucket_masks_8(simd, slots, key, key_mask);
             // Slots fill left to right and are never removed, so a stored key
             // precedes every empty slot; clear empties that compare equal to 0.
             let matches = matches & !empty;
@@ -907,6 +917,7 @@ impl CompactTable {
     #[inline(always)]
     pub(crate) fn add(
         &mut self,
+        simd: impl Simd,
         remainder: u64,
         delta: u64,
         overflow: Overflow,
@@ -916,7 +927,7 @@ impl CompactTable {
             self.grow()?;
         }
         let (marker, count_bits) = (self.layout.count_marker(), self.layout.count_bits);
-        let (found, index) = self.find(remainder);
+        let (found, index) = self.find(simd, remainder);
         // SAFETY: `find` returns an in-bounds slot.
         let slot_ref = unsafe { self.slot_mut(index) };
         let slot = *slot_ref;
@@ -980,14 +991,20 @@ impl CompactTable {
 
     /// Insert a key known to the caller only by remainder, failing with
     /// `Ok(false)` instead of adding if it is already present.
-    pub(crate) fn insert_new(&mut self, remainder: u64, count: u64) -> Result<bool, Error> {
+    #[inline(always)]
+    pub(crate) fn insert_new(
+        &mut self,
+        simd: impl Simd,
+        remainder: u64,
+        count: u64,
+    ) -> Result<bool, Error> {
         if self.len >= self.grow_at {
             self.grow()?;
         }
-        if self.find(remainder).0 {
+        if self.find(simd, remainder).0 {
             return Ok(false);
         }
-        self.add(remainder, count, Overflow::Reject)?;
+        self.add(simd, remainder, count, Overflow::Reject)?;
         Ok(true)
     }
 
@@ -1057,11 +1074,11 @@ impl CompactTable {
 
     /// Return the count of `remainder`, or `0` if not present.
     #[inline(always)]
-    pub(crate) fn get(&self, remainder: u64) -> u64 {
+    pub(crate) fn get(&self, simd: impl Simd, remainder: u64) -> u64 {
         if self.len == 0 {
             return 0;
         }
-        let (found, index) = self.find(remainder);
+        let (found, index) = self.find(simd, remainder);
         if !found {
             return 0;
         }
@@ -1112,7 +1129,7 @@ impl CompactTable {
         self.overflow.clear();
         self.len = 0;
         for remainder in entries {
-            self.add(remainder, count, Overflow::Reject).unwrap();
+            self.add(Built, remainder, count, Overflow::Reject).unwrap();
         }
     }
 }
@@ -1303,13 +1320,13 @@ impl PackedCounts {
     #[inline(always)]
     pub(crate) fn get(&self, key: u64) -> u64 {
         let (partition, remainder) = self.route(key);
-        self.tables[partition].get(remainder)
+        self.tables[partition].get(Built, remainder)
     }
 
     /// Add `delta` to `key`, leaving its count unchanged on overflow.
     pub(crate) fn add_key(&mut self, key: u64, delta: u64) -> Result<(), Error> {
         let (partition, remainder) = self.route(key);
-        self.tables[partition].add(remainder, delta, Overflow::Reject)
+        self.tables[partition].add(Built, remainder, delta, Overflow::Reject)
     }
 
     /// Insert keys that a table does not have, given as their remainders
@@ -1334,17 +1351,19 @@ impl PackedCounts {
         if !scattered {
             table.try_reserve(entries.len())?;
         }
-        for batch in entries.chunks(32) {
-            if scattered {
-                batch.iter().for_each(|&(remainder, _)| table.prefetch(remainder));
-            }
-            for &(remainder, count) in batch {
-                if !table.insert_new(remainder, count)? {
-                    return Ok(false);
+        vectorized!(simd => {
+            for batch in entries.chunks(32) {
+                if scattered {
+                    batch.iter().for_each(|&(remainder, _)| table.prefetch(simd, remainder));
+                }
+                for &(remainder, count) in batch {
+                    if !table.insert_new(simd, remainder, count)? {
+                        return Ok(false);
+                    }
                 }
             }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     /// One partition's `(mixed key, count)` pairs in ascending order of the
@@ -1482,14 +1501,17 @@ impl OrderedAdder<'_> {
                 mixed & layout.remainder_mask(),
             )
         };
-        let result = (0..self.pending.len()).try_for_each(|index| {
-            if let Some(&(ahead, _)) = self.pending.get(index + AHEAD) {
-                let (partition, remainder) = split(ahead);
-                tables[partition].prefetch(remainder);
+        let result = vectorized!(simd => {
+            for index in 0..self.pending.len() {
+                if let Some(&(ahead, _)) = self.pending.get(index + AHEAD) {
+                    let (partition, remainder) = split(ahead);
+                    tables[partition].prefetch(simd, remainder);
+                }
+                let (mixed, delta) = self.pending[index];
+                let (partition, remainder) = split(mixed);
+                tables[partition].add(simd, remainder, delta, Overflow::Saturate)?;
             }
-            let (mixed, delta) = self.pending[index];
-            let (partition, remainder) = split(mixed);
-            tables[partition].add(remainder, delta, Overflow::Saturate)
+            Ok(())
         });
         self.pending.clear();
         result
@@ -1579,7 +1601,10 @@ mod tests {
                         }
                     };
                 }
-                let (matches, empty) = bucket_masks_8(&bucket.0, key, key_mask);
+                let built = bucket_masks_8(Built, &bucket.0, key, key_mask);
+                let (matches, empty) =
+                    vectorized!(simd => bucket_masks_8(simd, &bucket.0, key, key_mask));
+                assert_eq!(built, (matches, empty));
                 for (index, &slot) in bucket.0.iter().enumerate() {
                     let shift = index as u32 * MASK_BITS;
                     let expected = |set: bool| if set { slot_mask } else { 0 };

@@ -48,6 +48,7 @@ use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::query::{CountFilter, revcomp64};
 use crate::routes::{Routes, WideRoutes, on_threads};
 use crate::sink::{push_mixed_rows, push_word_rows, write_ordered};
+use crate::simd::{Built, Simd, vectorized};
 use crate::superkmer::{LONG_BLOCK, LookupCutter, Lookups, MAX_K, Minimizers, Scratches};
 use crate::table::{
     Buckets, CompactTable, MASK_BITS, PackedCounts, bucket_masks_8, prefetch, prefetch_read,
@@ -415,8 +416,8 @@ impl Panel {
         for hash in hashes {
             let (word, bit) = self.bit(hash);
             let group = self.group(hash);
-            prefetch(self.minimizers.as_ptr().wrapping_add(word));
-            prefetch(self.ends.as_ptr().wrapping_add(group + 1));
+            prefetch(Built, self.minimizers.as_ptr().wrapping_add(word));
+            prefetch(Built, self.ends.as_ptr().wrapping_add(group + 1));
             places.push((word, bit, group));
         }
     }
@@ -586,6 +587,11 @@ impl Panel {
     /// ones that were found.
     #[inline(never)]
     fn look_up(&self, buffers: &mut PanelBuffers) {
+        vectorized!(simd => self.look_up_with(simd, buffers));
+    }
+
+    #[inline(always)]
+    fn look_up_with(&self, simd: impl Simd, buffers: &mut PanelBuffers) {
         let PanelBuffers {
             waiting,
             wanted,
@@ -642,7 +648,7 @@ impl Panel {
                     // One past the end of the group is of another.
                     let at = match run.start == run.end {
                         true => None,
-                        false => self.find(run.start, run.end, value),
+                        false => self.find(simd, run.start, run.end, value),
                     };
                     if let Some(at) = at.filter(|&at| at < run.end as usize) {
                         prefetch_read(self.highs.as_ptr().wrapping_add(at * self.high));
@@ -659,7 +665,7 @@ impl Panel {
             if run.end & IN_TABLES != 0 {
                 for &mixed in kmers {
                     let table = (mixed >> layout.remainder_bits) as usize;
-                    let slot = tables[table].slot_of(mixed & layout.remainder_mask());
+                    let slot = tables[table].slot_of(simd, mixed & layout.remainder_mask());
                     // SAFETY: there is room for one of each that is wanted.
                     // One is written whether the k-mer was found or not, and
                     // kept if it was.
@@ -675,7 +681,7 @@ impl Panel {
                 continue;
             }
             for &mixed in kmers {
-                let at = self.find(run.start, run.end, mixed);
+                let at = self.find(simd, run.start, run.end, mixed);
                 // SAFETY: there is room, as above.
                 unsafe { found.as_mut_ptr().add(length).write(at.unwrap_or(0) as u32) };
                 length += usize::from(at.is_some());
@@ -734,7 +740,7 @@ impl Panel {
     /// Which of the k-mers of a group that has some, from `start` to `end`,
     /// is `mixed`, if any is.
     #[inline(always)]
-    fn find(&self, start: u32, end: u32, mixed: u64) -> Option<usize> {
+    fn find(&self, simd: impl Simd, start: u32, end: u32, mixed: u64) -> Option<usize> {
         let (first, end) = (start as usize, end as usize);
         let mut at = self.near(start, end as u32, mixed);
         // SAFETY: there are `WINDOW` k-mers from any of a group, the last of
@@ -742,7 +748,7 @@ impl Panel {
         // are counted.
         let window = |at: usize| unsafe { &*self.kmers.as_ptr().add(at).cast::<[u64; WINDOW]>() };
         let equal = |at: usize| {
-            let (equal, _) = bucket_masks_8(window(at), mixed, u64::MAX);
+            let (equal, _) = bucket_masks_8(simd, window(at), mixed, u64::MAX);
             (equal != 0).then(|| at + (equal.trailing_zeros() / MASK_BITS) as usize)
         };
         if let Some(found) = equal(at) {
@@ -808,18 +814,20 @@ impl Panel {
     #[inline(never)]
     fn add(&self, found: &mut Vec<u32>) -> Result<(), Error> {
         let counts = &*self.counts;
-        for (index, &count) in found.iter().enumerate() {
-            if let Some(&ahead) = found.get(index + AHEAD) {
-                prefetch(counts.as_ptr().wrapping_add(ahead as usize));
+        vectorized!(simd => {
+            for (index, &count) in found.iter().enumerate() {
+                if let Some(&ahead) = found.get(index + AHEAD) {
+                    prefetch(simd, counts.as_ptr().wrapping_add(ahead as usize));
+                }
+                let before = counts[count as usize].fetch_add(1, Ordering::Relaxed);
+                if before == u16::MAX {
+                    let mut wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
+                    *wrapped.entry(count).or_default() += 1;
+                }
             }
-            let before = counts[count as usize].fetch_add(1, Ordering::Relaxed);
-            if before == u16::MAX {
-                let mut wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
-                *wrapped.entry(count).or_default() += 1;
-            }
-        }
-        found.clear();
-        Ok(())
+            found.clear();
+            Ok(())
+        })
     }
 
     /// The k-mers that were seen, with their counts, in tables made on

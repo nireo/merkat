@@ -37,9 +37,10 @@ jobs:
             bindings/python -> target
       - name: Clippy
         run: cargo clippy --locked --release --all-targets -- -D warnings
-      # The vector code is chosen at compile time, so each instruction set
-      # is its own build: x86-64-v2 by default (.cargo/config.toml), and these
-      # in RUSTFLAGS. --target keeps the flags off build scripts.
+      # Code for AVX2 is in every x86-64 build and chosen when it runs, but
+      # what a build counts on changes what is compiled: x86-64-v2 by default
+      # (.cargo/config.toml), and these in RUSTFLAGS. --target keeps the flags
+      # off build scripts.
       - name: Clippy for SSE2, AVX2 and AVX-512
         run: |
           for cpu in x86-64 x86-64-v3 x86-64-v4; do
@@ -63,12 +64,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The oldest processors: AVX2 is neither built for nor looked for.
           - name: Linux x86-64, SSE2
             os: ubuntu-latest
             cpu: x86-64
-          - name: Linux x86-64, SSE4.2 (default)
+            no_avx2: 1
+          # AVX2 found when it runs, as the runners have it.
+          - name: Linux x86-64 (default)
             os: ubuntu-latest
-          - name: Linux x86-64, AVX2
+          - name: Linux x86-64, built for AVX2
             os: ubuntu-latest
             cpu: x86-64-v3
           - name: Linux Arm
@@ -86,6 +90,7 @@ jobs:
       - name: Test
         env:
           RUSTFLAGS: ${{ matrix.cpu && format('-C target-cpu={0}', matrix.cpu) || '' }}
+          MERKAT_NO_AVX2: ${{ matrix.no_avx2 }}
         run: cargo test --locked --release
 
   asan:

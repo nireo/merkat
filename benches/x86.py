@@ -9,7 +9,8 @@ with threads, and how far it is from KMC on the same machine.
 
 Experiments (each one interleaves its cases over --rounds rounds):
 
-  isa        builds for x86-64 (SSE2), x86-64-v3 (AVX2) and native (AVX-512
+  isa        the plain x86-64 build without AVX2 (sse2) and with the AVX2 it
+             finds (found), and builds for x86-64-v3 (avx2) and native (AVX-512
              where the CPU has it), on a plain FASTQ subset
   threads    1, 2, 4, ... workers with the native build, on the subset
   kmc        merkat and KMC on all reads, as benches/reads.py runs them;
@@ -81,6 +82,11 @@ def build(name, rustflags, source=ROOT):
     subprocess.run(["cargo", "build", "--release", "--bin", "merkat"], cwd=source,
                    env=environment, check=True)
     return target / "release/merkat"
+
+
+def environment(name):
+    """What the build called `name` runs with."""
+    return {"MERKAT_NO_AVX2": "1"} if name == "sse2" else {}
 
 
 def subset(reads):
@@ -155,10 +161,11 @@ def check_outputs(builds, sample):
     print("\nchecking that all builds give identical output", flush=True)
     digests = {}
     for name, binary in builds.items():
-        out = OUT / f"check-{name}.merkat"
-        command = [str(binary), "count", "-k", "31", "-t", "4", "--sorted", "--format", "binary",
+        out = OUT / f"check-{name}.tsv"
+        command = [str(binary), "count", "-k", "31", "-t", "4", "--sorted",
                    str(sample), "-o", str(out)]
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = subprocess.run(command, capture_output=True, text=True,
+                                   env={**os.environ, **environment(name)})
         if completed.returncode:
             sys.exit(f"{name}: exit {completed.returncode}: {completed.stderr.strip()}")
         digests[name] = hashlib.sha256(out.read_bytes()).hexdigest()
@@ -201,7 +208,8 @@ def main():
 
     builds = {"native": build("native", "-C target-cpu=native")}
     if X86:
-        builds = {"sse2": build("sse2", "-C target-cpu=x86-64"),
+        plain = build("plain", "-C target-cpu=x86-64")
+        builds = {"sse2": plain, "found": plain,
                   "avx2": build("avx2", "-C target-cpu=x86-64-v3"), **builds}
     native = builds["native"]
     sample = subset(min(args.reads, 1_000_000))
@@ -228,7 +236,7 @@ def main():
 
     if "isa" in args.experiments:
         print(f"\n== isa: {args.reads:,} reads, {subset_threads} workers", flush=True)
-        cases = [(name, merkat_command(binary, [reads], subset_threads), {})
+        cases = [(name, merkat_command(binary, [reads], subset_threads), environment(name))
                  for name, binary in builds.items()]
         results = run(cases, args.rounds)
         save("isa", results, {"threads": subset_threads})

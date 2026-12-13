@@ -9,6 +9,7 @@ use super::{
 };
 use crate::block::{self, Encoder, MAX_RECORDS, TARGET_RECORDS, mask};
 use crate::histogram::{Tallies, Tally};
+use crate::simd::vectorized;
 use crate::sink::{Output, write_ordered};
 use crate::table::{self, PackedCounts};
 use crate::sortcount::sort_updates;
@@ -347,10 +348,12 @@ impl SectionWriter {
         let spare = &mut buffer.spare_capacity_mut()[..most];
         let encoder = &mut self.encoder;
         let length = match &mut self.tally {
-            Some(tally) => encoder.encode(&records, spare, |count, kmers| {
-                tally.add(count, kmers);
+            Some(tally) => vectorized!(_simd => {
+                encoder.encode(&records, spare, |count, kmers| {
+                    tally.add(count, kmers);
+                })
             }),
-            None => encoder.encode(&records, spare, |_, _| ()),
+            None => vectorized!(_simd => encoder.encode(&records, spare, |_, _| ())),
         };
         // SAFETY: a block of that length has been written.
         unsafe { buffer.set_len(start + length) };

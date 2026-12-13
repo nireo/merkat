@@ -28,6 +28,7 @@ mod query;
 mod reads;
 mod routes;
 mod setops;
+mod simd;
 mod sink;
 mod sortcount;
 mod sorted;

@@ -29,6 +29,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
 
+use crate::simd::{Built, Simd, vectorized};
 use crate::table::{
     Blocks, Buckets, C1, C1_INVERSE, C2, C2_INVERSE, Load, MASK_BITS, Overflow, SEED,
     bucket_masks_8, prefetch,
@@ -353,11 +354,11 @@ impl<H: HighKey> BucketWide<H> {
 /// not divide the cache-line size (80B, 96B) or exceeds one line (192B, 256B)
 /// can span two lines; prefetching both ends hides both misses.
 #[inline(always)]
-fn prefetch_bucket<H: HighKey>(bucket_ptr: *const BucketWide<H>) {
+fn prefetch_bucket<H: HighKey>(simd: impl Simd, bucket_ptr: *const BucketWide<H>) {
     let base = bucket_ptr.cast::<u8>();
-    prefetch(base);
+    prefetch(simd, base);
     let last = std::mem::size_of::<BucketWide<H>>() - 1;
-    prefetch(base.wrapping_add(last));
+    prefetch(simd, base.wrapping_add(last));
 }
 
 /// One partition's compact wide table.
@@ -402,10 +403,10 @@ impl<H: HighKey> CompactTableWide<H> {
     }
 
     #[inline(always)]
-    pub(crate) fn prefetch(&self, l_rem: u64) {
+    pub(crate) fn prefetch(&self, simd: impl Simd, l_rem: u64) {
         if !self.buckets.is_empty() {
             let l_key = l_rem << self.layout.count_bits();
-            prefetch_bucket(self.buckets.as_ptr().wrapping_add(self.home(l_key)));
+            prefetch_bucket(simd, self.buckets.as_ptr().wrapping_add(self.home(l_key)));
         }
     }
 
@@ -477,13 +478,13 @@ impl<H: HighKey> CompactTableWide<H> {
     }
 
     #[inline(always)]
-    fn find(&self, l_key: u64, h: H) -> (bool, usize) {
+    fn find(&self, simd: impl Simd, l_key: u64, h: H) -> (bool, usize) {
         let l_key_mask = self.layout.l_key_mask();
         let mut bucket = self.home(l_key);
         loop {
             // SAFETY: `bucket < buckets.len()`, and the load factor guarantees an empty slot.
             let slots = unsafe { self.buckets.get_unchecked(bucket) };
-            let (matches, empty) = bucket_masks_8(&slots.l, l_key, l_key_mask);
+            let (matches, empty) = bucket_masks_8(simd, &slots.l, l_key, l_key_mask);
             let matches = matches & !empty;
             if matches != 0 {
                 let at = (matches.trailing_zeros() / MASK_BITS) as usize;
@@ -538,7 +539,7 @@ impl<H: HighKey> CompactTableWide<H> {
                 bucket = 0;
             }
             let next = unsafe { self.buckets.get_unchecked(bucket) };
-            let (m, e) = bucket_masks_8(&next.l, l_key, l_key_mask);
+            let (m, e) = bucket_masks_8(Built, &next.l, l_key, l_key_mask);
             matches = m & !e;
             empty = e;
         }
@@ -547,6 +548,7 @@ impl<H: HighKey> CompactTableWide<H> {
     #[inline(always)]
     pub(crate) fn add(
         &mut self,
+        simd: impl Simd,
         l_rem: u64,
         h: H,
         delta: u64,
@@ -558,7 +560,7 @@ impl<H: HighKey> CompactTableWide<H> {
         }
         let marker = self.layout.count_marker();
         let l_key = l_rem << self.layout.count_bits();
-        let (found, index) = self.find(l_key, h);
+        let (found, index) = self.find(simd, l_key, h);
         // SAFETY: `find` returns an in-bounds slot index.
         let bucket = unsafe { self.buckets.get_unchecked_mut(index / SLOTS) };
         let at = index % SLOTS;
@@ -625,15 +627,22 @@ impl<H: HighKey> CompactTableWide<H> {
         result
     }
 
-    pub(crate) fn insert_new(&mut self, l_rem: u64, h: H, count: u64) -> Result<bool, Error> {
+    #[inline(always)]
+    pub(crate) fn insert_new(
+        &mut self,
+        simd: impl Simd,
+        l_rem: u64,
+        h: H,
+        count: u64,
+    ) -> Result<bool, Error> {
         if self.len >= self.grow_at {
             self.grow()?;
         }
         let l_key = l_rem << self.layout.count_bits();
-        if self.find(l_key, h).0 {
+        if self.find(simd, l_key, h).0 {
             return Ok(false);
         }
-        self.add(l_rem, h, count, Overflow::Reject)?;
+        self.add(simd, l_rem, h, count, Overflow::Reject)?;
         Ok(true)
     }
 
@@ -651,12 +660,12 @@ impl<H: HighKey> CompactTableWide<H> {
 
     /// Return the count of `(l_rem, h)`, or `0` if not present.
     #[inline(always)]
-    pub(crate) fn get(&self, l_rem: u64, h: H) -> u64 {
+    pub(crate) fn get(&self, simd: impl Simd, l_rem: u64, h: H) -> u64 {
         if self.len == 0 {
             return 0;
         }
         let l_key = l_rem << self.layout.count_bits();
-        let (found, index) = self.find(l_key, h);
+        let (found, index) = self.find(simd, l_key, h);
         if !found {
             return 0;
         }
@@ -707,7 +716,7 @@ impl<H: HighKey> CompactTableWide<H> {
         self.overflow.clear();
         self.len = 0;
         for (l_rem, h) in entries {
-            self.add(l_rem, h, count, Overflow::Reject).unwrap();
+            self.add(Built, l_rem, h, count, Overflow::Reject).unwrap();
         }
     }
 }
@@ -794,14 +803,17 @@ impl<H: HighKey> WideSlots<H> {
         let (marker, count_bits) = (layout.count_marker(), layout.count_bits());
         let mut table = CompactTableWide::staggered(layout, load, index, partitions);
         table.try_reserve(self.slots.len())?;
-        for slot in self.slots.into_items() {
-            let (l, h) = (slot.l, slot.h);
-            if l & marker != marker {
-                table.add(l >> count_bits, h, l & marker, Overflow::Reject)?;
+        vectorized!(simd => {
+            for slot in self.slots.into_items() {
+                let (l, h) = (slot.l, slot.h);
+                if l & marker != marker {
+                    table.add(simd, l >> count_bits, h, l & marker, Overflow::Reject)?;
+                }
             }
-        }
+            Ok::<_, Error>(())
+        })?;
         for (l_rem, h, count) in self.overflow {
-            table.add(l_rem, h, count, Overflow::Reject)?;
+            table.add(Built, l_rem, h, count, Overflow::Reject)?;
         }
         Ok(table)
     }
@@ -898,12 +910,12 @@ impl<H: HighKey> PackedCountsWide<H> {
     #[inline(always)]
     pub(crate) fn get(&self, hi: H, lo: u64) -> u64 {
         let (partition, l_rem) = self.route(hi, lo);
-        self.tables[partition].get(l_rem, hi)
+        self.tables[partition].get(Built, l_rem, hi)
     }
 
     pub(crate) fn add_key(&mut self, hi: H, lo: u64, delta: u64) -> Result<(), Error> {
         let (partition, l_rem) = self.route(hi, lo);
-        self.tables[partition].add(l_rem, hi, delta, Overflow::Reject)
+        self.tables[partition].add(Built, l_rem, hi, delta, Overflow::Reject)
     }
 
     /// Insert keys that a table does not have, given as they are stored
@@ -920,17 +932,19 @@ impl<H: HighKey> PackedCountsWide<H> {
         if !scattered {
             table.try_reserve(entries.len())?;
         }
-        for batch in entries.chunks(32) {
-            if scattered {
-                batch.iter().for_each(|&((l_rem, _), _)| table.prefetch(l_rem));
-            }
-            for &((l_rem, hi), count) in batch {
-                if !table.insert_new(l_rem, hi, count)? {
-                    return Ok(false);
+        vectorized!(simd => {
+            for batch in entries.chunks(32) {
+                if scattered {
+                    batch.iter().for_each(|&((l_rem, _), _)| table.prefetch(simd, l_rem));
+                }
+                for &((l_rem, hi), count) in batch {
+                    if !table.insert_new(simd, l_rem, hi, count)? {
+                        return Ok(false);
+                    }
                 }
             }
-        }
-        Ok(true)
+            Ok(true)
+        })
     }
 
     pub(crate) fn entries(&self) -> impl Iterator<Item = ((H, u64), u64)> + '_ {
@@ -989,17 +1003,21 @@ impl<H: HighKey> OrderedAdderWide<'_, H> {
         let l_rem_bits = layout.l_rem_bits;
         let l_rem_mask = layout.l_rem_mask();
         let tables = &mut self.counts.tables;
-        let result = (0..self.pending.len()).try_for_each(|index| {
-            if let Some(ahead) = self.pending.get(index + AHEAD) {
-                tables[(ahead.l >> l_rem_bits) as usize].prefetch(ahead.l & l_rem_mask);
+        let result = vectorized!(simd => {
+            for index in 0..self.pending.len() {
+                if let Some(ahead) = self.pending.get(index + AHEAD) {
+                    tables[(ahead.l >> l_rem_bits) as usize].prefetch(simd, ahead.l & l_rem_mask);
+                }
+                let entry = self.pending[index];
+                tables[(entry.l >> l_rem_bits) as usize].add(
+                    simd,
+                    entry.l & l_rem_mask,
+                    entry.h,
+                    u64::from(entry.d),
+                    Overflow::Saturate,
+                )?;
             }
-            let entry = self.pending[index];
-            tables[(entry.l >> l_rem_bits) as usize].add(
-                entry.l & l_rem_mask,
-                entry.h,
-                u64::from(entry.d),
-                Overflow::Saturate,
-            )
+            Ok(())
         });
         self.pending.clear();
         result
@@ -1049,11 +1067,11 @@ mod tests {
         let mut table = CompactTableWide::<u16>::staggered(layout, Load::Dense, 0, 1);
         for h in 0_u16..40 {
             table
-                .add(12345, h, u64::from(h) + 1, Overflow::Reject)
+                .add(Built, 12345, h, u64::from(h) + 1, Overflow::Reject)
                 .unwrap();
         }
         for h in 0_u16..40 {
-            table.add(12345, h, 10, Overflow::Reject).unwrap();
+            table.add(Built, 12345, h, 10, Overflow::Reject).unwrap();
         }
         assert_eq!(table.len(), 40);
         let actual: HashMap<_, _> = table.iter().map(|(l, h, c)| ((l, h), c)).collect();

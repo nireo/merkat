@@ -25,6 +25,7 @@ use std::io;
 pub(crate) use long::Shape;
 
 use crate::histogram::Tally;
+use crate::simd::vectorized;
 use crate::sink::{Output, push_mixed_rows};
 use crate::superkmer::{MAX_K, MAX_RUN, record_bytes};
 use crate::table::{Buckets, Mixer, key_bits};
@@ -190,8 +191,9 @@ impl Update for u64 {
         64 - weight_bits
     }
 
+    #[inline(always)]
     fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>) {
-        sort_updates(updates, sorted, buckets);
+        sort_updates_with(updates, sorted, buckets);
     }
 
     #[inline(always)]
@@ -463,7 +465,9 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     // Its loop over records is compiled once, with all it does of each.
     #[inline(never)]
     pub(crate) fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
-        for_each_record(block, self.keys.k(), |kmers, words| self.add(words, kmers, 1))
+        vectorized!(_simd => {
+            for_each_record(block, self.keys.k(), |kmers, words| self.add(words, kmers, 1))
+        })
     }
 
     /// Add every record of `block` (see [`RECORD_SLACK`]) to `merger`, and
@@ -472,15 +476,18 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     #[inline(never)]
     pub(crate) fn merge_block(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
         let k = self.keys.k();
-        for_each_record(block, k, |kmers, words| {
-            let entry = Entry::new(words, kmers, k);
-            merger.add(entry, |entry| self.add_merged(entry))
+        vectorized!(_simd => {
+            for_each_record(block, k, |kmers, words| {
+                let entry = Entry::new(words, kmers, k);
+                merger.add(entry, |entry| self.add_merged(entry))
+            })
         })
     }
 
     /// Add the k-mers of all the records that `merger` still holds.
+    #[inline(never)]
     pub(crate) fn finish_merging(&mut self, merger: &mut Merger<R>) -> Result<(), Error> {
-        merger.finish(|entry| self.add_merged(entry))
+        vectorized!(_simd => merger.finish(|entry| self.add_merged(entry)))
     }
 
     /// Add the `kmers` k-mers of a record, with `copies` occurrences each.
@@ -621,7 +628,22 @@ impl<U: Update> GroupScratch<U> {
     /// Sort the updates of `stored` and `overflow`, of group `group`, and sum
     /// those of equal keys. Leaves the distinct keys (if `KEYS`) in `keys` and
     /// their counts in `counts`, and returns their number.
+    #[inline(never)]
     fn count<const KEYS: bool>(
+        &mut self,
+        stored: &[U],
+        overflow: &[U],
+        group: u64,
+        group_bits: u32,
+        weight_bits: u32,
+    ) -> usize {
+        vectorized!(_simd => {
+            self.count_with::<KEYS>(stored, overflow, group, group_bits, weight_bits)
+        })
+    }
+
+    #[inline(always)]
+    fn count_with<const KEYS: bool>(
         &mut self,
         stored: &[U],
         overflow: &[U],
@@ -743,6 +765,11 @@ fn divide<U: Update>(updates: &[U], sorted: &mut [U], counts: &mut Vec<u32>) -> 
 /// A bucket far larger than the rest (many copies of one k-mer with different
 /// weights) is sorted on its own.
 pub(crate) fn sort_updates(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
+    vectorized!(_simd => sort_updates_with(updates, sorted, counts));
+}
+
+#[inline(always)]
+fn sort_updates_with(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>) {
     debug_assert_eq!(updates.len(), sorted.len());
     if sorted.len() <= 32 {
         sorted.copy_from_slice(updates);
@@ -956,13 +983,19 @@ impl<const R: usize> Merger<R> {
         let distinct = self.merge(part);
         self.lengths[part] = distinct as u32;
         if distinct > self.room / 4 * 3 {
-            self.expand(part, expand)?;
+            vectorized!(_simd => self.expand(part, expand))?;
         }
         Ok(())
     }
 
     /// Merge the equal records of a part, and return how many are left.
+    #[inline(never)]
     fn merge(&mut self, part: usize) -> usize {
+        vectorized!(_simd => self.merge_with(part))
+    }
+
+    #[inline(always)]
+    fn merge_with(&mut self, part: usize) -> usize {
         self.table.fill(0);
         let mask = self.table.len() - 1;
         let start = part * self.room;
@@ -993,6 +1026,7 @@ impl<const R: usize> Merger<R> {
     }
 
     /// Give `expand` the records of a part, merged, and empty it.
+    #[inline(always)]
     fn expand(
         &mut self,
         part: usize,
@@ -1005,6 +1039,7 @@ impl<const R: usize> Merger<R> {
     }
 
     /// Give `expand` all the records still held.
+    #[inline(always)]
     fn finish(
         &mut self,
         mut expand: impl FnMut(&Entry<R>) -> Result<(), Error>,

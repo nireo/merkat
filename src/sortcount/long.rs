@@ -344,6 +344,7 @@ impl<const W: usize> Update for [u64; W] {
     /// each, and then each bucket, by insertion. Those top bits are of values,
     /// which spread evenly. A bucket far larger than the rest (many copies of
     /// one k-mer with different weights) is sorted on its own.
+    #[inline(always)]
     fn sort(updates: &[Self], sorted: &mut [Self], counts: &mut Vec<u32>) {
         debug_assert_eq!(updates.len(), sorted.len());
         if sorted.len() <= 32 {

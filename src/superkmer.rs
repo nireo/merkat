@@ -32,6 +32,9 @@
 //! windows, and are cut in longer blocks, so that the bases a block shares
 //! with the next are a small part of it.
 
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Avx2;
+
 /// Bins that super-k-mers are divided into; a power of two.
 pub(crate) const BINS: usize = 2048;
 /// Longest minimizer. Shorter k use half their length.
@@ -162,7 +165,7 @@ pub(crate) fn bin_of(kmer: &[u8]) -> Option<usize> {
 /// Vectors of four m-mers that those of any k-mer fit in.
 const VECTORS: usize = MAX_WINDOW.div_ceil(4);
 /// Vectors of eight, for AVX2.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[cfg(target_arch = "x86_64")]
 const WIDE_VECTORS: usize = MAX_WINDOW.div_ceil(8);
 
 /// Finds the bins of k-mers, one at a time.
@@ -183,14 +186,14 @@ pub(crate) struct Minimizers {
     /// For every eight m-mers, how far right the k-mer and its reverse
     /// complement are shifted to bring each to the bottom: the even ones in
     /// the first four, the odd ones in the others. 64 where there is none.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     shifts: [[[u64; 4]; 4]; WIDE_VECTORS],
     /// Ones where there is no m-mer, for every eight.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    #[cfg(target_arch = "x86_64")]
     wide_past: [[u32; 8]; WIDE_VECTORS],
     mask: u32,
     /// How many m-mers there are.
-    #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     window: usize,
 }
 
@@ -213,12 +216,12 @@ impl Minimizers {
             forward: [[0xff; 16]; VECTORS],
             backward: [[0xff; 16]; VECTORS],
             past: [[u32::MAX; 4]; VECTORS],
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            #[cfg(target_arch = "x86_64")]
             shifts: [[[64; 4]; 4]; WIDE_VECTORS],
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            #[cfg(target_arch = "x86_64")]
             wide_past: [[u32::MAX; 8]; WIDE_VECTORS],
             mask: u32::MAX >> (32 - 2 * m),
-            #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
+            #[cfg(any(test, not(target_arch = "aarch64")))]
             window,
         };
         for number in 0..window {
@@ -232,7 +235,7 @@ impl Minimizers {
                     bytes[vector][4 * lane + byte] = (8 * (number % 4) + number / 4 + byte) as u8;
                 }
             }
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 let (vector, lane) = (number / 8, number % 8);
                 let half = lane % 2;
@@ -257,15 +260,19 @@ impl Minimizers {
     pub(crate) fn hash(&self, kmer: u64, reverse: u64) -> u32 {
         #[cfg(target_arch = "aarch64")]
         let least = neon::least_hash(self, kmer, reverse);
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        let least = wide::least_hash(self, kmer, reverse);
-        #[cfg(not(any(target_arch = "aarch64", target_feature = "avx2")))]
+        #[cfg(target_arch = "x86_64")]
+        let least = match Avx2::detect() {
+            // SAFETY: the processor has AVX2.
+            Some(_) => unsafe { avx2::least_hash(self, kmer, reverse) },
+            None => self.least_hash(kmer, reverse),
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let least = self.least_hash(kmer, reverse);
         least >> 1
     }
 
     /// The smallest hash of the canonical m-mers of a k-mer.
-    #[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "avx2"))))]
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     #[inline(always)]
     fn least_hash(&self, kmer: u64, reverse: u64) -> u32 {
         let window = self.window;
@@ -567,9 +574,7 @@ impl Cutter {
             block: if k <= 32 { BLOCK } else { LONG_BLOCK },
             same,
             #[cfg(target_arch = "x86_64")]
-            avx2: std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("popcnt")
-                && std::arch::is_x86_feature_detected!("bmi1"),
+            avx2: Avx2::detect().is_some(),
         }
     }
 
@@ -1098,18 +1103,21 @@ mod neon {
     }
 }
 
-/// [`Minimizers::least_hash`] for builds with AVX2. A lookup finds one bin
-/// at a time, so this is chosen at compile time, as the bucket compare is, to
-/// stay inlined; the cutter's kernels are chosen at run time.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-mod wide {
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
     use super::*;
     use core::arch::x86_64::*;
 
-    #[inline(always)]
-    pub(super) fn least_hash(shape: &Minimizers, kmer: u64, reverse: u64) -> u32 {
-        // SAFETY: AVX2 is enabled for the build, and nothing is loaded but
-        // the arrays of the shape.
+    /// As [`Minimizers::least_hash`]. A lookup finds one bin at a time, in a
+    /// loop that is compiled with AVX2 (see `crate::simd`), where this is
+    /// inlined.
+    ///
+    /// # Safety
+    /// The processor must have AVX2.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn least_hash(shape: &Minimizers, kmer: u64, reverse: u64) -> u32 {
+        // SAFETY: nothing is loaded but the arrays of the shape.
         unsafe {
             let kmer = _mm256_set1_epi64x(kmer as i64);
             let reverse = _mm256_set1_epi64x(reverse as i64);
@@ -1145,12 +1153,6 @@ mod wide {
             _mm_cvtsi128_si32(least) as u32
         }
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx2 {
-    use super::*;
-    use core::arch::x86_64::*;
 
     /// # Safety
     /// The processor must have AVX2; `bases` must be at most `LONG_BLOCK` long.
@@ -1554,11 +1556,14 @@ mod tests {
                     neon::least_hash(&minimizers, kmer, reverse),
                     minimizers.least_hash(kmer, reverse)
                 );
-                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-                assert_eq!(
-                    wide::least_hash(&minimizers, kmer, reverse),
-                    minimizers.least_hash(kmer, reverse)
-                );
+                #[cfg(target_arch = "x86_64")]
+                if Avx2::detect().is_some() {
+                    assert_eq!(
+                        // SAFETY: the processor has AVX2.
+                        unsafe { avx2::least_hash(&minimizers, kmer, reverse) },
+                        minimizers.least_hash(kmer, reverse)
+                    );
+                }
             }
         }
     }

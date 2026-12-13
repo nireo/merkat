@@ -28,6 +28,7 @@ use crate::database::{
 };
 use crate::query::{normalize_bytes, pack_words, revcomp64};
 use crate::routes::{joined, on_each};
+use crate::simd::vectorized;
 use crate::superkmer::{Cutter, Minimizers, Scratch, bin_of};
 use crate::table::{Mixer, prefetch_read};
 use crate::table_wide::{HighKey, mix_lo};
@@ -856,6 +857,16 @@ impl Database {
     /// each needs next is asked for, and then the others are seen to until it
     /// is there.
     fn look_up<const GUESS: bool>(
+        &self,
+        first: usize,
+        keys: &impl Wanted,
+        counts: &mut [u64],
+    ) -> io::Result<()> {
+        vectorized!(_simd => self.look_up_with::<GUESS>(first, keys, counts))
+    }
+
+    #[inline(always)]
+    fn look_up_with<const GUESS: bool>(
         &self,
         first: usize,
         keys: &impl Wanted,

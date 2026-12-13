@@ -44,6 +44,7 @@
 //! and length are verified.
 
 use crate::invalid;
+use crate::simd::{Simd, vectorized};
 use std::io::{self, Read};
 
 /// Bytes a match may reach back, and the room at the start of every chunk.
@@ -360,15 +361,24 @@ pub(crate) trait Unit: Copy + Default + 'static {
     /// # Safety
     /// `length + 32` units at `target` must be writable, and the `distance`
     /// before it, and the 16 before it, part of the same allocation.
-    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize);
+    unsafe fn copy_match(
+        simd: impl Simd,
+        target: *mut Self,
+        distance: usize,
+        length: usize,
+    );
 }
 
 /// Vectors of 16 bytes, for copying matches: an unaligned load and store and
 /// a byte shuffle, where the target has one.
 #[cfg(target_arch = "aarch64")]
 mod vector {
+    use super::Simd;
     use core::arch::aarch64::*;
-    pub(super) const SHUFFLES: bool = true;
+    #[inline(always)]
+    pub(super) const fn shuffles<S: Simd>() -> bool {
+        true
+    }
     pub(super) type Vector = uint8x16_t;
     #[inline(always)]
     pub(super) unsafe fn load(from: *const u8) -> Vector {
@@ -381,7 +391,7 @@ mod vector {
         unsafe { vst1q_u8(to, vector) }
     }
     #[inline(always)]
-    pub(super) unsafe fn shuffle(vector: Vector, indices: *const u8) -> Vector {
+    pub(super) unsafe fn shuffle<S: Simd>(vector: Vector, indices: *const u8) -> Vector {
         // SAFETY: guaranteed by the caller; NEON is part of the baseline.
         unsafe { vqtbl1q_u8(vector, vld1q_u8(indices)) }
     }
@@ -389,8 +399,12 @@ mod vector {
 
 #[cfg(target_arch = "x86_64")]
 mod vector {
+    use super::Simd;
     use core::arch::x86_64::*;
-    pub(super) const SHUFFLES: bool = cfg!(target_feature = "ssse3");
+    #[inline(always)]
+    pub(super) const fn shuffles<S: Simd>() -> bool {
+        S::AVX2 || cfg!(target_feature = "ssse3")
+    }
     pub(super) type Vector = __m128i;
     #[inline(always)]
     pub(super) unsafe fn load(from: *const u8) -> Vector {
@@ -402,22 +416,23 @@ mod vector {
         // SAFETY: guaranteed by the caller.
         unsafe { _mm_storeu_si128(to.cast(), vector) }
     }
-    #[cfg(target_feature = "ssse3")]
     #[inline(always)]
-    pub(super) unsafe fn shuffle(vector: Vector, indices: *const u8) -> Vector {
-        // SAFETY: guaranteed by the caller and the target feature.
+    pub(super) unsafe fn shuffle<S: Simd>(vector: Vector, indices: *const u8) -> Vector {
+        if !shuffles::<S>() {
+            return vector;
+        }
+        // SAFETY: guaranteed by the caller, and there is SSSE3.
         unsafe { _mm_shuffle_epi8(vector, _mm_loadu_si128(indices.cast())) }
-    }
-    #[cfg(not(target_feature = "ssse3"))]
-    #[inline(always)]
-    pub(super) unsafe fn shuffle(vector: Vector, _: *const u8) -> Vector {
-        vector
     }
 }
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod vector {
-    pub(super) const SHUFFLES: bool = false;
+    use super::Simd;
+    #[inline(always)]
+    pub(super) const fn shuffles<S: Simd>() -> bool {
+        false
+    }
     pub(super) type Vector = [u8; 16];
     #[inline(always)]
     pub(super) unsafe fn load(from: *const u8) -> Vector {
@@ -430,7 +445,7 @@ mod vector {
         unsafe { to.cast::<Vector>().write_unaligned(vector) }
     }
     #[inline(always)]
-    pub(super) unsafe fn shuffle(vector: Vector, _: *const u8) -> Vector {
+    pub(super) unsafe fn shuffle<S: Simd>(vector: Vector, _: *const u8) -> Vector {
         vector
     }
 }
@@ -472,7 +487,12 @@ static STRIDES: [u8; 17] = {
 /// # Safety
 /// As for [`Unit::copy_match`], in bytes; `WHOLE` is a multiple of 16.
 #[inline(always)]
-unsafe fn copy_bytes<const WHOLE: usize>(target: *mut u8, distance: usize, length: usize) {
+unsafe fn copy_bytes<S: Simd, const WHOLE: usize>(
+    _simd: S,
+    target: *mut u8,
+    distance: usize,
+    length: usize,
+) {
     // SAFETY (for all of the below): guaranteed by the caller. Reads begin
     // at most `distance`, or the stride, before the byte written: a stride
     // is less than `distance + 16`, and only used 16 bytes into the target.
@@ -481,9 +501,9 @@ unsafe fn copy_bytes<const WHOLE: usize>(target: *mut u8, distance: usize, lengt
         // is a byte shuffle; elsewhere the first vector of an overlapping
         // copy is put together a byte at a time.
         let short = distance.min(16);
-        let first = if vector::SHUFFLES || distance >= 16 {
+        let first = if vector::shuffles::<S>() || distance >= 16 {
             let first = vector::load(target.sub(distance));
-            vector::shuffle(first, REPEATS.get_unchecked(short).as_ptr())
+            vector::shuffle::<S>(first, REPEATS.get_unchecked(short).as_ptr())
         } else {
             let mut bytes = [0; 16];
             for (byte, &index) in bytes.iter_mut().zip(REPEATS.get_unchecked(short)) {
@@ -525,9 +545,9 @@ impl Unit for u8 {
     }
 
     #[inline(always)]
-    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize) {
+    unsafe fn copy_match(simd: impl Simd, target: *mut Self, distance: usize, length: usize) {
         // SAFETY: guaranteed by the caller.
-        unsafe { copy_bytes::<32>(target, distance, length) }
+        unsafe { copy_bytes::<_, 32>(simd, target, distance, length) }
     }
 }
 
@@ -551,9 +571,9 @@ impl Unit for u16 {
     }
 
     #[inline(always)]
-    unsafe fn copy_match(target: *mut Self, distance: usize, length: usize) {
+    unsafe fn copy_match(simd: impl Simd, target: *mut Self, distance: usize, length: usize) {
         // SAFETY: guaranteed by the caller.
-        unsafe { copy_bytes::<64>(target.cast(), 2 * distance, 2 * length) }
+        unsafe { copy_bytes::<_, 64>(simd, target.cast(), 2 * distance, 2 * length) }
     }
 }
 
@@ -1215,6 +1235,7 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
 
     /// Decode symbols while at least `FAST_INPUT` bytes are buffered and the
     /// chunk has room, without checking either again within an iteration.
+    #[inline(never)]
     fn coded_fast(
         &mut self,
         chunk: &mut [T],
@@ -1222,12 +1243,12 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
         limit: usize,
     ) -> Result<Fast, &'static str> {
         let mut lane = Lane::new(self, chunk, *out, limit);
-        let result = loop {
+        let result = vectorized!(simd => loop {
             // SAFETY: the decoder's buffers and the chunk are not used meanwhile.
-            if let Some(end) = unsafe { lane.iteration() } {
+            if let Some(end) = unsafe { lane.iteration(simd) } {
                 break end;
             }
-        };
+        });
         lane.leave(self, out);
         result
     }
@@ -1269,19 +1290,20 @@ pub(crate) fn advance_two<R: Read, T: Unit>(
         }
         let mut one = Lane::new(first, first_chunk, *first_out, limits[0]);
         let mut two = Lane::new(second, second_chunk, *second_out, limits[1]);
-        let (ended, result) = loop {
+        let (ended, result) = vectorized!(simd => loop {
             // SAFETY: the decoders' buffers and the chunks are not used
             // meanwhile.
             unsafe {
-                if let Some(end) = one.iteration() {
-                    break (&mut *first, end);
+                if let Some(end) = one.iteration(simd) {
+                    break (0, end);
                 }
-                if let Some(end) = two.iteration() {
-                    break (&mut *second, end);
+                if let Some(end) = two.iteration(simd) {
+                    break (1, end);
                 }
             }
-        };
+        });
         if let Fast::EndOfBlock = result.map_err(invalid)? {
+            let ended = if ended == 0 { &mut *first } else { &mut *second };
             ended.state = ended.after_block();
         }
         one.leave(first, first_out);
@@ -1342,7 +1364,7 @@ impl<T: Unit> Lane<T> {
     /// The buffers of the decoder and the chunk are still where they were, and
     /// nothing else uses them.
     #[inline(always)]
-    unsafe fn iteration(&mut self) -> Option<Result<Fast, &'static str>> {
+    unsafe fn iteration(&mut self, simd: impl Simd) -> Option<Result<Fast, &'static str>> {
         // SAFETY (for all of the below): `position <= last` at the start of
         // an iteration, and an iteration refills at most twice, moving
         // `position` by at most 7 bytes each time; every 8-byte read is
@@ -1392,7 +1414,7 @@ impl<T: Unit> Lane<T> {
                 if distance > self.at - self.floor {
                     return Some(Err(BAD_DISTANCE));
                 }
-                unsafe { T::copy_match(self.base.add(self.at), distance, length) };
+                unsafe { T::copy_match(simd, self.base.add(self.at), distance, length) };
                 self.at += length;
             };
         }
@@ -1470,7 +1492,7 @@ impl<T: Unit> Lane<T> {
         if distance > self.at - self.floor {
             return Some(Err(BAD_DISTANCE));
         }
-        unsafe { T::copy_match(self.base.add(self.at), distance, length) };
+        unsafe { T::copy_match(simd, self.base.add(self.at), distance, length) };
         self.at += length;
         None
     }
