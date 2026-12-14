@@ -39,6 +39,17 @@ Xeon (Broadwell) at 2.2 GHz:
 | Peak memory | 5.8 GiB | **0.8 GiB** | 11.2 GiB |
 | Wall time within 4 GiB | **30.9 s** | 57.6 s | 98.8 s |
 
+And with 44 threads on 22 cores of an AMD EPYC 9B14 (Genoa):
+
+| | merkat | MKC | KMC |
+|---|---:|---:|---:|
+| Wall time | **5.1 s** | 14.3 s | 22.5 s |
+| Peak memory | 6.9 GiB | **1.3 GiB** | 11.2 GiB |
+| Wall time within 4 GiB | **4.5 s** | 14.3 s | 25.1 s |
+
+These reads are gzipped. On a single uncompressed file, merkat gains little from
+more than 8 threads, and MKC is faster from 16 on.
+
 [docs/benchmarks.md](docs/benchmarks.md) has all the numbers and how they were
 measured.
 
@@ -150,4 +161,4 @@ where it finds them when it runs (`MERKAT_NO_AVX2=1` turns that off). The rest
 targets x86-64-v2 in this repository (SSE4.2 and POPCNT, any processor since
 2009; see `.cargo/config.toml`), and the plain x86-64 level when installed with
 `cargo install`. `RUSTFLAGS="-C target-cpu=native"` builds for one machine,
-and is the only way to use AVX-512.
+and is the only way to use AVX-512, though on the EPYC above that was no faster.

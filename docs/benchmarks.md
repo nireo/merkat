@@ -28,7 +28,9 @@ SRR065390 (6.76 Gbp, 488 million distinct 31-mers):
 | KMC | 33.6 s | 210 s | 11.0 GiB |
 | FastK | 44.1 s | 197 s | 9.9 GiB |
 
-## On an x86 server
+## On x86 servers
+
+### 8 threads, Intel Broadwell
 
 A Google Colab machine with 8 threads on 4 cores of an Intel Xeon (Broadwell) at
 2.2 GHz, which has AVX2 but not AVX-512, and 50 GB of memory. merkat is the
@@ -80,6 +82,40 @@ when it runs; `MERKAT_NO_AVX2` hides it. Runs on the plain reads differ by up to
 | Default build | 3.7 s | 30.5 s |
 | Built for AVX2 (`x86-64-v3`) | 3.4 s | 28.9 s |
 | Built for this processor (`native`) | 3.4 s | 28.4 s |
+
+### 44 threads, AMD Genoa
+
+The same programs and reads on a Colab machine with 44 threads on 22 cores of an AMD
+EPYC 9B14, which has AVX-512, and 172 GB of memory. All tools took turns, and no CPU
+time went to other machines. The counts agree as above.
+
+All C. elegans reads (6.76 Gbp, gzipped), 44 threads, medians of 4 runs. Those of
+merkat with its default memory took 4.7 to 5.3 s, and the others differ by less than
+5%:
+
+| | Wall time | CPU time | Peak memory |
+|---|---:|---:|---:|
+| merkat | **5.1 s** | 122 s | 6.9 GiB |
+| MKC | 14.3 s | 266 s | **1.3 GiB** |
+| KMC | 22.5 s | 258 s | 11.2 GiB |
+| merkat, within 4 GiB | **4.5 s** | 130 s | 2.6 GiB |
+| MKC, within 4 GiB | 14.3 s | 266 s | **1.2 GiB** |
+| KMC, within 4 GiB | 25.1 s | 225 s | 3.7 GiB |
+
+The first 10 million reads (1 Gbp) as one plain FASTQ file, medians of 2 runs. merkat
+hardly gains from more than 8 threads here, as a single thread reads and parses the
+file, and MKC overtakes it:
+
+| Threads | merkat | MKC | KMC |
+|---:|---:|---:|---:|
+| 4 | **3.1 s** | 6.8 s | 10.7 s |
+| 8 | **2.5 s** | 3.6 s | 6.3 s |
+| 16 | 2.4 s | **2.2 s** | 4.4 s |
+| 22 | 2.4 s | **1.9 s** | 4.0 s |
+| 44 | 2.5 s | **1.9 s** | 3.6 s |
+
+AVX-512 gains nothing over AVX2: on the gzipped reads the default build takes 4.8 s,
+and those for `x86-64-v3` and `native` 4.7 s; on the plain ones all take 2.3 to 2.4 s.
 
 `python3 benches/x86.py --ram /dev/shm/merkat` measures all of this.
 
