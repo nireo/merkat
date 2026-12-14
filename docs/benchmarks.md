@@ -1,7 +1,7 @@
 # Benchmarks
 
-On an Apple M5 with 10 cores and 24 GB of memory, but for those [on an x86
-server](#on-an-x86-server). Counting is of canonical 31-mers at 8 threads, the
+On an Apple M5 with 10 cores and 24 GB of memory, but for those [on x86
+servers](#on-x86-servers). Counting is of canonical 31-mers at 8 threads, the
 median of 3 runs.
 
 ## Human reads
