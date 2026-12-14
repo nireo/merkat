@@ -9,8 +9,20 @@ puts what does not fit in a temporary file.
 
 ## Benchmarks
 
-Counting the 31-mers of 28.8 Gbp of human reads (NA12878) within 4 GiB of
-memory, at 8 threads on an Apple M5 with 24 GB:
+Counting the 31-mers of 6.76 Gbp of gzipped C. elegans reads, with 44 threads on 22
+cores of an AMD EPYC 9B14 (Genoa):
+
+| | merkat | [MKC](https://github.com/iczelia/mkc) | [KMC 3](https://github.com/refresh-bio/KMC) |
+|---|---:|---:|---:|
+| Wall time | **5.1 s** | 14.3 s | 22.5 s |
+| Peak memory | 6.9 GiB | **1.3 GiB** | 11.2 GiB |
+| Wall time within 4 GiB | **4.5 s** | 14.3 s | 25.1 s |
+
+With 8 threads on 4 cores of an older Intel Xeon (Broadwell), merkat takes 30.4 s,
+MKC 58.0 s and KMC 100.3 s.
+
+On a laptop chip, an Apple M5 with 24 GB, at 8 threads: the 31-mers of 28.8 Gbp of
+human reads (NA12878) within 4 GiB of memory:
 
 ![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 28.76 Gbp of human reads within 4 GiB of memory](docs/benchmark-human.png)
 
@@ -20,7 +32,7 @@ memory, at 8 threads on an Apple M5 with 24 GB:
 | KMC | 161.8 s | 3.8 GiB |
 | FastK | 317.3 s | 5.9 GiB |
 
-Against KMC on C. elegans reads, on the same machine:
+More than counting, against KMC on the C. elegans reads, on the same M5:
 
 | | merkat | KMC |
 |---|---:|---:|
@@ -29,26 +41,6 @@ Against KMC on C. elegans reads, on the same machine:
 | Filtering 10 million reads by a database | **6.4 s** | 20.5 s |
 | Union of two databases | **1.5 s** | 6.5 s |
 | Converting a KMC database to KFF | **0.7 s** | 2.0 s |
-
-Counting the same reads on an x86 server, with 8 threads on 4 cores of an Intel
-Xeon (Broadwell) at 2.2 GHz:
-
-| | merkat | [MKC](https://github.com/iczelia/mkc) | KMC |
-|---|---:|---:|---:|
-| Wall time | **30.4 s** | 58.0 s | 100.3 s |
-| Peak memory | 5.8 GiB | **0.8 GiB** | 11.2 GiB |
-| Wall time within 4 GiB | **30.9 s** | 57.6 s | 98.8 s |
-
-And with 44 threads on 22 cores of an AMD EPYC 9B14 (Genoa):
-
-| | merkat | MKC | KMC |
-|---|---:|---:|---:|
-| Wall time | **5.1 s** | 14.3 s | 22.5 s |
-| Peak memory | 6.9 GiB | **1.3 GiB** | 11.2 GiB |
-| Wall time within 4 GiB | **4.5 s** | 14.3 s | 25.1 s |
-
-These reads are gzipped. On a single uncompressed file, merkat gains little from
-more than 8 threads, and MKC is faster from 16 on.
 
 [docs/benchmarks.md](docs/benchmarks.md) has all the numbers and how they were
 measured.
@@ -161,4 +153,4 @@ where it finds them when it runs (`MERKAT_NO_AVX2=1` turns that off). The rest
 targets x86-64-v2 in this repository (SSE4.2 and POPCNT, any processor since
 2009; see `.cargo/config.toml`), and the plain x86-64 level when installed with
 `cargo install`. `RUSTFLAGS="-C target-cpu=native"` builds for one machine,
-and is the only way to use AVX-512, though on the EPYC above that was no faster.
+and is the only way to use AVX-512, though on the EPYC above it was no faster.
