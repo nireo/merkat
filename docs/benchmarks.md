@@ -103,8 +103,9 @@ merkat with its default memory took 4.7 to 5.3 s, and the others differ by less 
 | KMC, within 4 GiB | 25.1 s | 225 s | 3.7 GiB |
 
 The first 10 million reads (1 Gbp) as one plain FASTQ file, medians of 2 runs. merkat
-hardly gains from more than 8 threads here, as a single thread reads and parses the
-file, and MKC overtakes it:
+hardly gains from more than 8 threads here, and MKC overtakes it: a single thread
+read and parsed the file in the version measured, where the threads that count do
+now:
 
 | Threads | merkat | MKC | KMC |
 |---:|---:|---:|---:|

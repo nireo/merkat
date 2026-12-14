@@ -11,6 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::disk::Bins;
+#[cfg(any(unix, windows))]
+use crate::plain::{Parser, Part};
 use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, lock, visit_bytes};
 
 /// Bases of a batch, once there have been a few: the first ones are smaller.
@@ -42,6 +44,14 @@ impl Batch {
         self.bases.clear();
         self.ends.clear();
     }
+}
+
+/// What workers do next.
+enum Work {
+    Batch(Batch),
+    /// Read some of a file, and count that.
+    #[cfg(any(unix, windows))]
+    Part(Part),
 }
 
 // Keep unrelated partition locks off the same cache line.
@@ -245,7 +255,7 @@ pub struct ParallelStats {
 
 /// Threads that count batches of sequence. Drop closes and joins them.
 pub(crate) struct Workers<B: Backend> {
-    sender: Option<channel::Sender<Batch>>,
+    sender: Option<channel::Sender<Work>>,
     recycled: channel::Receiver<Batch>,
     handles: Vec<JoinHandle<Result<(), Error>>>,
     failure: Arc<Mutex<Option<Error>>>,
@@ -266,7 +276,7 @@ impl<B: Backend> Workers<B> {
         let shared = Arc::new(shared);
         let mut handles = Vec::new();
         handles.try_reserve(threads)?;
-        let (sender, receiver) = channel::bounded::<Batch>(queued);
+        let (sender, receiver) = channel::bounded::<Work>(queued);
         let (recycle, recycled) = channel::unbounded();
         let mut workers = Self {
             sender: Some(sender),
@@ -285,16 +295,28 @@ impl<B: Backend> Workers<B> {
             let work = move || {
                 let mut buffers = shared.buffers()?;
                 let mut turn = index;
-                while let Ok(mut batch) = receiver.recv() {
+                #[cfg(any(unix, windows))]
+                let mut parser = Parser::default();
+                while let Ok(work) = receiver.recv() {
                     if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
                         return Err(error);
                     }
-                    shared.count(batch.records(), &mut buffers, turn)?;
-                    turn = turn.wrapping_add(1);
-                    batch.clear();
-                    if recycle.send(batch).is_err() {
-                        break;
+                    match work {
+                        Work::Batch(mut batch) => {
+                            shared.count(batch.records(), &mut buffers, turn)?;
+                            batch.clear();
+                            if recycle.send(batch).is_err() {
+                                break;
+                            }
+                        }
+                        #[cfg(any(unix, windows))]
+                        Work::Part(part) => {
+                            if let Some(records) = part.parse(&mut parser) {
+                                shared.count(records, &mut buffers, turn)?;
+                            }
+                        }
                     }
+                    turn = turn.wrapping_add(1);
                 }
                 shared.flush(&mut buffers)
             };
@@ -337,6 +359,7 @@ impl<B: Backend> Workers<B> {
             continuation: Vec::new(),
             batch_bases: INITIAL_BATCH_BASES,
             k: self.k,
+            threads: self.threads,
             decoders: self.decoders,
             _counter: std::marker::PhantomData,
         }
@@ -557,7 +580,7 @@ impl ParallelCounter {
 /// context bases in addition to the globally bounded work queue.
 #[must_use = "finish the producer to report submission errors"]
 pub struct ParallelInput<'a> {
-    sender: channel::Sender<Batch>,
+    sender: channel::Sender<Work>,
     recycled: channel::Receiver<Batch>,
     failure: Arc<Mutex<Option<Error>>>,
     batch: Batch,
@@ -566,6 +589,7 @@ pub struct ParallelInput<'a> {
     batch_bases: usize,
     warm_batches: usize,
     k: usize,
+    threads: usize,
     decoders: usize,
     _counter: std::marker::PhantomData<&'a ()>,
 }
@@ -574,6 +598,32 @@ impl ParallelInput<'_> {
     /// Threads that are to decompress gzip files.
     pub(crate) fn decoders(&self) -> usize {
         self.decoders
+    }
+
+    pub(crate) fn k(&self) -> usize {
+        self.k
+    }
+
+    /// Threads that count.
+    pub(crate) fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Have a worker read, parse and count a part of a file.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn submit_part(&self, part: Part) -> Result<(), Error> {
+        self.sender.send(Work::Part(part)).map_err(|_| self.failed())
+    }
+
+    /// Whether workers have enough to do for now.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn is_full(&self) -> bool {
+        self.sender.is_full()
+    }
+
+    /// Why workers stopped.
+    pub(crate) fn failed(&self) -> Error {
+        lock(&self.failure).unwrap_or(Error::WorkerFailed)
     }
 
     /// Submit an independent complete record; never joins adjacent calls.
@@ -637,13 +687,7 @@ impl ParallelInput<'_> {
         }
         let replacement = self.recycled.try_recv().unwrap_or_default();
         let batch = std::mem::replace(&mut self.batch, replacement);
-        self.sender.send(batch).map_err(|_| {
-            self.failure
-                .lock()
-                .ok()
-                .and_then(|error| *error)
-                .unwrap_or(Error::WorkerFailed)
-        })?;
+        self.sender.send(Work::Batch(batch)).map_err(|_| self.failed())?;
         // Fill the worker pool quickly on small inputs, then amortize routing
         // and synchronization with larger batches on sustained streams.
         if self.warm_batches > 0 {

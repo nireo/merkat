@@ -24,6 +24,8 @@ mod panel;
 mod parallel;
 #[cfg(any(unix, windows))]
 mod pargz;
+#[cfg(any(unix, windows))]
+mod plain;
 mod query;
 mod reads;
 mod routes;
