@@ -13,8 +13,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
-ACCENT = "#1b9e77"
-OTHER = "#a3a3a3"
+# Each tool keeps its colour in every panel. MKC and FastK are never in the same one,
+# so their orange and red need only differ from the green and the blue.
+COLORS = {"merkat": "#1b9e77", "KMC 3": "#257de0", "MKC": "#f47230", "FastK": "#d62728"}
 INK = "#222222"
 MUTED = "#666666"
 
@@ -71,7 +72,7 @@ def main():
         top.text(x, 0.2, header, fontsize=12, color=INK)
     for section, (title, tools) in zip(counting, COUNTING):
         names = [tool for tool, _, _ in tools]
-        colors = [ACCENT if tool == "merkat" else OTHER for tool in names]
+        colors = [COLORS[tool] for tool in names]
         wall = [seconds for _, seconds, _ in tools]
         memory = [gib for _, _, gib in tools]
         section.text(0.015, 0.93, title, color=MUTED, va="top")
@@ -88,7 +89,7 @@ def main():
     unused.remove()
     other.subplots_adjust(**{**margins, "top": 0.8})
     speedups = [kmc / ours for _, ours, kmc in TASKS]
-    bars(ax, [task for task, _, _ in TASKS], speedups, [ACCENT] * len(TASKS),
+    bars(ax, [task for task, _, _ in TASKS], speedups, [COLORS["merkat"]] * len(TASKS),
          [f"{speedup:.1f}×" for speedup in speedups], max(speedups) * 1.2)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
