@@ -9,41 +9,11 @@ puts what does not fit in a temporary file.
 
 ## Benchmarks
 
-Counting the 31-mers of 6.76 Gbp of gzipped C. elegans reads, with 44 threads on 22
-cores of an AMD EPYC 9B14 (Genoa):
+![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](docs/benchmarks.png)
 
-| | merkat | [MKC](https://github.com/iczelia/mkc) | [KMC 3](https://github.com/refresh-bio/KMC) |
-|---|---:|---:|---:|
-| Wall time | **5.1 s** | 14.3 s | 22.5 s |
-| Peak memory | 6.9 GiB | **1.3 GiB** | 11.2 GiB |
-| Wall time within 4 GiB | **4.5 s** | 14.3 s | 25.1 s |
-
-With 8 threads on 4 cores of an older Intel Xeon (Broadwell), merkat takes 30.4 s,
-MKC 58.0 s and KMC 100.3 s.
-
-On a laptop chip, an Apple M5 with 24 GB, at 8 threads: the 31-mers of 28.8 Gbp of
-human reads (NA12878) within 4 GiB of memory:
-
-![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 28.76 Gbp of human reads within 4 GiB of memory](docs/benchmark-human.png)
-
-| | Wall time | Peak memory |
-|---|---:|---:|
-| merkat | **35.4 s** | 3.3 GiB |
-| KMC | 161.8 s | 3.8 GiB |
-| FastK | 317.3 s | 5.9 GiB |
-
-More than counting, against KMC on the C. elegans reads, on the same M5:
-
-| | merkat | KMC |
-|---|---:|---:|
-| Counting 6.76 Gbp of reads | **7.1 s** | 33.6 s |
-| Looking up one k-mer | **108 ns** | 247 ns |
-| Filtering 10 million reads by a database | **6.4 s** | 20.5 s |
-| Union of two databases | **1.5 s** | 6.5 s |
-| Converting a KMC database to KFF | **0.7 s** | 2.0 s |
-
-[docs/benchmarks.md](docs/benchmarks.md) has all the numbers and how they were
-measured.
+Within 4 GiB of memory on the EPYC, merkat counts the C. elegans reads in 4.5 s,
+MKC in 14.3 s and KMC in 25.1 s. [docs/benchmarks.md](docs/benchmarks.md) has all
+the numbers and how they were measured.
 
 ## Usage
 

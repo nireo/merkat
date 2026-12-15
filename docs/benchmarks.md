@@ -4,11 +4,11 @@ On an Apple M5 with 10 cores and 24 GB of memory, but for those [on x86
 servers](#on-x86-servers). Counting is of canonical 31-mers at 8 threads, the
 median of 3 runs.
 
+![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](benchmarks.png)
+
 ## Human reads
 
 NA12878 (28.8 Gbp, 8.19 billion distinct 31-mers), every tool limited to 4 GiB:
-
-![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 28.76 Gbp of human reads within 4 GiB of memory](benchmark-human.png)
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
@@ -19,8 +19,6 @@ NA12878 (28.8 Gbp, 8.19 billion distinct 31-mers), every tool limited to 4 GiB:
 ## C. elegans reads
 
 SRR065390 (6.76 Gbp, 488 million distinct 31-mers):
-
-![Wall time, CPU time and peak memory of merkat, KMC and FastK counting 31-mers in 6.76 Gbp of C. elegans reads](benchmark.png)
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
@@ -280,4 +278,4 @@ The scripts are in `benches/`: `reads.py` for the read sets, `compare.py` for
 the small inputs, `lookups.py` for lookups, `setops.py` and `convert.py` for
 set operations and conversions against KMC's, `panel.sh` for a panel's k-mers
 (with `make_panel.py` for the panel), and `ab.py` to compare two builds of
-merkat.
+merkat. `plot_summary.py` draws the figure above from the numbers here.
