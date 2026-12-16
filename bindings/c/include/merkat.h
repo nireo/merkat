@@ -85,7 +85,7 @@ typedef struct merkat_options {
 
 typedef enum merkat_format {
     /* What the extension of the output says: .merkat, .tsv or .txt, .kmc_pre or
-     * .kmc_suf, or .kff. */
+     * .kmc_suf, .kff, or .ktab. */
     MERKAT_FORMAT_AUTO = 0,
     /* A merkat database. */
     MERKAT_FORMAT_MERKAT = 1,
@@ -94,7 +94,10 @@ typedef enum merkat_format {
     /* A KMC database, of two files that the output's name begins. */
     MERKAT_FORMAT_KMC = 3,
     /* A KFF file. */
-    MERKAT_FORMAT_KFF = 4
+    MERKAT_FORMAT_KFF = 4,
+    /* A FastK table, of a stub that the output names and a hidden part beside
+     * it. */
+    MERKAT_FORMAT_FASTK = 5
 } merkat_format;
 
 /* What to write of what was counted. */
@@ -281,8 +284,8 @@ merkat_status merkat_database_verify(const merkat_database *database);
 
 /* ---- Files -------------------------------------------------------------- */
 
-/* Convert between merkat databases, KMC databases and KFF files. `written`, the
- * number of k-mers, may be NULL. */
+/* Convert between merkat databases, KMC databases, KFF files and FastK tables.
+ * `written`, the number of k-mers, may be NULL. */
 merkat_status merkat_convert(const char *input, const char *path, const merkat_output *output,
                              const merkat_options *options, uint64_t *written);
 

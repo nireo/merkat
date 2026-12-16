@@ -1,4 +1,5 @@
-//! Converting databases to and from KMC's databases and KFF files.
+//! Converting databases to and from KMC's databases, KFF files and FastK
+//! tables.
 //!
 //! A conversion reads its input in chunks of k-mers with their counts, on all
 //! threads at once, the k-mers as numbers of one or more words (`words`), and
@@ -9,21 +10,25 @@
 //!   sorts k-mers;
 //! - a KMC database, of k-mers sorted the same way by themselves;
 //! - a KFF file, of a section for every chunk, sorted by itself, which is all
-//!   that KMC needs of a KFF file.
+//!   that KMC needs of a KFF file;
+//! - a FastK table, of k-mers sorted as for KMC.
 
 mod counted;
+mod fastk;
 mod kff;
 mod kmc;
 #[cfg(test)]
 mod tests;
 mod words;
 
+pub use fastk::fastk_paths;
+pub(crate) use fastk::FastkWriter;
 pub(crate) use kff::{KffFile, Sections};
 pub(crate) use kmc::KmcWriter;
 pub(crate) use words::{LongKeys, first_bits};
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -47,19 +52,26 @@ pub enum Format {
     Kmc,
     /// A KFF file.
     Kff,
+    /// A FastK table: a stub, `.ktab`, and parts beside it.
+    Fastk,
 }
 
 impl Format {
-    /// The format of a file, by its first bytes. A KMC database may be named
-    /// by either of its files or by what their names start with.
+    /// The format of a file, by its first bytes, or for a FastK table, which
+    /// has none of its own, by its name. A KMC database may be named by either
+    /// of its files or by what their names start with, and a FastK table by
+    /// its stub or by that less `.ktab`.
     pub fn of(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let file = match File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return match kmc_paths(path).0.exists() {
-                    true => Ok(Self::Kmc),
-                    false => Err(error),
+                return if kmc_paths(path).0.exists() {
+                    Ok(Self::Kmc)
+                } else if fastk_paths(path, 1).0.exists() {
+                    Ok(Self::Fastk)
+                } else {
+                    Err(error)
                 };
             }
             Err(error) => return Err(error),
@@ -70,7 +82,8 @@ impl Format {
             start if start.starts_with(MAGIC) => Ok(Self::Merkat),
             [b'K', b'F', b'F', ..] => Ok(Self::Kff),
             [b'K', b'M', b'C', b'P' | b'S', ..] => Ok(Self::Kmc),
-            _ => Err(invalid("not a merkat database, KMC database or KFF file")),
+            _ if Self::of_name(path) == Some(Self::Fastk) => Ok(Self::Fastk),
+            _ => Err(invalid("not a merkat database, KMC database, KFF file or FastK table")),
         }
     }
 
@@ -80,15 +93,28 @@ impl Format {
             "merkat" => Some(Self::Merkat),
             "kmc_pre" | "kmc_suf" => Some(Self::Kmc),
             "kff" => Some(Self::Kff),
+            "ktab" => Some(Self::Fastk),
             _ => None,
         }
     }
 
-    /// Refuse k-mers of `k` bases if files of this format cannot hold them:
-    /// KMC holds up to 256.
-    pub fn check_k(self, k: usize) -> io::Result<()> {
+    /// The name of the format, as options give it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Merkat => "merkat",
+            Self::Kmc => "kmc",
+            Self::Kff => "kff",
+            Self::Fastk => "fastk",
+        }
+    }
+
+    /// Refuse k-mers of `k` bases, of that strand, if files of this format
+    /// cannot hold them: KMC holds up to 256 bases, and FastK 5 or more, and
+    /// only canonical k-mers.
+    pub fn check(self, k: usize, strand: StrandMode) -> io::Result<()> {
         match self {
             Self::Kmc if k > kmc::MAX_K => Err(refused("KMC holds k-mers of up to 256 bases")),
+            Self::Fastk => fastk::check(k, strand),
             _ => Ok(()),
         }
     }
@@ -145,6 +171,7 @@ impl Convert {
                 Box::new(kmc::Kmc::open(&prefixes, &suffixes)?)
             }
             Format::Kff => Box::new(kff::Kff::open(path)?),
+            Format::Fastk => Box::new(fastk::Fastk::open(path)?),
         };
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         Ok(Self::new(source, format, threads))
@@ -239,6 +266,15 @@ impl Convert {
     /// Write a KFF file. Does not flush; failures may leave partial output.
     pub fn write_kff(&self, mut writer: impl Write) -> io::Result<Summary> {
         kff::write(self, &mut writer)
+    }
+
+    /// Write a FastK table of one part, to its stub (`.ktab`; see
+    /// [`fastk_paths`]) and its part, whose header is written last, by
+    /// seeking back to it. FastK tables hold canonical k-mers of 5 bases or
+    /// more, and counts of up to 32767; larger ones are written as that. Does
+    /// not flush; failures may leave partial output.
+    pub fn write_fastk(&self, mut stub: impl Write, mut part: impl Write + Seek) -> io::Result<Summary> {
+        fastk::write(self, &mut stub, &mut part)
     }
 
     /// A sorter of `records` records of keys of `bits` bits, for k <= 32.

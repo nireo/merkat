@@ -21,6 +21,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 
 use crate::database::Summary;
@@ -76,6 +77,10 @@ struct Storage {
     spill: Option<Spill>,
     /// What decides the order in which buckets are sorted at once.
     admission: Option<Admission>,
+    /// Bytes of blocks that may stay in memory rather than go to the file,
+    /// and those that do.
+    hold: u64,
+    held: AtomicU64,
 }
 
 impl Storage {
@@ -85,7 +90,24 @@ impl Storage {
             block: MAX_BLOCK,
             spill: None,
             admission: None,
+            hold: 0,
+            held: AtomicU64::new(0),
         }
+    }
+
+    /// Whether a block of `bytes` stays in memory, rather than going to the
+    /// file, which it does if there is one, once the blocks that stay hold
+    /// what they may.
+    fn keep(&self, bytes: u64) -> bool {
+        if self.spill.is_none() {
+            return true;
+        }
+        let before = self.held.fetch_add(bytes, Ordering::Relaxed);
+        if before + bytes <= self.hold {
+            return true;
+        }
+        self.held.fetch_sub(bytes, Ordering::Relaxed);
+        false
     }
 
     /// In a temporary file under `directory`, to be sorted within about
@@ -121,6 +143,8 @@ impl Storage {
             block,
             spill: Some(Spill::create(directory)?),
             admission: Some(Admission::new(sorting)),
+            hold: 0,
+            held: AtomicU64::new(0),
         })
     }
 
@@ -263,6 +287,13 @@ impl Sorter {
         self.storage.spill.is_none()
     }
 
+    /// Keep up to `bytes` of records in memory if they would otherwise all go
+    /// to a temporary file, and only what does not fit there.
+    pub(crate) fn holding(mut self, bytes: u64) -> Self {
+        self.storage.hold = bytes;
+        self
+    }
+
     /// Add records of keys and counts to `batch`, handing the batch on when it
     /// is full.
     #[inline(always)]
@@ -330,14 +361,21 @@ impl Sorter {
                             bucket.open.extend_from_slice(run);
                         }
                         if !bucket.open.is_empty() {
-                            spill_slice(&mut bucket.written, &bucket.open)?;
-                            bucket.open.clear();
+                            if self.storage.keep((bucket.open.capacity() * WORD) as u64) {
+                                bucket.held.push(std::mem::take(&mut bucket.open));
+                            } else {
+                                spill_slice(&mut bucket.written, &bucket.open)?;
+                                bucket.open.clear();
+                            }
                         }
                         if together {
                             continue;
                         }
                         if run.len() >= self.block {
-                            spill_slice(&mut bucket.written, run)?;
+                            match self.storage.keep((run.len() * WORD) as u64) {
+                                true => bucket.held.push(run.to_vec()),
+                                false => spill_slice(&mut bucket.written, run)?,
+                            }
                             continue;
                         }
                     }
@@ -847,6 +885,9 @@ mod tests {
                 on_disk(1 << 20),
                 // A limit so small that it allows the fewest buckets.
                 on_disk(4096),
+                // Some blocks held in memory and the rest written, or all held.
+                on_disk(1 << 20).holding(64 << 10),
+                on_disk(1 << 20).holding(u64::MAX),
             ];
             for (index, sorter) in sorters.iter().enumerate() {
                 // Fed in arbitrary order from several threads.
@@ -869,6 +910,13 @@ mod tests {
                         });
                     }
                 });
+                if index >= 3 && records > 1000 {
+                    let written = sorter.buckets.iter().any(|bucket| {
+                        !bucket.lock().unwrap().written.is_empty()
+                    });
+                    assert!(sorter.storage.held.load(Ordering::Relaxed) > 0);
+                    assert_eq!(written, index == 3);
+                }
                 assert!(
                     entries_of(sorter) == expected,
                     "key_bits={key_bits} sorter={index}"

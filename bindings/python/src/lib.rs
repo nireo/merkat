@@ -1291,7 +1291,9 @@ fn count_to_disk(
 /// Count k-mers from FASTA/FASTQ/BAM files within a memory budget (`k <= 256`) and
 /// write them straight to `output` as `format` says: a merkat database
 /// (`"binary"`), text (`"tsv"`), a KMC database (`"kmc"`, two files named by
-/// `output`) or a KFF file (`"kff"`). Returns the number of k-mers written.
+/// `output`), a KFF file (`"kff"`) or a FastK table (`"fastk"`, a stub that
+/// `output` names and a hidden part beside it). Returns the number of k-mers
+/// written.
 #[pyfunction]
 #[pyo3(signature = (paths, output, k, *, memory = None, canonical = true, threads = None, readers = 2, temp_dir = None, format = "binary", sorted = false, min_count = 1, max_count = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1316,8 +1318,12 @@ fn count_files_to_disk(
         return wrong(match format {
             OutputFormat::Kmc => "KMC databases are sorted: leave out sorted",
             OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out sorted",
+            OutputFormat::Fastk => "FastK tables are sorted: leave out sorted",
             _ => "databases are not sorted; use Database.write_tsv(..., sorted=True)",
         });
+    }
+    if let Some(format) = format.format() {
+        format.check(k, StrandMode::of(canonical)).map_err(map_io_error)?;
     }
     let ordered = memory.is_none();
     let memory = memory_or_default(memory)?;
@@ -1335,11 +1341,11 @@ fn count_files_to_disk(
     Ok(summary.map_err(map_io_error)?.entries)
 }
 
-/// Convert a merkat database, KMC database or KFF file at `input` to another of
-/// them at `output`: of the format `to` names (`"binary"` or `"merkat"`,
-/// `"kmc"` or `"kff"`), or else that of the extension of `output` (`.merkat`,
-/// `.kmc_pre` or `.kmc_suf`, `.kff`). A KMC database is named by either of its
-/// files or by what their names start with. Sorting stays within `memory`,
+/// Convert a merkat database, KMC database, KFF file or FastK table at `input`
+/// to another of them at `output`: of the format `to` names (`"binary"` or
+/// `"merkat"`, `"kmc"`, `"kff"` or `"fastk"`), or else that of the extension of
+/// `output` (`.merkat`, `.kmc_pre` or `.kmc_suf`, `.kff`, `.ktab`). A KMC
+/// database is named by either of its files or by what their names start with. Sorting stays within `memory`,
 /// and what does not fit waits in a temporary file in `temp_dir`. Returns the
 /// number of k-mers written.
 #[pyfunction]

@@ -74,6 +74,7 @@ enum class Format {
     Tsv = MERKAT_FORMAT_TSV,
     Kmc = MERKAT_FORMAT_KMC,
     Kff = MERKAT_FORMAT_KFF,
+    Fastk = MERKAT_FORMAT_FASTK,
 };
 
 // What to write of what was counted.
@@ -511,8 +512,8 @@ inline Histogram count_files_histogram(const std::vector<std::string> &paths, st
     return detail::rows(histogram);
 }
 
-// Convert between merkat databases, KMC databases and KFF files, and return the
-// number of k-mers written.
+// Convert between merkat databases, KMC databases, KFF files and FastK tables,
+// and return the number of k-mers written.
 inline std::uint64_t convert(const std::string &input, const std::string &path,
                              const Output &output = {}, const Options &options = {}) {
     const merkat_output converted = detail::convert(output);

@@ -2,11 +2,12 @@
 //! they read and write, and the resources they work with. Not a public API.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, Summary, kmc_paths, refused,
+    Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, Summary, fastk_paths,
+    kmc_paths, refused,
 };
 
 /// The smallest memory limit accepted: below it, fixed buffers dominate.
@@ -63,6 +64,8 @@ pub enum OutputFormat {
     Kmc,
     /// A KFF file
     Kff,
+    /// A FastK table, of a stub '.ktab' and a hidden part beside it
+    Fastk,
 }
 
 impl From<Format> for OutputFormat {
@@ -71,6 +74,7 @@ impl From<Format> for OutputFormat {
             Format::Merkat => Self::Binary,
             Format::Kmc => Self::Kmc,
             Format::Kff => Self::Kff,
+            Format::Fastk => Self::Fastk,
         }
     }
 }
@@ -82,22 +86,37 @@ impl OutputFormat {
             "tsv" => Ok(Self::Tsv),
             "kmc" => Ok(Self::Kmc),
             "kff" => Ok(Self::Kff),
-            _ => Err(refused("format must be 'binary', 'tsv', 'kmc' or 'kff'")),
+            "fastk" => Ok(Self::Fastk),
+            _ => Err(refused("format must be 'binary', 'tsv', 'kmc', 'kff' or 'fastk'")),
         }
     }
 
     /// The files that an output at `path` is: two for a KMC database, named
-    /// by `path` with `.kmc_pre` and `.kmc_suf` (less either extension).
+    /// by `path` with `.kmc_pre` and `.kmc_suf` (less either extension), and
+    /// two for a FastK table, its stub and its part (see [`fastk_paths`]).
     pub fn files(self, path: &Path) -> Vec<PathBuf> {
         match self {
             Self::Kmc => <[PathBuf; 2]>::from(kmc_paths(path)).into(),
+            Self::Fastk => <[PathBuf; 2]>::from(fastk_paths(path, 1)).into(),
             _ => vec![path.to_owned()],
         }
     }
 
+    /// The format of files, as merkat reads them, if it reads them.
+    pub fn format(self) -> Option<Format> {
+        match self {
+            Self::Tsv => None,
+            Self::Binary => Some(Format::Merkat),
+            Self::Kmc => Some(Format::Kmc),
+            Self::Kff => Some(Format::Kff),
+            Self::Fastk => Some(Format::Fastk),
+        }
+    }
+
     /// Write the files of an output at `path`, each made by `create`, as
-    /// `write` does: the second is for the suffixes of a KMC database.
-    fn write<W: Write>(
+    /// `write` does: the second is for the suffixes of a KMC database, or the
+    /// part of a FastK table.
+    fn write<W: Write + Seek>(
         self,
         path: &Path,
         create: impl Fn(&Path) -> io::Result<W>,
@@ -113,10 +132,10 @@ impl OutputFormat {
     }
 }
 
-const TWO_FILES: &str = "a KMC database is two files";
+const TWO_FILES: &str = "KMC databases and FastK tables are two files";
 
 /// Write what was counted to `path`, in files that `create` makes.
-pub fn write_counts<W: Write>(
+pub fn write_counts<W: Write + Seek>(
     counts: DiskCounts,
     format: OutputFormat,
     path: &Path,
@@ -127,11 +146,12 @@ pub fn write_counts<W: Write>(
         OutputFormat::Binary => counts.write_binary(writer),
         OutputFormat::Kmc => counts.write_kmc(writer, suffixes.expect(TWO_FILES)),
         OutputFormat::Kff => counts.write_kff(writer),
+        OutputFormat::Fastk => counts.write_fastk(writer, suffixes.expect(TWO_FILES)),
     })
 }
 
 /// Write a conversion to `path`, in files that `create` makes.
-pub fn write_converted<W: Write>(
+pub fn write_converted<W: Write + Seek>(
     convert: &Convert,
     format: OutputFormat,
     path: &Path,
@@ -142,6 +162,7 @@ pub fn write_converted<W: Write>(
         OutputFormat::Binary => convert.write_merkat(writer),
         OutputFormat::Kmc => convert.write_kmc(writer, suffixes.expect(TWO_FILES)),
         OutputFormat::Kff => convert.write_kff(writer),
+        OutputFormat::Fastk => convert.write_fastk(writer, suffixes.expect(TWO_FILES)),
     })
 }
 
@@ -158,14 +179,16 @@ pub fn open_conversion(
         refused(format!("say what to convert to with {option}, or by the output's extension"))
     })?;
     if to == OutputFormat::Tsv {
-        return Err(refused("a conversion is to the format 'merkat', 'kmc' or 'kff', not to text"));
+        return Err(refused(
+            "a conversion is to the format 'merkat', 'kmc', 'kff' or 'fastk', not to text",
+        ));
     }
     let convert = Convert::open(input).map_err(about(input))?;
     if to == convert.format().into() {
         return Err(refused("the input is of that format already"));
     }
-    if to == OutputFormat::Kmc {
-        Format::Kmc.check_k(convert.k()).map_err(about(input))?;
+    if let Some(format) = to.format() {
+        format.check(convert.k(), convert.strand()).map_err(about(input))?;
     }
     Ok((convert, to))
 }

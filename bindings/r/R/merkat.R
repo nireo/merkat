@@ -161,8 +161,9 @@ merkat_count_records <- function(
 #' Count k-mers from files within a memory budget on disk (k <= 256)
 #'
 #' Writes a merkat database (`"binary"`), text (`"tsv"`), a KMC database
-#' (`"kmc"`: two files, named by `output` with `.kmc_pre` and `.kmc_suf`) or a
-#' KFF file (`"kff"`). `memory` defaults to three quarters of the machine's, and
+#' (`"kmc"`: two files, named by `output` with `.kmc_pre` and `.kmc_suf`), a
+#' KFF file (`"kff"`) or a FastK table (`"fastk"`: a stub that `output` names
+#' and a hidden part beside it). `memory` defaults to three quarters of the machine's, and
 #' `threads` to every core. Returns the number of k-mers written.
 #' @export
 merkat_count_files_to_disk <- function(
@@ -174,7 +175,7 @@ merkat_count_files_to_disk <- function(
   threads = NULL,
   readers = 2,
   temp_dir = NULL,
-  format = c("binary", "tsv", "kmc", "kff"),
+  format = c("binary", "tsv", "kmc", "kff", "fastk"),
   sorted = FALSE,
   min_count = 1,
   max_count = NULL
@@ -568,10 +569,10 @@ print.merkat_database <- function(x, ...) {
   invisible(x)
 }
 
-#' Convert a merkat database, KMC database or KFF file to another of them
+#' Convert a merkat database, KMC database, KFF file or FastK table to another
 #'
-#' `to` is `"merkat"`, `"kmc"` or `"kff"`, or else the extension of `output`
-#' says (`.merkat`, `.kmc_pre` or `.kmc_suf`, `.kff`). A KMC database is named
+#' `to` is `"merkat"`, `"kmc"`, `"kff"` or `"fastk"`, or else the extension of
+#' `output` says (`.merkat`, `.kmc_pre` or `.kmc_suf`, `.kff`, `.ktab`). A KMC database is named
 #' by either of its files or by what their names start with. Sorting stays
 #' within `memory` (three quarters of the machine's unless set), and what does
 #' not fit waits in a temporary file in `temp_dir`. Returns the number of

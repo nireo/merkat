@@ -49,6 +49,7 @@ pub(crate) fn write(
         OutputFormat::Binary => "binary",
         OutputFormat::Kmc => "kmc",
         OutputFormat::Kff => "kff",
+        OutputFormat::Fastk => "fastk",
     };
     let output = or_null(args.output.as_deref(), |output| {
         format!(

@@ -472,6 +472,13 @@ static void test_files(void) {
     OK(merkat_ops("a + b", operands, 2, 0, in("sum.merkat"), NULL, NULL, &histogram));
     check_histogram(histogram, 1, UINT64_MAX);
     check_database(in("sum.merkat"), 21, true, 1, UINT64_MAX);
+
+    /* Through a FastK table and back. */
+    uint64_t there = 0, back = 0;
+    OK(merkat_convert(in("sum.merkat"), in("sum.ktab"), NULL, NULL, &there));
+    OK(merkat_convert(in("sum.ktab"), in("sum-back.merkat"), NULL, NULL, &back));
+    CHECK(there > 0 && back == there);
+    check_database(in("sum-back.merkat"), 21, true, 1, UINT64_MAX);
     merkat_output output = {0};
     output.min_count = 2;
     output.max_count = 8;
@@ -599,6 +606,10 @@ static void test_failures(void) {
           MERKAT_INVALID_ARGUMENT, "input");
     FAILS(merkat_count_files_to(halves, 1, 257, true, NULL, in("x.merkat"), NULL, NULL),
           MERKAT_INVALID_ARGUMENT, "256");
+    FAILS(merkat_count_files_to(halves, 1, 4, true, NULL, in("x.ktab"), NULL, NULL),
+          MERKAT_INVALID_ARGUMENT, "5 bases");
+    FAILS(merkat_count_files_to(halves, 1, 21, false, NULL, in("x.ktab"), NULL, NULL),
+          MERKAT_INVALID_ARGUMENT, "canonical");
     merkat_options options = {0};
     options.memory = 1;
     FAILS(merkat_count_files(halves, 1, 5, true, &options, &counter), MERKAT_INVALID_ARGUMENT,

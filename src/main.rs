@@ -2,7 +2,7 @@ mod output;
 mod summary;
 
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -42,13 +42,14 @@ enum Command {
     Query(QueryArgs),
     /// Write how many k-mers of a merkat database were seen how many times
     Histogram(HistogramArgs),
-    /// Say what a merkat database, KMC database or KFF file holds: its k, its
-    /// k-mers and their counts
+    /// Say what a merkat database, KMC database, KFF file or FastK table holds:
+    /// its k, its k-mers and their counts
     Info(InfoArgs),
     /// Make a database of the union, intersection or difference of others,
     /// which are read through once and not loaded
     Ops(OpsArgs),
-    /// Convert between merkat databases, KMC databases and KFF files
+    /// Convert between merkat databases, KMC databases, KFF files and FastK
+    /// tables
     Convert(ConvertArgs),
     /// Make a count matrix of databases, one for each sample: a row for every
     /// k-mer that enough of them have, with its count in each. They are read
@@ -167,11 +168,13 @@ struct CountArgs {
     timings: bool,
     /// Output encoding (binary files can be exported with 'merkat dump'). KMC
     /// databases, and KFF files of k <= 256, hold counts of up to 4294967295,
-    /// and larger ones as that
+    /// and larger ones as that. FastK tables hold canonical k-mers of 5 bases
+    /// or more, and counts of up to 32767
     #[arg(long = "format", value_enum, default_value = "tsv")]
     format: OutputFormat,
     /// Output file; '-' means stdout [default: - unless there is a --histogram].
-    /// For a KMC database, what the names of its two files start with
+    /// For a KMC database, what the names of its two files start with; for a
+    /// FastK table, its stub, with '.ktab' or without
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Report periodic progress and a final summary on stderr
@@ -255,7 +258,7 @@ struct HistogramArgs {
 #[derive(Args)]
 #[command(after_help = "A line for each of these, a name and a value, separated by a tab:
 
-  format     merkat and its version, kmc or kff
+  format     merkat and its version, kmc, kff or fastk
   k          the length of the k-mers
   canonical  whether a k-mer and its reverse complement are one
   kmers      how many k-mers there are
@@ -267,10 +270,12 @@ struct HistogramArgs {
   counted    how many k-mers were counted, and counted_total the sum of their
              counts, including those that were not written
 
-KMC databases and KFF files have only format, k, canonical and kmers.")]
+KMC databases, KFF files and FastK tables have only format, k, canonical and
+kmers.")]
 struct InfoArgs {
     /// A merkat database ('-' means stdin), KMC database (by either of its
-    /// files, or what their names start with) or KFF file
+    /// files, or what their names start with), KFF file or FastK table (by
+    /// its stub, with '.ktab' or without)
     #[arg(default_value = "-")]
     input: PathBuf,
 }
@@ -376,18 +381,20 @@ struct MatrixArgs {
 #[command(after_help = "Examples:
   merkat convert counts.kmc_pre -o counts.merkat
   merkat convert counts.merkat -o counts.kff
-  merkat convert counts.kff -o counts --to kmc")]
+  merkat convert counts.kff -o counts --to kmc
+  merkat convert counts.merkat -o counts.ktab")]
 struct ConvertArgs {
     /// A merkat database, a KMC database (either of its files, or what their
-    /// names start with) or a KFF file, as its first bytes say
+    /// names start with) or a KFF file, as its first bytes say, or a FastK
+    /// table (by its stub, '.ktab', or that less '.ktab')
     input: PathBuf,
     /// Output file; for a KMC database, what the names of its two files start
-    /// with
+    /// with; for a FastK table, its stub, with '.ktab' or without
     #[arg(short, long)]
     output: PathBuf,
     /// What to convert to [default: what the extension of the output says:
-    /// .merkat, .kmc_pre or .kmc_suf, or .kff]
-    #[arg(long, value_parser = PossibleValuesParser::new(["merkat", "kmc", "kff"])
+    /// .merkat, .kmc_pre or .kmc_suf, .kff, or .ktab]
+    #[arg(long, value_parser = PossibleValuesParser::new(["merkat", "kmc", "kff", "fastk"])
           .try_map(|name| OutputFormat::parse(&name)))]
     to: Option<OutputFormat>,
     #[command(flatten)]
@@ -636,10 +643,13 @@ fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
 
 /// The files that an output at `path` is, which are not stdout if it is two.
 fn output_files(path: &Path, format: OutputFormat) -> io::Result<Vec<PathBuf>> {
-    if format == OutputFormat::Kmc && is_stdio(path) {
-        return Err(io::Error::other(
-            "a KMC database is two files: name them with --output, not '-'",
-        ));
+    if is_stdio(path) {
+        let what = match format {
+            OutputFormat::Kmc => "a KMC database",
+            OutputFormat::Fastk => "a FastK table",
+            _ => return Ok(format.files(path)),
+        };
+        return Err(io::Error::other(format!("{what} is two files: name them with --output, not '-'")));
     }
     Ok(format.files(path))
 }
@@ -819,7 +829,31 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
 /// before that leave what is there untouched.
 struct LazyOutput {
     path: PathBuf,
-    writer: Option<Box<dyn Write + Send>>,
+    writer: Option<Box<dyn Destination>>,
+}
+
+/// What an output is written to: a file, or stdout, in which there is no
+/// going back.
+trait Destination: Write + Seek + Send {}
+
+impl<T: Write + Seek + Send> Destination for T {}
+
+struct Stdout(BufWriter<io::Stdout>);
+
+impl Write for Stdout {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Seek for Stdout {
+    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stdout cannot be written out of order"))
+    }
 }
 
 impl LazyOutput {
@@ -827,11 +861,23 @@ impl LazyOutput {
         Ok(Self { path: path.to_owned(), writer: None })
     }
 
-    fn open(&mut self) -> io::Result<&mut Box<dyn Write + Send>> {
+    fn open(&mut self) -> io::Result<&mut Box<dyn Destination>> {
         if self.writer.is_none() {
-            self.writer = Some(output_writer(&self.path)?);
+            self.writer = Some(match is_stdio(&self.path) {
+                true => Box::new(Stdout(BufWriter::with_capacity(BUFFER_SIZE, io::stdout()))),
+                false => {
+                    let file = File::create(&self.path).map_err(about(&self.path))?;
+                    Box::new(OutputFile::new(file))
+                }
+            });
         }
         Ok(self.writer.as_mut().expect("it has just been opened"))
+    }
+}
+
+impl Seek for LazyOutput {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.open()?.seek(position)
     }
 }
 
@@ -893,9 +939,8 @@ fn info(args: InfoArgs) -> io::Result<()> {
         ]);
     } else {
         let convert = Convert::open(path).map_err(about(path))?;
-        let name = if format == Format::Kmc { "kmc" } else { "kff" };
         lines.extend([
-            ("format", name.to_owned()),
+            ("format", format.name().to_owned()),
             ("k", convert.k().to_string()),
             ("canonical", convert.strand().is_canonical().to_string()),
         ]);
@@ -1127,6 +1172,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.sorted && args.format != OutputFormat::Tsv {
         return Err(io::Error::other(match args.format {
             OutputFormat::Kmc => "KMC databases are sorted: leave out --sorted",
+            OutputFormat::Fastk => "FastK tables are sorted: leave out --sorted",
             OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out --sorted",
             _ => "databases are not sorted; use 'merkat dump --sorted' to write one so",
         }));
@@ -1134,8 +1180,8 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
-    if args.format == OutputFormat::Kmc {
-        Format::Kmc.check_k(args.k)?;
+    if let Some(format) = args.format.format() {
+        format.check(args.k, args.strand())?;
     }
     let written = match &args.output {
         Some(output) => output_files(output, args.format)?,
@@ -1354,7 +1400,7 @@ fn write_counter(args: &CountArgs, counter: Counter) -> io::Result<Summary> {
     let Some(output) = &args.output else {
         return Ok(counter.summary(filter));
     };
-    if matches!(args.format, OutputFormat::Kmc | OutputFormat::Kff) {
+    if matches!(args.format, OutputFormat::Kmc | OutputFormat::Kff | OutputFormat::Fastk) {
         let convert = args.resources.convert(Convert::from(counter)).filter(filter);
         return files::write_converted(&convert, args.format, output, LazyOutput::new);
     }

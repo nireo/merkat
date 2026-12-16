@@ -87,7 +87,7 @@ int main(void) {
 |---|---|
 | Counting | `count_files`, `count_files_to`, `count_files_histogram`, and counters to add sequences to |
 | Databases | open, look up one or many k-mers, or those along sequences, iterate, write as text, verify |
-| Files | `convert` (merkat, KMC, KFF), `ops`, `profile`, `filter_reads`, `write_matrix` |
+| Files | `convert` (merkat, KMC, KFF, FastK), `ops`, `profile`, `filter_reads`, `write_matrix` |
 
 - Looking up many k-mers in one call is much faster than one at a time.
 - A counter or database may be used by several threads, as long as none changes it.

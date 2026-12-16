@@ -68,9 +68,10 @@ kmers, counts = merkat.matrix(["a.merkat", "b.merkat", "c.merkat"], min_samples=
 kmers, present = merkat.matrix({"x": "a.merkat", "y": db}, presence=True)
 rows, kmers = merkat.matrix(["a.merkat", "b.merkat"], "matrix.npy", min_count=2)
 
-# KMC databases and KFF files: counted straight into, and converted between
-# them and merkat databases, as the extension or `to=` says
+# KMC databases, KFF files and FastK tables: counted straight into, and
+# converted between them and merkat databases, as the extension or `to=` says
 merkat.count_files_to_disk("reads.fastq.gz", "counts", k=31, format="kmc")
+merkat.convert("counts.kmc_pre", "counts.ktab")
 merkat.convert("counts.kmc_pre", "counts.kff", min_count=2)
 merkat.convert("counts.kff", "counts.merkat")
 ```

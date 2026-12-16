@@ -341,8 +341,12 @@ fn rust_merkat_count_files_to_disk(
         return Err(r_err(match format {
             OutputFormat::Kmc => "KMC databases are sorted: leave out sorted",
             OutputFormat::Kff => "KFF files are written a sorted section at a time: leave out sorted",
+            OutputFormat::Fastk => "FastK tables are sorted: leave out sorted",
             _ => "databases are not sorted; use merkat_database_write_tsv(..., sorted = TRUE)",
         }));
+    }
+    if let Some(format) = format.format() {
+        format.check(k, StrandMode::of(canonical)).map_err(r_err)?;
     }
     let ordered = memory.is_null();
     let paths = parse_paths(paths)?;
@@ -950,7 +954,7 @@ where
     matrix.into()
 }
 
-/// Convert a merkat database, KMC database or KFF file to another of them,
+/// Convert a merkat database, KMC database, KFF file or FastK table to another,
 /// and return the number of k-mers written.
 #[extendr]
 #[allow(clippy::too_many_arguments)]

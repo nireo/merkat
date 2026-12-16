@@ -795,17 +795,23 @@ def test_kmc_and_kff_files(tmp_path: Path, k: int) -> None:
     assert merkat.count_files_to_disk(fasta, tmp_path / "counted", k, format="kmc") == len(expected)
     assert (tmp_path / "counted.kmc_pre").exists() and (tmp_path / "counted.kmc_suf").exists()
     assert merkat.count_files_to_disk(fasta, tmp_path / "counted.kff", k, format="kff") == len(expected)
+    # A FastK table: the stub, and its part hidden beside it.
+    assert merkat.count_files_to_disk(fasta, tmp_path / "counted.ktab", k, format="fastk") == len(expected)
+    assert (tmp_path / ".counted.ktab.1").exists()
     with pytest.raises(ValueError, match="sorted"):
         merkat.count_files_to_disk(fasta, tmp_path / "x", k, format="kmc", sorted=True)
+    with pytest.raises(ValueError, match="canonical"):
+        merkat.count_files_to_disk(fasta, tmp_path / "x.ktab", k, canonical=False, format="fastk")
 
-    # Every way round: KMC (by either file or the stem), KFF and merkat.
-    for source in ["counted", "counted.kmc_suf", "counted.kff"]:
+    # Every way round: KMC (by either file or the stem), KFF, FastK and merkat.
+    for source in ["counted", "counted.kmc_suf", "counted.kff", "counted.ktab"]:
         out = tmp_path / f"{source}.merkat"
         assert merkat.convert(tmp_path / source, out, threads=2) == len(expected)
         assert read(out) == expected
     assert merkat.convert(tmp_path / "counted.kff.merkat", tmp_path / "again.kff") == len(expected)
     assert merkat.convert(tmp_path / "again.kff", tmp_path / "again", to="kmc", memory="64M") == len(expected)
-    assert merkat.convert(tmp_path / "again.kmc_pre", tmp_path / "again.merkat") == len(expected)
+    assert merkat.convert(tmp_path / "again.kmc_pre", tmp_path / "again.ktab") == len(expected)
+    assert merkat.convert(tmp_path / "again.ktab", tmp_path / "again.merkat") == len(expected)
     assert read(tmp_path / "again.merkat") == expected
 
     # Limits on counts.

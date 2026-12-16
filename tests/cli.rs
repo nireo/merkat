@@ -351,6 +351,47 @@ fn files_of_kmers_round_trip_through_kmc_and_kff() {
 }
 
 #[test]
+fn fastk_tables_are_written_and_read() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(300, 170));
+    let (merkat, stub, back) = (temp.path("c.merkat"), temp.path("c"), temp.path("b.merkat"));
+    let held = |file: &str| {
+        ok(&["convert", file, "-o", &back], b"");
+        table(&ok(&["dump", &back], b""))
+    };
+    for k in ["5", "31", "40", "140"] {
+        let count = ["count", "-k", k, "-t3", &input];
+        let expected = table(&ok(&count, b""));
+        // Counted in memory and on disk, named with '.ktab' or without.
+        for (extra, name) in [(&[][..], stub.clone()), (&["-m", "64M"][..], format!("{stub}.ktab"))] {
+            ok(&[&count[..], extra, &["--format", "fastk", "-o", &name]].concat(), b"");
+            assert_eq!(held(&name), expected, "k={k} {extra:?}");
+        }
+        assert!(fs::metadata(temp.path(".c.ktab.1")).unwrap().len() > 12);
+        // Converted, by the extension, and with limits on counts.
+        ok(&[&count[..], &["--format", "binary", "-o", &merkat]].concat(), b"");
+        ok(&["convert", &merkat, "-o", &format!("{stub}.ktab")], b"");
+        assert_eq!(held(&stub), expected, "k={k}");
+        let mut repeated = expected.clone();
+        repeated.retain(|_, count| (2..=5).contains(count));
+        ok(&["convert", &merkat, "-o", &stub, "--to", "fastk", "--min-count", "2", "--max-count", "5"], b"");
+        assert_eq!(held(&stub), repeated, "k={k} filtered");
+        let kmers = repeated.len();
+        let info = String::from_utf8(ok(&["info", &stub], b"")).unwrap();
+        assert_eq!(info, format!("format\tfastk\nk\t{k}\ncanonical\ttrue\nkmers\t{kmers}\n"));
+    }
+    for (args, message) in [
+        (&["count", "-k", "4", "--format", "fastk", "-o", &stub, &input][..], "5 bases or more"),
+        (&["count", "-k", "21", "--forward", "--format", "fastk", "-o", &stub, &input], "leave out --forward"),
+        (&["count", "-k", "21", "--format", "fastk", &input], "a FastK table is two files"),
+        (&["count", "-k", "21", "--format", "fastk", "--sorted", "-o", &stub, &input], "FastK tables are sorted"),
+    ] {
+        let stderr = fails(args, b"");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
 fn dumps_and_histograms_leave_out_what_they_are_told_to() {
     let temp = TempDir::new();
     let input = temp.file("reads.fa", &reads(400, 170));
@@ -743,7 +784,7 @@ fn mistakes_are_reported_and_leave_files_alone() {
         (&["ops", "a", &a, "-o", &keep, "--input-min-count", "c=2"], b"", "no database is named 'c'"),
         (&["convert", &database, "-o", &temp.path("x")], b"", "say what to convert to with --to"),
         (&["convert", &kff, "-o", &kff, "--to", "merkat"], b"", "output must not be an input"),
-        (&["convert", &input, "-o", &keep, "--to", "kff"], b"", "not a merkat database, KMC database or KFF"),
+        (&["convert", &input, "-o", &keep, "--to", "kff"], b"", "not a merkat database, KMC database, KFF file or FastK"),
         (&["matrix", &database, &other, "-o", &keep], b"", "'c' has k = 5, but 'other' k = 6"),
         (&["matrix", &database, &database, "-o", &keep], b"", "two samples are named 'c'"),
         (&["filter", &database, &input, "-o", &keep, "-p", &second], b"", "in pairs"),

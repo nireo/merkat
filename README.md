@@ -48,8 +48,10 @@ merkat filter human.merkat reads.fastq.gz --max-kmers 0 -o clean.fastq.gz
 # A count matrix: a row for each k-mer, a column for each sample
 merkat matrix *.merkat -o matrix.tsv
 
-# KMC databases and KFF files
+# KMC databases, KFF files and FastK tables, for Smudgeplot, GeneScope.FK
+# and MerquryFK
 merkat convert counts.kmc_pre -o counts.merkat
+merkat count -k 31 reads.fastq.gz --format fastk -o counts.ktab
 ```
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.

@@ -424,6 +424,7 @@ impl Output {
             2 => Some(OutputFormat::Tsv),
             3 => Some(OutputFormat::Kmc),
             4 => Some(OutputFormat::Kff),
+            5 => Some(OutputFormat::Fastk),
             _ => return refuse("the format is not one of merkat_format"),
         };
         let filter = counts(output.min_count, output.max_count)?;
@@ -883,7 +884,7 @@ extern "C" fn merkat_counter_write(
         let counter = need(counter, "counter")?;
         let (path, output) = (path(file, "path")?, Output::of(output)?);
         let (format, filter) = (output.format(&path)?, output.filter);
-        if matches!(format, OutputFormat::Kmc | OutputFormat::Kff) {
+        if matches!(format, OutputFormat::Kmc | OutputFormat::Kff | OutputFormat::Fastk) {
             return refuse("counters are written as merkat databases, to convert, or as text");
         }
         files::check_output(&[], &path)?;
@@ -943,8 +944,8 @@ extern "C" fn merkat_count_files_to(
         let (files, work) = (paths(files, number)?, Work::of(options)?);
         let (path, output) = (path(file, "path")?, Output::of(output)?);
         let format = output.format(&path)?;
-        if format == OutputFormat::Kmc {
-            Format::Kmc.check_k(k)?;
+        if let Some(format) = format.format() {
+            format.check(k, StrandMode::of(canonical))?;
         }
         for file in format.files(&path) {
             files::check_output(&files, &file)?;

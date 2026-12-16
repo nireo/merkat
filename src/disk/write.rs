@@ -4,10 +4,11 @@
 //! the keys that their updates are sorted by (see [`Keys`]), and takes what it
 //! writes from those.
 
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
+use std::sync::OnceLock;
 
 use super::{BINS, DiskCounts, pass_group};
-use crate::convert::{KffFile, KmcWriter, Sections, first_bits};
+use crate::convert::{FastkWriter, KffFile, KmcWriter, Sections, first_bits};
 use crate::database::{Binning, DatabaseHeader, DatabaseWriter, SectionWriter, Summary};
 use crate::histogram::{Histogram, Tallies};
 use crate::routes::{Routes, WideRoutes};
@@ -56,7 +57,7 @@ impl DiskCounts {
             return by_words!(self.tsv(&mut writer));
         }
         let long = |records: &[u64], output: &mut Output<'_>| push_word_rows(records, self.k, output);
-        self.count_sorted(&mut writer, sorted::tsv_rows(self.k), long)
+        self.count_sorted(&mut writer, |_, _| Ok(()), sorted::tsv_rows(self.k), long)
     }
 
     /// Count every bin and write a database (see [`crate::database`]). Does not
@@ -85,8 +86,33 @@ impl DiskCounts {
             let records = records.chunks_exact(words + 1);
             kmc.encode(records.map(|record| (&record[..words], record[words])), output)
         };
-        let summary = self.count_sorted(&mut suffixes, short, long)?;
+        let summary = self.count_sorted(&mut suffixes, |_, _| Ok(()), short, long)?;
         kmc.finish(&mut prefixes, &mut suffixes)?;
+        Ok(summary)
+    }
+
+    /// Count every bin and write a FastK table of one part, to its stub
+    /// (`.ktab`; see [`crate::fastk_paths`]) and its part, whose header is
+    /// written last, by seeking back to it. K-mers are sorted as
+    /// [`DiskCounts::sorted`] sorts them. FastK tables hold canonical k-mers
+    /// of 5 bases or more, and counts of up to 32767; larger ones are written
+    /// as that. Does not flush; failures may leave partial output.
+    pub fn write_fastk(self, mut stub: impl Write, mut part: impl Write + Seek) -> io::Result<Summary> {
+        crate::Format::Fastk.check(self.k, self.strand)?;
+        let words = self.k.div_ceil(32);
+        // Made once the k-mers are counted, for an index of their number.
+        let fastk = OnceLock::new();
+        let start = |summary: &Summary, part: &mut dyn Write| {
+            let made = FastkWriter::new(self.k, self.strand, summary.entries, self.filter, part)?;
+            let _ = fastk.set(made);
+            Ok(())
+        };
+        let made = || fastk.get().expect("the writer is made before k-mers are written");
+        let short = |entries: Sorted<'_>, output: &mut Output<'_>| made().encode_packed(entries, output);
+        let long = |records: &[u64], output: &mut Output<'_>| made().encode_words(records, words + 1, output);
+        let summary = self.count_sorted(&mut part, start, short, long)?;
+        let fastk = fastk.into_inner().expect("the writer is made before k-mers are written");
+        fastk.finish(&mut stub, &mut part)?;
         Ok(summary)
     }
 
@@ -205,25 +231,30 @@ impl DiskCounts {
         Ok(summary)
     }
 
-    /// Count every bin into a sorter, then write its buckets, each as `short`
-    /// makes of its entries, or `long` for k above 32 of its records: the
-    /// words of a k-mer and its count.
+    /// Count every bin into a sorter, then give `start` the summary of the
+    /// k-mers, and write its buckets, each as `short` makes of its entries,
+    /// or `long` for k above 32 of its records: the words of a k-mer and its
+    /// count.
     ///
     /// The sorter's records wait in memory if there is plenty, and otherwise
     /// in a second temporary file, 8 bytes or more per distinct k-mer; sorting
-    /// them takes about half the memory limit.
+    /// them takes about half the memory limit. Every k-mer of the input may be
+    /// a distinct one, which may be many times as many as there are: where the
+    /// input was held in memory, so are up to a quarter of the memory limit of
+    /// records, and only what does not fit goes to the file.
     fn count_sorted(
         &self,
         writer: &mut dyn Write,
+        start: impl FnOnce(&Summary, &mut dyn Write) -> io::Result<()>,
         short: impl Fn(Sorted<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
         long: impl Fn(&[u64], &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<Summary> {
         let (memory, threads, directory) = (self.memory, self.threads, &self.spill.directory);
-        // Every k-mer of the input may be a distinct one.
         let kmers = self.kmers();
-        let reserved = |in_memory| if in_memory { memory / 2 } else { memory / 8 };
+        let hold = if self.temporary_bytes() == 0 { memory / 4 } else { 0 };
+        let reserved = |in_memory| if in_memory { memory / 2 } else { memory / 8 + hold };
         if self.k <= 32 {
-            let sorter = Sorter::within(key_bits(self.k), kmers, memory, threads, directory)?;
+            let sorter = Sorter::within(key_bits(self.k), kmers, memory, threads, directory)?.holding(hold);
             let summary = self.visit::<Mixed, 3, _>(
                 writer,
                 reserved(sorter.is_in_memory()),
@@ -233,14 +264,17 @@ impl DiskCounts {
                 },
                 |mut batch, _| sorter.flush(&mut batch),
             )?;
+            start(&summary, writer)?;
             sorter.write(threads, writer, short)?;
             return Ok(summary);
         }
         let words = self.k.div_ceil(32);
         let width = words + 1;
-        let sorter = LongSorter::within(width, first_bits(self.k), kmers, memory, threads, directory)?;
+        let sorter =
+            LongSorter::within(width, first_bits(self.k), kmers, memory, threads, directory)?.holding(hold);
         let reserved = reserved(sorter.is_in_memory());
         let summary = by_words!(self.count_into(&sorter, writer, reserved))?;
+        start(&summary, writer)?;
         sorter.write(threads, writer, |_, records, output| long(records, output))?;
         Ok(summary)
     }

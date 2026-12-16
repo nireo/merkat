@@ -1,7 +1,7 @@
 //! Writing the output file.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 
@@ -201,6 +201,14 @@ impl Write for OutputFile {
     }
 }
 
+impl Seek for OutputFile {
+    /// Write everything that was given, and then go where `position` says.
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.flush()?;
+        self.file.seek(position)
+    }
+}
+
 impl Drop for OutputFile {
     fn drop(&mut self) {
         if let Some(background) = self.background.take() {
@@ -213,7 +221,7 @@ impl Drop for OutputFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read;
 
     fn temporary(name: &str) -> File {
         let path = std::env::temp_dir().join(format!("merkat-{name}-{}", std::process::id()));

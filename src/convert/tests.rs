@@ -55,7 +55,7 @@ fn contents(path: &Path) -> Table {
 }
 
 /// Write what `path` holds as `to`, at `output` (for KMC, what the names of
-/// its files start with).
+/// its files start with; for FastK, its stub).
 fn convert(path: &Path, to: Format, output: &Path, with: impl Fn(Convert) -> Convert) -> Summary {
     let convert = with(Convert::open(path).unwrap());
     match to {
@@ -66,11 +66,16 @@ fn convert(path: &Path, to: Format, output: &Path, with: impl Fn(Convert) -> Con
             let files = (fs::File::create(prefixes).unwrap(), fs::File::create(suffixes).unwrap());
             convert.write_kmc(files.0, files.1)
         }
+        Format::Fastk => {
+            let (stub, part) = fastk_paths(output, 1);
+            convert.write_fastk(fs::File::create(stub).unwrap(), fs::File::create(part).unwrap())
+        }
     }
     .unwrap()
 }
 
-/// The contents of a KMC database or KFF file, by way of a merkat database.
+/// The contents of a KMC database, KFF file or FastK table, by way of a merkat
+/// database.
 fn contents_of(path: &Path, temp: &TempDir) -> Table {
     let database = temp.join("contents.merkat");
     convert(path, Format::Merkat, &database, |convert| convert);
@@ -213,6 +218,13 @@ fn conversions_keep_every_kmer() {
         let summary = convert(&last, Format::Merkat, &back, with);
         assert_eq!(summary.histogram, histogram(&expected), "k={k}");
         assert_eq!(contents(&back), expected, "k={k}");
+        // And through a FastK table, which holds canonical k-mers.
+        if strand == StrandMode::Canonical && k >= fastk::MIN_K {
+            let table = temp.join("c.ktab");
+            let summary = convert(&source, Format::Fastk, &table, with);
+            assert_eq!(summary.histogram, histogram(&expected), "k={k}");
+            assert_eq!(contents_of(&table, &temp), expected, "k={k} FastK");
+        }
     }
 }
 
@@ -646,3 +658,185 @@ fn formats_are_known_by_contents_and_names() {
     assert_eq!(Format::of(&other).unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(Format::of(temp.join("none")).unwrap_err().kind(), io::ErrorKind::NotFound);
 }
+
+/// Bases of a k-mer, as FastK packs them: two bits each, the first highest,
+/// with zeros after the last.
+fn fastk_bases(kmer: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; kmer.len().div_ceil(4)];
+    for (index, &base) in kmer.iter().enumerate() {
+        bytes[index / 4] |= crate::DNA_BASES[usize::from(base)] << (6 - 2 * (index % 4));
+    }
+    bytes
+}
+
+/// A FastK table of the k-mers of each part, which together are in order,
+/// with an index of `prefix` bytes; what is not given is as FastK has it.
+fn fastk_files(path: &Path, k: usize, prefix: usize, parts: &[&[(Vec<u8>, u64)]], least: i32) {
+    let mut ends = vec![0_u64; 1 << (8 * prefix)];
+    for (number, kmers) in parts.iter().enumerate() {
+        let mut bytes = (k as i32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(kmers.len() as u64).to_le_bytes());
+        for (kmer, count) in kmers.iter() {
+            let bases = fastk_bases(kmer);
+            let code = bases[..prefix].iter().fold(0, |code, &byte| code << 8 | usize::from(byte));
+            ends[code] += 1;
+            bytes.extend_from_slice(&bases[prefix..]);
+            bytes.extend_from_slice(&(*count as u16).to_le_bytes());
+        }
+        fs::write(fastk_paths(path, number + 1).1, bytes).unwrap();
+    }
+    let mut stub = Vec::new();
+    for word in [k as i32, parts.len() as i32, least, prefix as i32] {
+        stub.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut end = 0;
+    for count in ends {
+        end += count;
+        stub.extend_from_slice(&end.to_le_bytes());
+    }
+    fs::write(fastk_paths(path, 1).0, stub).unwrap();
+}
+
+#[test]
+fn fastk_tables_are_written_as_fastk_writes_them() {
+    let temp = TempDir::new();
+    let reads = reads(9);
+    for k in [5, 8, 12, 31, 32, 33, 40, 64, 65, 97] {
+        let expected = model(&reads, k, StrandMode::Canonical);
+        let source = temp.join("source.merkat");
+        database(&source, &reads, k, StrandMode::Canonical, None);
+        let table = temp.join("written");
+        for (threads, memory) in [(1, 1 << 30), (4, 1 << 16)] {
+            let with = |convert: Convert| {
+                let filter = CountFilter::at_least(2);
+                convert.threads(threads).memory(memory).directory(std::env::temp_dir()).filter(filter)
+            };
+            convert(&source, Format::Fastk, &table, with);
+            let (stub, part) = fastk_paths(&table, 1);
+            let (stub, part) = (fs::read(stub).unwrap(), fs::read(part).unwrap());
+            let word = |at: usize| i32::from_le_bytes(stub[at..at + 4].try_into().unwrap());
+            // An index of whole bases, and of more only for more k-mers.
+            let prefix = word(12) as usize;
+            assert_eq!([word(0), word(4), word(8)], [k as i32, 1, 2], "k={k}");
+            assert_eq!(prefix, 1, "k={k}");
+            // What FastK would write of the k-mers of a count of 2 or more.
+            let kept: Vec<(Vec<u8>, u64)> =
+                expected.iter().filter(|&(_, &count)| count >= 2).map(|(kmer, &count)| (kmer.clone(), count)).collect();
+            let model = temp.join("model");
+            fastk_files(&model, k, prefix, &[&kept], 2);
+            let (model_stub, model_part) = fastk_paths(&model, 1);
+            assert!(fs::read(model_stub).unwrap() == stub, "k={k}");
+            assert!(fs::read(model_part).unwrap() == part, "k={k}");
+            assert_eq!(contents_of(&table, &temp), kept.into_iter().collect(), "k={k}");
+        }
+    }
+}
+
+#[test]
+fn fastk_tables_of_several_parts_are_read() {
+    let temp = TempDir::new();
+    let sequence = random_sequence(20_000, 6);
+    for (k, prefix) in [(7, 1), (21, 2), (31, 3), (45, 2)] {
+        let expected = model(std::slice::from_ref(&sequence), k, StrandMode::Canonical);
+        let kmers: Vec<(Vec<u8>, u64)> = expected.clone().into_iter().collect();
+        // Parts that end where a prefix does, one of them empty, as FastK
+        // has them.
+        let prefix_of = |kmer: &[u8]| fastk_bases(kmer)[..prefix].to_vec();
+        let mut cuts = vec![0];
+        for at in [kmers.len() / 3, kmers.len() / 3, 2 * kmers.len() / 3] {
+            let mut at = at.max(*cuts.last().unwrap());
+            while at > 0 && at < kmers.len() && prefix_of(&kmers[at].0) == prefix_of(&kmers[at - 1].0) {
+                at += 1;
+            }
+            cuts.push(at);
+        }
+        cuts.push(kmers.len());
+        let parts: Vec<&[(Vec<u8>, u64)]> = cuts.windows(2).map(|pair| &kmers[pair[0]..pair[1]]).collect();
+        let path = temp.join("parts.ktab");
+        fastk_files(&path, k, prefix, &parts, 1);
+        let opened = Convert::open(temp.join("parts")).unwrap();
+        assert_eq!((opened.format(), opened.k(), opened.strand()), (Format::Fastk, k, StrandMode::Canonical));
+        assert_eq!(opened.kmers(), Some(kmers.len() as u64));
+        assert_eq!(contents_of(&path, &temp), expected, "k={k}");
+    }
+}
+
+#[test]
+fn fastk_counts_stop_at_32767() {
+    let temp = TempDir::new();
+    let (path, k) = (temp.join("large.kff"), 25);
+    let sequence = random_sequence(k + 3, 13);
+    let counts = [1 << 40, 32_768, 32_767, 7];
+    let mut file = Kff::new([0, 1, 2, 3], true, true);
+    file.values(&[("k", k as u64), ("max", 4), ("data_size", 8)]);
+    file.raw(1, 8, &[(&sequence, &counts)], k);
+    file.write(&path);
+    let mut expected = Table::new();
+    for (kmer, count) in sequence.windows(k).zip(counts) {
+        *expected.entry(canonical(kmer, StrandMode::Canonical)).or_default() += count.min(32_767);
+    }
+    let table = temp.join("large");
+    let summary = convert(&path, Format::Fastk, &table, |convert| convert);
+    assert_eq!(summary.histogram.max_count(), 1 << 40);
+    assert_eq!(contents_of(&table, &temp), expected);
+}
+
+#[test]
+fn fastk_tables_hold_canonical_kmers_of_5_bases_or_more() {
+    let temp = TempDir::new();
+    for (k, strand) in [(4, StrandMode::Canonical), (21, StrandMode::Forward)] {
+        let source = temp.join("source.merkat");
+        database(&source, &[random_sequence(100, 2)], k, strand, None);
+        let error = Convert::open(&source).unwrap().write_fastk(io::sink(), io::Cursor::new(Vec::new()));
+        assert_eq!(error.unwrap_err().kind(), io::ErrorKind::InvalidInput, "k={k}");
+    }
+}
+
+#[test]
+fn damaged_fastk_tables_are_refused() {
+    let temp = TempDir::new();
+    let path = temp.join("db");
+    let model = model(&[random_sequence(500, 4)], 21, StrandMode::Canonical);
+    let kmers: Vec<(Vec<u8>, u64)> = model.into_iter().collect();
+    let (stub, part) = fastk_paths(&path, 1);
+    let error = |what: &str| {
+        let opened = Convert::open(&stub).and_then(|convert| {
+            convert.write_merkat(io::sink())?;
+            Ok(())
+        });
+        let error = opened.expect_err(what);
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
+    };
+    fastk_files(&path, 21, 1, &[&kmers], 1);
+    let records = fs::read(&part).unwrap();
+    fs::write(&part, &records[..records.len() - 1]).unwrap();
+    error("a short part");
+    let mut zero = records.clone();
+    let end = zero.len();
+    zero[end - 2..].fill(0);
+    fs::write(&part, zero).unwrap();
+    error("a count of 0");
+    let mut padded = records.clone();
+    // The last byte of the first k-mer, of one base and six bits of zeros.
+    padded[PART_TEST + 4] |= 1;
+    fs::write(&part, padded).unwrap();
+    error("bits after the last base");
+    fs::write(&part, &records).unwrap();
+    let index = fs::read(&stub).unwrap();
+    let mut wrong = index.clone();
+    wrong[16 + 8 * 3] = 0xff;
+    fs::write(&stub, wrong).unwrap();
+    error("an index that does not ascend");
+    fs::write(&stub, &index[..index.len() - 1]).unwrap();
+    error("a short stub");
+    // Both strands, as Symmex has them.
+    let mut both = kmers.clone();
+    both.push((reverse_complement(&kmers[0].0), kmers[0].1));
+    both.sort();
+    both.dedup();
+    fastk_files(&path, 21, 1, &[&both], 1);
+    error("k-mers of both strands");
+}
+
+/// Bytes of the header of a part.
+const PART_TEST: usize = 12;

@@ -310,7 +310,7 @@ impl KmcWriter {
         filter: CountFilter,
         suffixes: &mut dyn Write,
     ) -> io::Result<Self> {
-        Format::Kmc.check_k(k)?;
+        Format::Kmc.check(k, strand)?;
         suffixes.write_all(b"KMCS")?;
         let prefix = prefix_bases(k, kmers);
         let counter = bytes_for(most.min(MOST_COUNT));

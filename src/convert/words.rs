@@ -84,6 +84,22 @@ pub(super) fn push_be(words: &[u64], bytes: usize, buffer: &mut Vec<u8>) {
     }
 }
 
+/// Shift the number of `words` right by `bits`, fewer than 64, and return
+/// whether the bits that go were all 0.
+#[inline]
+pub(super) fn shift_right(words: &mut [u64], bits: u32) -> bool {
+    if bits == 0 {
+        return true;
+    }
+    let last = words.len() - 1;
+    let gone = words[last] & (u64::MAX >> (64 - bits));
+    for index in (1..=last).rev() {
+        words[index] = words[index] >> bits | words[index - 1] << (64 - bits);
+    }
+    words[0] >>= bits;
+    gone == 0
+}
+
 /// Shift a base (0 to 3) into a k-mer, of which the first base goes; `mask`
 /// is [`first_mask`].
 #[inline(always)]

@@ -76,9 +76,10 @@ present <- merkat_matrix(c("a.merkat", "b.merkat"), presence = TRUE)
 counts <- merkat_matrix(Sys.glob("*.merkat"), kmers = FALSE)  # without row names, faster
 merkat_matrix(Sys.glob("*.merkat"), output = "matrix.tsv", min_count = 2)
 
-# KMC databases and KFF files: counted straight into, and converted between
-# them and merkat databases, as the extension or `to` says
+# KMC databases, KFF files and FastK tables: counted straight into, and
+# converted between them and merkat databases, as the extension or `to` says
 merkat_count_files_to_disk("reads.fastq.gz", output = "counts", k = 31, format = "kmc")
+merkat_convert("counts.kmc_pre", "counts.ktab")
 merkat_convert("counts.kmc_pre", "counts.kff", min_count = 2)
 merkat_convert("counts.kff", "counts.merkat")
 ```

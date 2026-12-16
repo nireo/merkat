@@ -127,6 +127,13 @@ impl LongSorter {
         self.storage.spill.is_none()
     }
 
+    /// Keep up to `bytes` of records in memory if they would otherwise all go
+    /// to a temporary file, and only what does not fit there.
+    pub(crate) fn holding(mut self, bytes: u64) -> Self {
+        self.storage.hold = bytes;
+        self
+    }
+
     #[inline(always)]
     fn bucket_of(&self, record: &[u64]) -> u32 {
         if self.bits == 0 {
@@ -208,13 +215,14 @@ impl LongSorter {
 
     /// Move a bucket's open block to memory or the file.
     fn move_on(&self, bucket: &mut Bucket) -> io::Result<()> {
+        let size = (bucket.open.capacity() * WORD) as u64;
         match &self.storage.spill {
-            Some(spill) => {
+            Some(spill) if !self.storage.keep(size) => {
                 let offset = spill.append(bytes(&bucket.open))?;
                 bucket.written.push((offset, bucket.open.len()));
                 bucket.open.clear();
             }
-            None => {
+            _ => {
                 let block = std::mem::take(&mut bucket.open);
                 bucket.held.push(block);
             }
@@ -408,6 +416,8 @@ mod tests {
                     LongSorter::in_memory(width, first_bits, 0),
                     on_disk(1 << 20),
                     on_disk(64 << 20),
+                    on_disk(1 << 20).holding(64 << 10),
+                    on_disk(1 << 20).holding(u64::MAX),
                 ];
                 for sorter in sorters {
                     let (words, buckets) = sorted_by(&sorter, &all, threads);
