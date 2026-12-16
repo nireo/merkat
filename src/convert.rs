@@ -15,6 +15,7 @@
 
 mod counted;
 mod fastk;
+mod hetmers;
 mod kff;
 mod kmc;
 #[cfg(test)]
@@ -22,6 +23,7 @@ mod tests;
 mod words;
 
 pub use fastk::fastk_paths;
+pub use hetmers::Hetmers;
 pub(crate) use fastk::FastkWriter;
 pub(crate) use kff::{KffFile, Sections};
 pub(crate) use kmc::KmcWriter;

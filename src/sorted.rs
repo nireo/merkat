@@ -251,17 +251,17 @@ impl Sorter {
     }
 
     fn new(key_bits: u32, storage: Storage) -> Self {
+        let bits = storage.buckets.max(1).next_power_of_two().trailing_zeros();
+        Self::with_bits(key_bits, bits.min(MAX_BUCKET_BITS), storage)
+    }
+
+    /// A sorter of keys of `key_bits` bits, of which about `bits` lead to a
+    /// bucket.
+    fn with_bits(key_bits: u32, bits: u32, storage: Storage) -> Self {
         // The bits that choose a bucket are what a record has for its count
         // beyond the unused bits of a key: enough of them, but not the
         // whole key.
-        let fewest = (COUNT_BITS + key_bits).saturating_sub(64);
-        let bits = storage
-            .buckets
-            .max(1)
-            .next_power_of_two()
-            .trailing_zeros()
-            .clamp(fewest, MAX_BUCKET_BITS.max(fewest))
-            .min(key_bits - 1);
+        let bits = bits.max(fewest_bits(key_bits)).min(key_bits - 1);
         let low_bits = key_bits - bits;
         Self {
             low_bits,
@@ -281,6 +281,17 @@ impl Sorter {
 
     pub(crate) fn buckets(&self) -> usize {
         self.buckets.len()
+    }
+
+    /// Keep the keys whose top `bits` bits are the same in one bucket, if
+    /// records leave room for their counts. Before any record is pushed.
+    pub(crate) fn grouping(self, bits: u32) -> Self {
+        let have = self.buckets.len().trailing_zeros();
+        let key_bits = self.low_bits + have;
+        match have > bits.max(fewest_bits(key_bits)) {
+            true => Self::with_bits(key_bits, bits, self.storage),
+            false => self,
+        }
     }
 
     pub(crate) fn is_in_memory(&self) -> bool {
@@ -505,6 +516,12 @@ impl Sorter {
             })
         })
     }
+}
+
+/// The fewest bits of keys of `key_bits` bits that choose a bucket: as many as
+/// a record needs for its count beyond the unused bits of a key.
+fn fewest_bits(key_bits: u32) -> u32 {
+    (COUNT_BITS + key_bits).saturating_sub(64)
 }
 
 const RADIX_DIGIT: u32 = 11;

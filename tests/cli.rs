@@ -391,6 +391,79 @@ fn fastk_tables_are_written_and_read() {
     }
 }
 
+/// Smudgeplot's `hetmers` the slow way: of the k-mers of `counts` seen at
+/// least `least` times, and their reverse complements, the pairs a base apart
+/// of counts that add up to 1000 or less, by the sum and the smaller count, if
+/// neither k-mer is in another pair.
+fn hetmers(counts: &Table, least: u64) -> String {
+    let mut both = BTreeMap::new();
+    for (kmer, &count) in counts.iter().filter(|&(_, &count)| count >= least) {
+        both.insert(kmer.as_bytes().to_vec(), count);
+        both.insert(reverse_complement(kmer.as_bytes()), count);
+    }
+    let (mut pairs, mut found) = (BTreeMap::new(), Vec::new());
+    for (x, &x_count) in &both {
+        for at in 0..x.len() {
+            for base in *b"ACGT" {
+                let mut y = x.clone();
+                y[at] = base;
+                match both.get(&y) {
+                    Some(&y_count) if y != *x && x_count + y_count <= 1000 => {
+                        *pairs.entry(x.clone()).or_insert(0) += 1;
+                        if *x < y {
+                            found.push((x.clone(), y, x_count, y_count));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut plot = BTreeMap::new();
+    for (x, y, x_count, y_count) in found {
+        if pairs[&x] == 1 && pairs[&y] == 1 {
+            *plot.entry((x_count + y_count, x_count.min(y_count))).or_insert(0) += 1;
+        }
+    }
+    let rows = plot.into_iter().filter(|&((_, less), _)| less < 500);
+    rows.map(|((sum, less), pairs)| format!("{less}\t{}\t{pairs}\n", sum - less)).collect()
+}
+
+#[test]
+fn hetmers_count_the_pairs_that_smudgeplot_does() {
+    let temp = TempDir::new();
+    let input = temp.file("reads.fa", &reads(300, 170));
+    let (database, stub, smu) = (temp.path("c.merkat"), temp.path("c.ktab"), temp.path("c.smu"));
+    for k in ["21", "40"] {
+        ok(&["count", "-k", k, "--format", "binary", "-o", &database, &input], b"");
+        ok(&["convert", &database, "-o", &stub], b"");
+        let counts = table(&ok(&["dump", &database], b""));
+        for least in ["1", "2"] {
+            // K-mers of errors are a base from those of the genome.
+            let expected = hetmers(&counts, least.parse().unwrap());
+            assert!(least != "1" || expected.lines().count() > 10, "k={k}");
+            let written = ok(&["hetmers", &database, "-L", least], b"");
+            assert_eq!(String::from_utf8(written).unwrap(), expected, "k={k} -L {least}");
+            ok(&["hetmers", &stub, "-L", least, "-m", "64M", "-t", "3", "-o", &smu], b"");
+            assert_eq!(fs::read_to_string(&smu).unwrap(), expected, "k={k} -L {least}");
+        }
+    }
+    let forward = temp.path("f.merkat");
+    ok(&["count", "-k", "21", "--forward", "--format", "binary", "-o", &forward, &input], b"");
+    let long = temp.path("long.merkat");
+    ok(&["count", "-k", "65", "--format", "binary", "-o", &long, &input], b"");
+    for (args, message) in [
+        (&["hetmers", &forward, "-L", "2"][..], "canonical"),
+        (&["hetmers", &long, "-L", "2"], "64 bases"),
+        (&["hetmers", &database], "--min-count"),
+        (&["hetmers", "-", "-L", "2"], "not '-'"),
+        (&["hetmers", &database, "-L", "2", "-o", &database], "must not be an input"),
+    ] {
+        let stderr = fails(args, b"");
+        assert!(stderr.contains(message), "{args:?}: {stderr}");
+    }
+}
+
 #[test]
 fn dumps_and_histograms_leave_out_what_they_are_told_to() {
     let temp = TempDir::new();

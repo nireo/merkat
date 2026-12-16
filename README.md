@@ -52,6 +52,10 @@ merkat matrix *.merkat -o matrix.tsv
 # and MerquryFK
 merkat convert counts.kmc_pre -o counts.merkat
 merkat count -k 31 reads.fastq.gz --format fastk -o counts.ktab
+
+# Smudgeplot's pairs of k-mers a base apart, from any of those, as its own
+# hetmers writes them
+merkat hetmers counts.ktab -L 12 -o counts.smu
 ```
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.

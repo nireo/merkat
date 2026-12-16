@@ -51,6 +51,9 @@ enum Command {
     /// Convert between merkat databases, KMC databases, KFF files and FastK
     /// tables
     Convert(ConvertArgs),
+    /// Count the pairs of k-mers that differ at one base into the .smu file
+    /// that Smudgeplot plots, as its 'hetmers' does
+    Hetmers(HetmersArgs),
     /// Make a count matrix of databases, one for each sample: a row for every
     /// k-mer that enough of them have, with its count in each. They are read
     /// through once and not loaded
@@ -403,6 +406,30 @@ struct ConvertArgs {
     resources: ResourceArgs,
 }
 
+#[derive(Args)]
+#[command(after_help = "Pairs of canonical k-mers that are the same but at one base, of counts that
+add up to 1000 or less, are counted if neither k-mer is in another pair: by
+both counts, a row of the smaller, the larger, and how many pairs have them.
+A pair counts twice, once for each strand, as Smudgeplot's own does.
+
+Examples:
+  merkat count -k 31 reads.fastq.gz --format fastk -o counts.ktab
+  merkat hetmers counts.ktab -L 12 -o counts.smu
+  smudgeplot all counts.smu -o counts")]
+struct HetmersArgs {
+    /// A merkat database, KMC database, KFF file or FastK table, of canonical
+    /// k-mers of up to 64 bases
+    input: PathBuf,
+    /// Leave out k-mers seen fewer times than this, as errors: Smudgeplot's -L
+    #[arg(short = 'L', long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    min_count: u64,
+    /// Output file ('-' means stdout)
+    #[arg(short, long, default_value = "-")]
+    output: PathBuf,
+    #[command(flatten)]
+    resources: ResourceArgs,
+}
+
 /// How reads are looked up in a database.
 #[derive(Args)]
 struct LookupArgs {
@@ -598,6 +625,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Info(args) => info(args),
         Command::Ops(args) => ops(args),
         Command::Convert(args) => convert(args),
+        Command::Hetmers(args) => hetmers(args),
         Command::Matrix(args) => matrix(args),
         Command::Profile(args) => profile(args),
         Command::Filter(args) => filter_reads(args),
@@ -1124,6 +1152,23 @@ fn convert(args: ConvertArgs) -> io::Result<()> {
     files::write_converted(&convert, to, &args.output, LazyOutput::new)
         .map(drop)
         .map_err(about(&args.input))
+}
+
+fn hetmers(args: HetmersArgs) -> io::Result<()> {
+    if is_stdio(&args.input) {
+        return Err(io::Error::other("pairs are found in a file, not '-'"));
+    }
+    let convert = Convert::open(&args.input).map_err(about(&args.input))?;
+    let inputs = OutputFormat::from(convert.format()).files(&args.input);
+    check_outputs(&inputs, &[args.output.as_path()])?;
+    let convert = args
+        .resources
+        .convert(convert)
+        .filter(CountFilter::at_least(args.min_count));
+    let hetmers = convert.hetmers().map_err(about(&args.input))?;
+    let mut output = LazyOutput::new(&args.output)?;
+    hetmers.write_smu(&mut output)?;
+    output.flush()
 }
 
 fn write_histogram(

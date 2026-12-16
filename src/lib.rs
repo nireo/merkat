@@ -40,7 +40,7 @@ mod table_wide;
 #[cfg(test)]
 mod testing;
 
-pub use convert::{Convert, Format, fastk_paths, kmc_paths};
+pub use convert::{Convert, Format, Hetmers, fastk_paths, kmc_paths};
 pub use database::Summary;
 #[doc(hidden)]
 pub use disk::bypass_cache;

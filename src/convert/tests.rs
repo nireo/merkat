@@ -840,3 +840,135 @@ fn damaged_fastk_tables_are_refused() {
 
 /// Bytes of the header of a part.
 const PART_TEST: usize = 12;
+
+/// Smudgeplot's `hetmers` the slow way: of the k-mers of `table` counted at
+/// least `least` times, and of their reverse complements, the pairs that
+/// differ at one base, of counts that add up to 1000 or less, counted by the
+/// sum and the smaller count if neither k-mer is in another such pair.
+fn hetmers_model(table: &Table, least: u64) -> String {
+    let mut both = Table::new();
+    for (kmer, &count) in table.iter().filter(|&(_, &count)| count >= least) {
+        both.insert(kmer.clone(), count);
+        both.insert(reverse_complement(kmer), count);
+    }
+    let mut pairs: BTreeMap<&[u8], u64> = BTreeMap::new();
+    let mut found = Vec::new();
+    for (x, &x_count) in &both {
+        for at in 0..x.len() {
+            for base in *b"ACGT" {
+                let mut y = x.clone();
+                y[at] = base;
+                match both.get_key_value(&y) {
+                    Some((y, &y_count)) if y != x && x_count + y_count <= 1000 => {
+                        *pairs.entry(x).or_default() += 1;
+                        if x < y {
+                            found.push((x, y, x_count, y_count));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut plot: BTreeMap<(u64, u64), u64> = BTreeMap::new();
+    for (x, y, x_count, y_count) in found {
+        if pairs[x.as_slice()] <= 1 && pairs[y.as_slice()] <= 1 {
+            *plot.entry((x_count + y_count, x_count.min(y_count))).or_default() += 1;
+        }
+    }
+    let rows = plot.into_iter().filter(|&((_, less), _)| less < 500);
+    rows.map(|((sum, less), pairs)| format!("{less}\t{}\t{pairs}\n", sum - less)).collect()
+}
+
+/// Canonical k-mers of two haplotypes of a genome, of different counts, with
+/// repeats of different counts again, a k-mer that is its own reverse
+/// complement but at the middle base, or for even k, one that is, and
+/// k-mers a base from each.
+fn hetmer_table(k: usize, seed: u64) -> Table {
+    let mut state = seed;
+    let mut next = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state >> 33
+    };
+    let genome = random_sequence(1_500, seed);
+    let mut other = genome.clone();
+    for at in (11..other.len()).step_by(47) {
+        other[at] = if other[at] == b'A' { b'C' } else { b'A' };
+    }
+    let repeat = [&genome[200..400], &genome[200..400]].concat();
+    let mut sequences = vec![(genome, 20), (other, 23), (repeat, 300)];
+    let half = random_sequence(k / 2, seed ^ 7);
+    let middle: &[u8] = if k % 2 == 1 { b"C" } else { b"" };
+    let mirror = [half.as_slice(), middle, &reverse_complement(&half)].concat();
+    let mut near = mirror.clone();
+    near[0] = if near[0] == b'G' { b'T' } else { b'G' };
+    sequences.extend([(mirror, 15), (near, 17)]);
+    let mut table = Table::new();
+    for (sequence, count) in sequences {
+        for kmer in sequence.windows(k) {
+            let count = count + next() % 9 + if next() % 50 == 0 { 2_000 } else { 0 };
+            *table.entry(canonical(kmer, StrandMode::Canonical)).or_default() += count;
+        }
+    }
+    table
+}
+
+/// A KFF file of the k-mers of `table`, each in a block of its own; or,
+/// unless `unique`, each twice, of both strands, with its count split.
+fn kff_of(path: &Path, k: usize, table: &Table, unique: bool) {
+    let mut kmers = Vec::new();
+    for (kmer, &count) in table {
+        match unique || count < 2 {
+            true => kmers.push((kmer.clone(), count)),
+            false => kmers.extend([(kmer.clone(), count / 2), (reverse_complement(kmer), count - count / 2)]),
+        }
+    }
+    let mut file = Kff::new([0, 1, 2, 3], unique, true);
+    file.values(&[("k", k as u64), ("max", 1), ("data_size", 8)]);
+    let counts: Vec<[u64; 1]> = kmers.iter().map(|&(_, count)| [count]).collect();
+    let blocks: Vec<(&[u8], &[u64])> =
+        kmers.iter().zip(&counts).map(|((kmer, _), count)| (kmer.as_slice(), count.as_slice())).collect();
+    // Of one k-mer a block, a block holds no number of them.
+    file.raw(0, 8, &blocks, k);
+    file.write(path);
+}
+
+#[test]
+fn hetmers_are_the_pairs_that_smudgeplot_counts() {
+    let temp = TempDir::new();
+    let path = temp.join("table.kff");
+    for k in [5, 6, 7, 12, 16, 17, 21, 31, 32, 33, 40, 63, 64] {
+        let table = hetmer_table(k, k as u64);
+        for unique in [true, false] {
+            kff_of(&path, k, &table, unique);
+            for least in [1, 25] {
+                let expected = hetmers_model(&table, least);
+                for (threads, memory) in [(4, 1 << 30), (1, 1 << 16), (3, 1 << 16)] {
+                    let convert = Convert::open(&path).unwrap().threads(threads).memory(memory);
+                    let convert = convert.directory(temp.join("")).filter(CountFilter::at_least(least));
+                    let hetmers = convert.hetmers().unwrap();
+                    let mut smu = Vec::new();
+                    let rows = hetmers.write_smu(&mut smu).unwrap();
+                    let at = format!("k={k} unique={unique} least={least} threads={threads}");
+                    assert_eq!(String::from_utf8(smu).unwrap(), expected, "{at}");
+                    assert_eq!(rows as usize, expected.lines().count(), "{at}");
+                    assert!(hetmers.counted() > 0 || k < 12, "{at}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hetmers_are_of_canonical_kmers_of_up_to_64_bases() {
+    let temp = TempDir::new();
+    let path = temp.join("table.kff");
+    let table = hetmer_table(65, 1);
+    kff_of(&path, 65, &table, true);
+    let error = Convert::open(&path).unwrap().hetmers().err().unwrap();
+    assert!(error.to_string().contains("64 bases"), "{error}");
+    let source = temp.join("forward.merkat");
+    database(&source, &reads(3), 21, StrandMode::Forward, None);
+    let error = Convert::open(&source).unwrap().hetmers().err().unwrap();
+    assert!(error.to_string().contains("canonical"), "{error}");
+}
