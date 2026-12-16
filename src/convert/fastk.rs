@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::words::{self, words_of};
-use super::{About, Chunk, Convert, Source};
+use super::{About, Chunk, Convert, Run, Source};
 use crate::database::{Positioned, Summary};
 use crate::query::revcomp64;
 use crate::sink::Output;
@@ -119,6 +119,8 @@ impl Fastk {
             .iter()
             .map(|&entry| u64::from_le_bytes(entry))
             .collect();
+        // The index, of up to 128 MiB, is kept once.
+        drop(bytes);
         let (suffix, record) = (kbyte - prefix, kbyte - prefix + 2);
         let mut files = Vec::with_capacity(parts as usize);
         let mut starts = vec![0];
@@ -267,60 +269,13 @@ pub(super) fn write<P: Write + Seek>(
     let about = convert.source.about();
     let k = about.k;
     let fastk = FastkWriter::new(k, about.strand, about.kmers, convert.filter, part)?;
-    let summary = if k <= 32 {
-        let sorter = convert.sorter(2 * k as u32, about.kmers)?;
-        convert.sort_packed(
-            sorter,
-            |key| key,
-            part,
-            |kept, output| fastk.encode_packed(kept, output),
-        )?
-    } else {
-        let width = words_of(k) + 1;
-        let sorter = convert.long_sorter(width, words::first_bits(k), about.kmers)?;
-        let record = |words: &[u64], record: &mut [u64], _: &mut Vec<u8>| {
-            record.copy_from_slice(words);
-        };
-        convert.sort_long(sorter, record, part, |_, records, output| {
-            fastk.encode_words(records, width, output)
-        })?
-    };
+    let summary = convert.sort_kmers(
+        part,
+        |kept, output| fastk.encode(kept.map(|(key, count)| ([key], count)), output),
+        |kmers, output| fastk.encode(kmers, output),
+    )?;
     fastk.finish(stub, part)?;
     Ok(summary)
-}
-
-/// The prefix of the records that are being encoded, and how many of them
-/// there have been since it changed.
-struct Run<'a> {
-    counts: &'a [AtomicU64],
-    prefix: usize,
-    records: u64,
-}
-
-impl<'a> Run<'a> {
-    fn new(counts: &'a [AtomicU64]) -> Self {
-        Self {
-            counts,
-            prefix: 0,
-            records: 0,
-        }
-    }
-
-    #[inline(always)]
-    fn add(&mut self, prefix: u64) {
-        if prefix as usize != self.prefix {
-            self.end();
-            self.prefix = prefix as usize;
-        }
-        self.records += 1;
-    }
-
-    fn end(&mut self) {
-        if self.records > 0 {
-            self.counts[self.prefix].fetch_add(self.records, Ordering::Relaxed);
-            self.records = 0;
-        }
-    }
 }
 
 /// Writes a FastK table of one part, of k-mers that are given in order: the
@@ -362,81 +317,38 @@ impl FastkWriter {
         })
     }
 
-    /// Add the records of k-mers of up to 32 bases, as numbers, in order, and
+    /// Add the records of k-mers, as words (see `super::words`), in order, and
     /// after those added before.
-    pub(crate) fn encode_packed(
+    pub(crate) fn encode<W: AsRef<[u64]>>(
         &self,
-        mut kmers: impl Iterator<Item = (u64, u64)>,
+        mut kmers: impl Iterator<Item = (W, u64)>,
         output: &mut Output<'_>,
     ) -> io::Result<()> {
-        debug_assert!(self.k <= 32);
-        // A k-mer's bits as the first of a word; the prefix, the bytes of the
-        // index, are its highest.
-        let shift = 64 - 2 * self.k as u32;
-        let (cut, index) = (8 * self.prefix as u32, 64 - 8 * self.prefix as u32);
-        let (suffix, record) = (self.suffix, self.suffix + 2);
-        let mut run = Run::new(&self.counts);
-        loop {
-            let buffer = output.buffer();
-            // Each record is written as eight bytes and a count, which the
-            // next one writes over.
-            buffer.reserve(BATCH * record + 8);
-            let start = buffer.len();
-            // SAFETY: there is room for `BATCH` records and eight bytes more,
-            // and the bytes up to the new length have been written.
-            let written = unsafe {
-                let first = buffer.as_mut_ptr().add(start);
-                let mut at = first;
-                for (key, count) in kmers.by_ref().take(BATCH) {
-                    let bits = key << shift;
-                    run.add(bits >> index);
-                    at.cast::<u64>().write_unaligned((bits << cut).to_be());
-                    at.add(suffix)
-                        .cast::<u16>()
-                        .write_unaligned(clip(count).to_le());
-                    at = at.add(record);
-                }
-                let written = at.offset_from(first) as usize;
-                buffer.set_len(start + written);
-                written
-            };
-            output.added()?;
-            if written < BATCH * record {
-                break;
-            }
-        }
-        run.end();
-        Ok(())
-    }
-
-    /// Add the records of longer k-mers, as their words (see `super::words`)
-    /// and their counts, `width` words a record, in order, and after those
-    /// added before.
-    pub(crate) fn encode_words(
-        &self,
-        records: &[u64],
-        width: usize,
-        output: &mut Output<'_>,
-    ) -> io::Result<()> {
-        let n = width - 1;
-        debug_assert_eq!(n, words_of(self.k));
+        let words = words_of(self.k);
         // The bits that the first word does not hold, which the words are
-        // shifted by to have the first base highest.
-        let shift = 64 * n as u32 - 2 * self.k as u32;
+        // shifted by to have the first base highest; the prefix, the bytes of
+        // the index, are the highest of the first.
+        let shift = 64 * words as u32 - 2 * self.k as u32;
         let (cut, index) = (8 * self.prefix as u32, 64 - 8 * self.prefix as u32);
         let (prefix, suffix, record) = (self.prefix, self.suffix, self.suffix + 2);
         let mut run = Run::new(&self.counts);
-        for batch in records.chunks(BATCH * width) {
+        loop {
             let buffer = output.buffer();
-            buffer.reserve(BATCH * record + 8 * n);
+            // Each record is written as whole words and a count, which the
+            // next one writes over.
+            buffer.reserve(BATCH * record + 8 * words);
             let start = buffer.len();
             // SAFETY: there is room for `BATCH` records and the words of one
             // more, and the bytes up to the new length have been written.
-            unsafe {
+            let written = unsafe {
                 let first = buffer.as_mut_ptr().add(start);
                 let mut at = first;
-                for kmer in batch.chunks_exact(width) {
-                    // Bits of the next word, but none of the count.
+                for (kmer, count) in kmers.by_ref().take(BATCH) {
+                    // Of as many words as the type of `kmer` has, if it says.
+                    let kmer = kmer.as_ref();
+                    let n = kmer.len();
+                    debug_assert_eq!(n, words);
+                    // Bits of the next word, but none beyond the k-mer.
                     let word = |index: usize| match shift {
                         0 => kmer[index],
                         _ if index + 1 == n => kmer[index] << shift,
@@ -452,12 +364,17 @@ impl FastkWriter {
                     }
                     at.add(suffix)
                         .cast::<u16>()
-                        .write_unaligned(clip(kmer[n]).to_le());
+                        .write_unaligned(clip(count).to_le());
                     at = at.add(record);
                 }
-                buffer.set_len(start + at.offset_from(first) as usize);
-            }
+                let written = at.offset_from(first) as usize;
+                buffer.set_len(start + written);
+                written
+            };
             output.added()?;
+            if written < BATCH * record {
+                break;
+            }
         }
         run.end();
         Ok(())

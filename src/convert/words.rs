@@ -125,13 +125,7 @@ pub(super) fn reverse_complement(words: &[u64], k: usize, reverse: &mut [u64]) {
     for (to, &word) in reverse.iter_mut().zip(words.iter().rev()) {
         *to = revcomp64(word, 32);
     }
-    let shift = (64 * n - 2 * k) as u32;
-    if shift > 0 {
-        for index in (1..n).rev() {
-            reverse[index] = reverse[index] >> shift | reverse[index - 1] << (64 - shift);
-        }
-        reverse[0] >>= shift;
-    }
+    shift_right(&mut reverse[..n], (64 * n - 2 * k) as u32);
 }
 
 /// Make the k-mer of `k` bases that `words` are the lesser of itself and its

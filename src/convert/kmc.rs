@@ -27,7 +27,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::words::{self, words_of};
-use super::{About, Chunk, Convert, Format, Source, bytes_for, largest};
+use super::{About, Chunk, Convert, Format, Run, Source, bytes_for, largest};
 use crate::database::{Positioned, Summary};
 use crate::query::revcomp64;
 use crate::sink::Output;
@@ -261,22 +261,11 @@ pub(super) fn write(
     let about = convert.source.about();
     let k = about.k;
     let kmc = KmcWriter::new(k, about.strand, about.kmers, about.most, convert.filter, suffixes)?;
-    let summary = if k <= 32 {
-        let sorter = convert.sorter(2 * k as u32, about.kmers)?;
-        convert.sort_packed(sorter, |key| key, suffixes, |kept, output| {
-            kmc.encode(kept.map(|(key, count)| ([key], count)), output)
-        })?
-    } else {
-        let width = words_of(k) + 1;
-        let sorter = convert.long_sorter(width, words::first_bits(k), about.kmers)?;
-        let record = |words: &[u64], record: &mut [u64], _: &mut Vec<u8>| {
-            record.copy_from_slice(words);
-        };
-        convert.sort_long(sorter, record, suffixes, |_, records, output| {
-            let kmers = records.chunks_exact(width).map(|record| (&record[..width - 1], record[width - 1]));
-            kmc.encode(kmers, output)
-        })?
-    };
+    let summary = convert.sort_kmers(
+        suffixes,
+        |kept, output| kmc.encode(kept.map(|(key, count)| ([key], count)), output),
+        |kmers, output| kmc.encode(kmers, output),
+    )?;
     kmc.finish(prefixes, suffixes)?;
     Ok(summary)
 }
@@ -335,17 +324,10 @@ impl KmcWriter {
         output: &mut Output<'_>,
     ) -> io::Result<()> {
         let (suffix, bits) = (self.suffix, 2 * self.prefix as u32);
-        let (mut current, mut run) = (0, 0);
+        let mut run = Run::new(&self.counts);
         for (index, (words, count)) in kmers.enumerate() {
             let words = words.as_ref();
-            let prefix = words::bits_at(words, 8 * suffix, bits);
-            if prefix != current || index == 0 {
-                if run > 0 {
-                    self.counts[current as usize].fetch_add(run, Ordering::Relaxed);
-                }
-                (current, run) = (prefix, 0);
-            }
-            run += 1;
+            run.add(words::bits_at(words, 8 * suffix, bits));
             let buffer = output.buffer();
             words::push_be(words, suffix, buffer);
             buffer.extend_from_slice(&count.min(self.largest).to_le_bytes()[..self.counter]);
@@ -353,9 +335,7 @@ impl KmcWriter {
                 output.added()?;
             }
         }
-        if run > 0 {
-            self.counts[current as usize].fetch_add(run, Ordering::Relaxed);
-        }
+        run.end();
         output.added()
     }
 

@@ -944,9 +944,7 @@ extern "C" fn merkat_count_files_to(
         let (files, work) = (paths(files, number)?, Work::of(options)?);
         let (path, output) = (path(file, "path")?, Output::of(output)?);
         let format = output.format(&path)?;
-        if let Some(format) = format.format() {
-            format.check(k, StrandMode::of(canonical))?;
-        }
+        format.check(k, StrandMode::of(canonical))?;
         for file in format.files(&path) {
             files::check_output(&files, &file)?;
         }

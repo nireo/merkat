@@ -694,9 +694,9 @@ fn write_to<T>(
     Ok(written)
 }
 
-fn output_writer(output: &Path) -> io::Result<Box<dyn Write + Send>> {
+fn output_writer(output: &Path) -> io::Result<Box<dyn Destination>> {
     if is_stdio(output) {
-        return Ok(Box::new(BufWriter::with_capacity(BUFFER_SIZE, io::stdout())));
+        return Ok(Box::new(Stdout(BufWriter::with_capacity(BUFFER_SIZE, io::stdout()))));
     }
     let file = File::create(output).map_err(about(output))?;
     Ok(Box::new(OutputFile::new(file)))
@@ -891,13 +891,7 @@ impl LazyOutput {
 
     fn open(&mut self) -> io::Result<&mut Box<dyn Destination>> {
         if self.writer.is_none() {
-            self.writer = Some(match is_stdio(&self.path) {
-                true => Box::new(Stdout(BufWriter::with_capacity(BUFFER_SIZE, io::stdout()))),
-                false => {
-                    let file = File::create(&self.path).map_err(about(&self.path))?;
-                    Box::new(OutputFile::new(file))
-                }
-            });
+            self.writer = Some(output_writer(&self.path)?);
         }
         Ok(self.writer.as_mut().expect("it has just been opened"))
     }
@@ -1225,9 +1219,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
-    if let Some(format) = args.format.format() {
-        format.check(args.k, args.strand())?;
-    }
+    args.format.check(args.k, args.strand())?;
     let written = match &args.output {
         Some(output) => output_files(output, args.format)?,
         None => Vec::new(),

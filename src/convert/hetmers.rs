@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::words::{first_bits, words_of};
 use super::{Batch, Convert, LongBatch, each_chunk};
+use crate::histogram::Pool;
 use crate::query::revcomp64;
+use crate::routes::on_workers;
 use crate::sorted::poisoned;
 use crate::{CountFilter, StrandMode, refused};
 
@@ -136,12 +138,7 @@ impl Convert {
             Batch::default,
             |batch, chunk| {
                 for (&kmer, &count) in chunk.keys.iter().zip(&chunk.counts) {
-                    // K-mers that come twice are counted once they are one.
-                    let count = match unique {
-                        true if !filter.matches(count) => continue,
-                        true => count.min(CLIP),
-                        false => count,
-                    };
+                    let Some(count) = sorted_count(unique, filter, count) else { continue };
                     let reverse = revcomp64(kmer, k);
                     sorter.push(batch, [(kmer, count)])?;
                     if reverse != kmer {
@@ -154,7 +151,7 @@ impl Convert {
         for mut batch in batches {
             sorter.flush(&mut batch)?;
         }
-        let (edges, pool) = (Edges::new(), Pool::default());
+        let (edges, pool) = (Edges::new(), Pool::<Entries<u64>>::default());
         sorter.write(self.threads, &mut io::sink(), |entries, _| {
             pool.with(|kept| edges.add(kept.find(k, filter, entries)))
         })?;
@@ -175,11 +172,7 @@ impl Convert {
             LongBatch::default,
             |batch, chunk| {
                 for (key, &count) in chunk.keys.as_chunks::<2>().0.iter().zip(&chunk.counts) {
-                    let count = match unique {
-                        true if !filter.matches(count) => continue,
-                        true => count.min(CLIP),
-                        false => count,
-                    };
+                    let Some(count) = sorted_count(unique, filter, count) else { continue };
                     let kmer = u128::from(key[0]) << 64 | u128::from(key[1]);
                     let reverse = kmer.reverse_complement(k);
                     sorter.push(batch, &[key[0], key[1], count])?;
@@ -193,7 +186,7 @@ impl Convert {
         for mut batch in batches {
             sorter.flush(&mut batch)?;
         }
-        let (edges, pool) = (Edges::new(), Pool::default());
+        let (edges, pool) = (Edges::new(), Pool::<Entries<u128>>::default());
         sorter.write(self.threads, &mut io::sink(), |_, records, _| {
             let records = records.as_chunks::<3>().0.iter();
             let entries = records.map(|r| (u128::from(r[0]) << 64 | u128::from(r[1]), r[2]));
@@ -204,6 +197,7 @@ impl Convert {
 }
 
 /// The k-mers of a bucket that are kept, with their counts, up to [`CLIP`].
+#[derive(Default)]
 struct Entries<K> {
     keys: Vec<K>,
     counts: Vec<u16>,
@@ -212,12 +206,7 @@ struct Entries<K> {
 impl<K: Kmer> Entries<K> {
     /// The edges of the pairs of `entries`, k-mers of both strands of one
     /// bucket, sorted, of those whose counts match `filter`.
-    fn find(
-        &mut self,
-        k: usize,
-        filter: CountFilter,
-        entries: impl Iterator<Item = (K, u64)>,
-    ) -> Found<K> {
+    fn find(&mut self, k: usize, filter: CountFilter, entries: impl Iterator<Item = (K, u64)>) -> Found<K> {
         self.keys.clear();
         self.counts.clear();
         let mut entries = entries.peekable();
@@ -237,31 +226,20 @@ impl<K: Kmer> Entries<K> {
     }
 }
 
-/// Buffers of entries, for each thread to use one at a time.
-struct Pool<K>(Mutex<Vec<Entries<K>>>);
-
-impl<K> Default for Pool<K> {
-    fn default() -> Self {
-        Self(Mutex::default())
-    }
-}
-
-impl<K: Kmer> Pool<K> {
-    fn with<T>(&self, work: impl FnOnce(&mut Entries<K>) -> io::Result<T>) -> io::Result<T> {
-        let entries = self.0.lock().map_err(poisoned)?.pop();
-        let mut entries = entries.unwrap_or_else(|| Entries {
-            keys: Vec::new(),
-            counts: Vec::new(),
-        });
-        let result = work(&mut entries);
-        self.0.lock().map_err(poisoned)?.push(entries);
-        result
+/// The count to sort a k-mer of `count` with, if it is kept: of a source in
+/// which no k-mer comes twice, if the filter keeps it, and no larger than any
+/// pair needs; otherwise any, to be made one first.
+#[inline(always)]
+fn sorted_count(unique: bool, filter: CountFilter, count: u64) -> Option<u64> {
+    match unique {
+        true => filter.matches(count).then(|| count.min(CLIP)),
+        false => Some(count),
     }
 }
 
 /// A k-mer of up to 32 bases, or of up to 64, of two bits a base, the first
 /// highest.
-trait Kmer: Copy + Ord + Send + Sync + 'static {
+trait Kmer: Copy + Default + Ord + Send + Sync + 'static {
     /// The bits from `shift` up.
     fn above(self, shift: u32) -> Self;
     /// The bits below `shift`.
@@ -281,12 +259,12 @@ const LOW_BITS: u64 = 0x5555_5555_5555_5555;
 impl Kmer for u64 {
     #[inline(always)]
     fn above(self, shift: u32) -> Self {
-        self.checked_shr(shift).unwrap_or(0)
+        self >> shift
     }
 
     #[inline(always)]
     fn below(self, shift: u32) -> Self {
-        self & !(u64::MAX.checked_shl(shift).unwrap_or(0))
+        self & !(u64::MAX << shift)
     }
 
     #[inline(always)]
@@ -315,12 +293,12 @@ impl Kmer for u64 {
 impl Kmer for u128 {
     #[inline(always)]
     fn above(self, shift: u32) -> Self {
-        self.checked_shr(shift).unwrap_or(0)
+        self >> shift
     }
 
     #[inline(always)]
     fn below(self, shift: u32) -> Self {
-        self & !(u128::MAX.checked_shl(shift).unwrap_or(0))
+        self & !(u128::MAX << shift)
     }
 
     #[inline(always)]
@@ -362,18 +340,10 @@ fn edge(sum: u64, less: u64, pairs: u32) -> u32 {
 type End<K> = (K, u64);
 
 /// The edges and their ends that one bucket found.
+#[derive(Default)]
 struct Found<K> {
     edges: Vec<u32>,
     ends: Vec<End<K>>,
-}
-
-impl<K> Default for Found<K> {
-    fn default() -> Self {
-        Self {
-            edges: Vec::new(),
-            ends: Vec::new(),
-        }
-    }
 }
 
 /// Finds the pairs of the sorted k-mers of both strands of one bucket.
@@ -548,11 +518,11 @@ impl<K: Kmer> Edges<K> {
             .collect();
         let parts: Vec<Mutex<Vec<Vec<End<K>>>>> = (0..PARTS).map(|_| Mutex::default()).collect();
         let next = AtomicUsize::new(0);
-        run(threads, || {
+        on_workers(threads, || {
             let mut own: Vec<Vec<End<K>>> = (0..PARTS).map(|_| Vec::new()).collect();
             while let Some(ends) = ends.get(next.fetch_add(1, Ordering::Relaxed)) {
                 for end in std::mem::take(&mut *ends.lock().map_err(poisoned)?) {
-                    own[(end.0.mixed() >> 54) as usize % PARTS].push(end);
+                    own[(end.0.mixed() >> (64 - PARTS.ilog2())) as usize].push(end);
                 }
             }
             for (part, own) in parts.iter().zip(own) {
@@ -567,7 +537,7 @@ impl<K: Kmer> Edges<K> {
         // or in both pairs of it.
         let shared: Vec<AtomicU64> = (0..edges.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
         let next = AtomicUsize::new(0);
-        run(threads, || {
+        on_workers(threads, || {
             let mut ends = Vec::new();
             while let Some(part) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
                 ends.clear();
@@ -608,12 +578,3 @@ impl<K: Kmer> Edges<K> {
     }
 }
 
-/// Run `work` on `threads` threads, and return the first error.
-fn run(threads: usize, work: impl Fn() -> io::Result<()> + Sync) -> io::Result<()> {
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.max(1)).map(|_| scope.spawn(&work)).collect();
-        workers
-            .into_iter()
-            .try_for_each(|worker| worker.join().map_err(poisoned)?)
-    })
-}

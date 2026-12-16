@@ -232,8 +232,5 @@ impl Database {
 /// What `work` returns on each of as many threads as there may be reads, or
 /// fewer if there is work for `most`.
 fn on_threads<T: Send>(most: usize, work: impl Fn() -> io::Result<T> + Sync) -> io::Result<Vec<T>> {
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..most.min(READERS)).map(|_| scope.spawn(&work)).collect();
-        workers.into_iter().map(crate::routes::joined).collect()
-    })
+    crate::routes::on_workers(most.min(READERS), work)
 }

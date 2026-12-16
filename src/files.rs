@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, Summary, fastk_paths,
+    Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, StrandMode, Summary, fastk_paths,
     kmc_paths, refused,
 };
 
@@ -113,6 +113,12 @@ impl OutputFormat {
         }
     }
 
+    /// Refuse k-mers of `k` bases, of that strand, if files of this format
+    /// cannot hold them (see [`Format::check`]); text holds any.
+    pub fn check(self, k: usize, strand: StrandMode) -> io::Result<()> {
+        self.format().map_or(Ok(()), |format| format.check(k, strand))
+    }
+
     /// Write the files of an output at `path`, each made by `create`, as
     /// `write` does: the second is for the suffixes of a KMC database, or the
     /// part of a FastK table.
@@ -187,9 +193,7 @@ pub fn open_conversion(
     if to == convert.format().into() {
         return Err(refused("the input is of that format already"));
     }
-    if let Some(format) = to.format() {
-        format.check(convert.k(), convert.strand()).map_err(about(input))?;
-    }
+    to.check(convert.k(), convert.strand()).map_err(about(input))?;
     Ok((convert, to))
 }
 

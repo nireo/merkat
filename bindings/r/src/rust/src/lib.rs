@@ -345,9 +345,7 @@ fn rust_merkat_count_files_to_disk(
             _ => "databases are not sorted; use merkat_database_write_tsv(..., sorted = TRUE)",
         }));
     }
-    if let Some(format) = format.format() {
-        format.check(k, StrandMode::of(canonical)).map_err(r_err)?;
-    }
+    format.check(k, StrandMode::of(canonical)).map_err(r_err)?;
     let ordered = memory.is_null();
     let paths = parse_paths(paths)?;
     let output = parse_path(output, "output")?;

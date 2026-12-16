@@ -102,6 +102,9 @@ impl Storage {
         if self.spill.is_none() {
             return true;
         }
+        if self.held.load(Ordering::Relaxed) + bytes > self.hold {
+            return false;
+        }
         let before = self.held.fetch_add(bytes, Ordering::Relaxed);
         if before + bytes <= self.hold {
             return true;

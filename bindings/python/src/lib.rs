@@ -1322,9 +1322,7 @@ fn count_files_to_disk(
             _ => "databases are not sorted; use Database.write_tsv(..., sorted=True)",
         });
     }
-    if let Some(format) = format.format() {
-        format.check(k, StrandMode::of(canonical)).map_err(map_io_error)?;
-    }
+    format.check(k, StrandMode::of(canonical)).map_err(map_io_error)?;
     let ordered = memory.is_none();
     let memory = memory_or_default(memory)?;
     let paths = extract_paths(paths)?;

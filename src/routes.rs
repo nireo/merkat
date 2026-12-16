@@ -54,6 +54,17 @@ pub(crate) fn on_threads<I: Send, T: Send>(
     })
 }
 
+/// What `work` returns on each of `workers` threads, at least one.
+pub(crate) fn on_workers<T: Send>(
+    workers: usize,
+    work: impl Fn() -> io::Result<T> + Sync,
+) -> io::Result<Vec<T>> {
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..workers.max(1)).map(|_| scope.spawn(&work)).collect();
+        workers.into_iter().map(joined).collect()
+    })
+}
+
 /// What `work` makes of each of `items`, each on a thread of its own but the
 /// first, which this thread does.
 pub(crate) fn on_each<I: Send, T: Send>(

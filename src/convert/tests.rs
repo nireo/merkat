@@ -3,7 +3,7 @@ use std::fs;
 
 use super::words::{self, LongKeys, words_of};
 use super::*;
-use crate::testing::{Table, TempDir, database_of, random_sequence, reverse_complement};
+use crate::testing::{Random, Table, TempDir, database_of, random_sequence, reverse_complement};
 use crate::histogram::Tally;
 use crate::Histogram;
 
@@ -885,11 +885,7 @@ fn hetmers_model(table: &Table, least: u64) -> String {
 /// complement but at the middle base, or for even k, one that is, and
 /// k-mers a base from each.
 fn hetmer_table(k: usize, seed: u64) -> Table {
-    let mut state = seed;
-    let mut next = move || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        state >> 33
-    };
+    let mut random = Random(seed | 1);
     let genome = random_sequence(1_500, seed);
     let mut other = genome.clone();
     for at in (11..other.len()).step_by(47) {
@@ -897,16 +893,19 @@ fn hetmer_table(k: usize, seed: u64) -> Table {
     }
     let repeat = [&genome[200..400], &genome[200..400]].concat();
     let mut sequences = vec![(genome, 20), (other, 23), (repeat, 300)];
-    let half = random_sequence(k / 2, seed ^ 7);
+    // K-mers that are their own reverse complements but for the middle base
+    // of odd k: one with a k-mer a base from it, which it pairs with too, and
+    // one without.
     let middle: &[u8] = if k % 2 == 1 { b"C" } else { b"" };
-    let mirror = [half.as_slice(), middle, &reverse_complement(&half)].concat();
+    let mirror = |half: Vec<u8>| [half.as_slice(), middle, &reverse_complement(&half)].concat();
+    let (mirror, lone) = (mirror(random_sequence(k / 2, seed ^ 7)), mirror(random_sequence(k / 2, !seed)));
     let mut near = mirror.clone();
     near[0] = if near[0] == b'G' { b'T' } else { b'G' };
-    sequences.extend([(mirror, 15), (near, 17)]);
+    sequences.extend([(mirror, 15), (near, 17), (lone, 19)]);
     let mut table = Table::new();
     for (sequence, count) in sequences {
         for kmer in sequence.windows(k) {
-            let count = count + next() % 9 + if next() % 50 == 0 { 2_000 } else { 0 };
+            let count = count + random.below(9) as u64 + if random.below(50) == 0 { 2_000 } else { 0 };
             *table.entry(canonical(kmer, StrandMode::Canonical)).or_default() += count;
         }
     }

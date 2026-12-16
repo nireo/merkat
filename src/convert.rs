@@ -32,7 +32,7 @@ pub(crate) use words::{LongKeys, first_bits};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::block::SLACK;
 use crate::database::{
@@ -354,6 +354,30 @@ impl Convert {
         Ok(Summary::of(tallies.finish(), self.filter))
     }
 
+    /// Sort the k-mers by themselves, and write each bucket, in order, as
+    /// `short` makes of those of k <= 32 that are kept (see [`Kept`]), or for
+    /// longer k, `long` of those whose counts match the filter. Returns the
+    /// summary of the k-mers.
+    fn sort_kmers(
+        &self,
+        writer: &mut dyn Write,
+        short: impl Fn(&mut Kept<'_, Sorted<'_>>, &mut Output<'_>) -> io::Result<()> + Sync,
+        long: impl Fn(Recorded<'_>, &mut Output<'_>) -> io::Result<()> + Sync,
+    ) -> io::Result<Summary> {
+        let about = self.source.about();
+        let k = about.k;
+        if k <= 32 {
+            let sorter = self.sorter(2 * k as u32, about.kmers)?;
+            return self.sort_packed(sorter, |key| key, writer, short);
+        }
+        let width = words_of(k) + 1;
+        let sorter = self.long_sorter(width, first_bits(k), about.kmers)?;
+        let record = |words: &[u64], record: &mut [u64], _: &mut Vec<u8>| record.copy_from_slice(words);
+        self.sort_long(sorter, record, writer, |_, records, output| {
+            long(Recorded::new(records, width), output)
+        })
+    }
+
     /// A database of k <= 32: k-mers are sorted by value, and each bucket of the
     /// sorter is a bin.
     fn packed_database(
@@ -497,6 +521,61 @@ impl Chunk {
     fn clear(&mut self) {
         self.keys.clear();
         self.counts.clear();
+    }
+}
+
+/// The prefix of the records that are being encoded, and how many of them
+/// there have been since it changed, which are added to the count of
+/// records of that prefix when it does.
+pub(crate) struct Run<'a> {
+    counts: &'a [AtomicU64],
+    prefix: usize,
+    records: u64,
+}
+
+impl<'a> Run<'a> {
+    pub(crate) fn new(counts: &'a [AtomicU64]) -> Self {
+        Self {
+            counts,
+            prefix: 0,
+            records: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn add(&mut self, prefix: u64) {
+        if prefix as usize != self.prefix {
+            self.end();
+            self.prefix = prefix as usize;
+        }
+        self.records += 1;
+    }
+
+    pub(crate) fn end(&mut self) {
+        if self.records > 0 {
+            self.counts[self.prefix].fetch_add(self.records, Ordering::Relaxed);
+            self.records = 0;
+        }
+    }
+}
+
+/// The k-mers of records of `width` words, a k-mer's and then its count: the
+/// words of each, and its count.
+pub(crate) struct Recorded<'a>(std::slice::ChunksExact<'a, u64>);
+
+impl<'a> Recorded<'a> {
+    pub(crate) fn new(records: &'a [u64], width: usize) -> Self {
+        Self(records.chunks_exact(width))
+    }
+}
+
+impl<'a> Iterator for Recorded<'a> {
+    type Item = (&'a [u64], u64);
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&count, kmer) = self.0.next()?.split_last()?;
+        Some((kmer, count))
     }
 }
 
