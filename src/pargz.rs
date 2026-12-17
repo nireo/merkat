@@ -35,6 +35,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
@@ -139,6 +140,61 @@ struct State {
     spare_bytes: Vec<Vec<u8>>,
 }
 
+/// Event notification shared with counting workers that cooperatively steal
+/// `pargz` decoding jobs whenever their counting queue is empty.
+pub(crate) struct Wakeup {
+    generation: AtomicU64,
+    waiters: AtomicUsize,
+    mutex: Mutex<()>,
+    changed: Condvar,
+}
+
+impl Wakeup {
+    pub(crate) fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            mutex: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn notify_one(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = lock(&self.mutex);
+            self.changed.notify_one();
+        }
+    }
+
+    pub(crate) fn notify_all(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = lock(&self.mutex);
+            self.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn wait(&self, seen: u64) {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        if self.generation.load(Ordering::SeqCst) == seen {
+            let guard = lock(&self.mutex);
+            if self.generation.load(Ordering::SeqCst) == seen {
+                drop(
+                    self.changed
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner),
+                );
+            }
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 struct Shared {
     file: File,
     size: u64,
@@ -149,6 +205,7 @@ struct Shared {
     threads: usize,
     state: Mutex<State>,
     changed: Condvar,
+    wakeup: Option<Arc<Wakeup>>,
 }
 
 /// Read from `file` at `offset`, wherever others are reading from.
@@ -198,6 +255,53 @@ enum Job {
     Finish(Units, Window),
 }
 
+/// Reusable per-worker decoding buffers for cooperative [`Helper::step`] calls.
+pub(crate) struct DecodeScratch {
+    decoder: Option<GzDecoder<Source, u16>>,
+    plain_decoder: Option<GzDecoder<Source, u8>>,
+    search: Vec<u8>,
+    bytes: Box<[u8; 1 << 16]>,
+}
+
+impl DecodeScratch {
+    pub(crate) fn new() -> Self {
+        let mut bytes: Box<[u8; 1 << 16]> = Box::new([0; 1 << 16]);
+        for (value, byte) in bytes[..256].iter_mut().enumerate() {
+            *byte = value as u8;
+        }
+        Self {
+            decoder: None,
+            plain_decoder: None,
+            search: Vec::new(),
+            bytes,
+        }
+    }
+}
+
+/// Cooperative handle allowing counting workers to steal gzip decode/resolve
+/// jobs directly from an active [`ParallelDecoder`] when idle.
+#[derive(Clone)]
+pub(crate) struct Helper {
+    id: u64,
+    shared: Arc<Shared>,
+}
+
+impl Helper {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Execute at most one available decode/resolve job. Returns `true` if a
+    /// job was performed, `false` if none is currently ready.
+    pub(crate) fn step(&self, scratch: &mut DecodeScratch) -> bool {
+        let Some(job) = self.shared.try_next_job() else {
+            return false;
+        };
+        self.shared.run_job(job, scratch);
+        true
+    }
+}
+
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
@@ -209,9 +313,20 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn close(&self) {
-        self.lock().closed = true;
+    fn notify(&self) {
         self.changed.notify_all();
+        if let Some(wakeup) = &self.wakeup {
+            wakeup.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.spare_units.clear();
+        state.spare_bytes.clear();
+        drop(state);
+        self.notify();
     }
 
     /// The bit of the stream at which a chunk ends.
@@ -223,44 +338,46 @@ impl Shared {
         }
     }
 
-    /// One decoding thread.
-    fn work(self: &Arc<Self>) {
+    fn run_job(self: &Arc<Self>, job: Job, scratch: &mut DecodeScratch) {
         let source = || Source {
             shared: Arc::clone(self),
             offset: 0,
         };
-        let mut decoder = GzDecoder::<_, u16>::new(source());
-        let mut plain_decoder = GzDecoder::<_, u8>::new(source());
-        let mut search = Vec::new();
-        let mut bytes: Box<[u8; 1 << 16]> = Box::new([0; 1 << 16]);
-        for (value, byte) in bytes[..256].iter_mut().enumerate() {
-            *byte = value as u8;
-        }
-        while let Some(job) = self.next_job() {
-            self.read_ahead();
-            match job {
-                Job::Ahead(chunk) => {
-                    // An error will occur again when the chunk is the head.
-                    let start = self.find(chunk, &mut search).unwrap_or(None);
-                    let units = match start {
-                        Some(start) => self.decode_ahead(&mut decoder, chunk, start),
-                        // Never looked at, for lack of a start.
-                        None => Err(io::ErrorKind::NotFound.into()),
-                    };
-                    self.decoded(chunk, Decoded { start, units });
-                }
-                Job::Head(chunk, start, window) => {
-                    self.decode_head(&mut plain_decoder, chunk, start, window);
-                }
-                Job::Finish(units, window) => self.finish(units, window, &mut bytes),
+        self.read_ahead();
+        match job {
+            Job::Ahead(chunk) => {
+                // An error will occur again when the chunk is the head.
+                let start = self.find(chunk, &mut scratch.search).unwrap_or(None);
+                let decoder = scratch
+                    .decoder
+                    .get_or_insert_with(|| GzDecoder::<_, u16>::new(source()));
+                let units = match start {
+                    Some(start) => self.decode_ahead(decoder, chunk, start),
+                    // Never looked at, for lack of a start.
+                    None => Err(io::ErrorKind::NotFound.into()),
+                };
+                self.decoded(chunk, Decoded { start, units });
             }
+            Job::Head(chunk, start, window) => {
+                let plain_decoder = scratch
+                    .plain_decoder
+                    .get_or_insert_with(|| GzDecoder::<_, u8>::new(source()));
+                self.decode_head(plain_decoder, chunk, start, window);
+            }
+            Job::Finish(units, window) => self.finish(units, window, &mut scratch.bytes),
         }
     }
 
-    /// Choose what to do next, waiting until there is something. Returns
-    /// nothing when there is no more to do.
-    fn next_job(&self) -> Option<Job> {
-        let mut state = self.lock();
+    /// One decoding thread.
+    fn work(self: &Arc<Self>) {
+        let mut scratch = DecodeScratch::new();
+        while let Some(job) = self.next_job() {
+            self.run_job(job, &mut scratch);
+        }
+    }
+
+    /// Poll for the next ready job without blocking.
+    fn poll_job(&self, state: &mut State) -> Option<Job> {
         loop {
             if state.closed {
                 return None;
@@ -275,7 +392,7 @@ impl Shared {
                     if let Some(skipped) = state.decoded.remove(&head)
                         && let Ok(units) = skipped.units
                     {
-                        self.spare(&mut state, units.units);
+                        self.spare(state, units.units);
                     }
                     state.head += 1;
                     state.next = state.next.max(state.head);
@@ -291,14 +408,14 @@ impl Shared {
                                 return Some(Job::Finish(units, window));
                             }
                             Err(error) => {
-                                self.fail(&mut state, error);
+                                self.fail(state, error);
                                 return None;
                             }
                         }
                     }
                     state.misses += 1;
                     if let Ok(units) = decoded.units {
-                        self.spare(&mut state, units.units);
+                        self.spare(state, units.units);
                     }
                 }
                 // Not decoded, or not from where it starts. Output that has
@@ -312,13 +429,32 @@ impl Shared {
             if state.next.is_multiple_of(self.threads) {
                 state.next += 1;
             }
-            if state.misses < MAX_MISSES
-                && state.next < self.chunks.min(state.read + self.ahead)
-            {
+            let limit = self.chunks.min(state.read + self.ahead);
+            if state.misses < MAX_MISSES && state.next < limit {
                 let chunk = state.next;
                 state.next += 1;
                 state.active.insert(chunk);
                 return Some(Job::Ahead(chunk));
+            }
+            return None;
+        }
+    }
+
+    fn try_next_job(&self) -> Option<Job> {
+        let mut state = self.lock();
+        self.poll_job(&mut state)
+    }
+
+    /// Choose what to do next, waiting until there is something. Returns
+    /// nothing when there is no more to do.
+    fn next_job(&self) -> Option<Job> {
+        let mut state = self.lock();
+        loop {
+            if let Some(job) = self.poll_job(&mut state) {
+                return Some(job);
+            }
+            if state.closed || (state.window.is_some() && state.position.is_none()) {
+                return None;
             }
             state = self.wait(state);
         }
@@ -344,7 +480,7 @@ impl Shared {
 
     /// Keep an allocation for reuse.
     fn spare(&self, state: &mut State, units: Vec<u16>) {
-        if state.spare_units.len() < self.ahead && units.capacity() <= 2 * UNITS {
+        if state.spare_units.len() < 2 && units.capacity() <= 2 * UNITS {
             state.spare_units.push(units);
         }
     }
@@ -358,7 +494,7 @@ impl Shared {
             self.spare(&mut state, units.units);
         }
         drop(state);
-        self.changed.notify_all();
+        self.notify();
     }
 
     /// End the output with an error.
@@ -367,7 +503,7 @@ impl Shared {
         state.position = None;
         // Somebody must see that there is nothing left to do.
         state.window.get_or_insert_with(Window::empty);
-        self.changed.notify_all();
+        self.notify();
     }
 
     /// Let other threads go on after the head, now decoded up to `end`. Takes
@@ -401,6 +537,18 @@ impl Shared {
         Ok(None)
     }
 
+    /// Allocate or reuse a `u16` buffer initialized with `WINDOW` markers.
+    fn take_units(&self) -> Vec<u16> {
+        let mut units = self.lock().spare_units.pop().unwrap_or_default();
+        if units.len() < WINDOW + UNITS + SLACK {
+            units.resize(WINDOW + UNITS + SLACK, 0);
+        }
+        for (index, unit) in units[..WINDOW].iter_mut().enumerate() {
+            *unit = MARKER | index as u16;
+        }
+        units
+    }
+
     /// Decode from bit `start` on to the end of a chunk: to the first block
     /// that starts after it.
     fn decode_ahead(
@@ -409,13 +557,7 @@ impl Shared {
         chunk: usize,
         start: u64,
     ) -> io::Result<Units> {
-        let mut units = self.lock().spare_units.pop().unwrap_or_default();
-        if units.len() < WINDOW + UNITS + SLACK {
-            units.resize(WINDOW + UNITS + SLACK, 0);
-        }
-        for (index, unit) in units[..WINDOW].iter_mut().enumerate() {
-            *unit = MARKER | index as u16;
-        }
+        let mut units = self.take_units();
         let (length, end) = self.decode(decoder, chunk, start, 0, &mut units)?;
         Ok(Units {
             units,
@@ -452,7 +594,7 @@ impl Shared {
             let mut state = self.lock();
             self.advance(&mut state, next, end)
         };
-        self.changed.notify_all();
+        self.notify();
         let part = Part::new(bytes, WINDOW, length, decoder.members(), chunks);
         self.put(ticket, part, None);
     }
@@ -530,7 +672,7 @@ impl Shared {
             let output = state.spare_bytes.pop().unwrap_or_default();
             (output, self.advance(&mut state, next, decoded.end))
         };
-        self.changed.notify_all();
+        self.notify();
         if output.len() < decoded.length {
             output.resize(decoded.length, 0);
         }
@@ -548,7 +690,7 @@ impl Shared {
             self.spare(&mut state, units);
         }
         drop(state);
-        self.changed.notify_all();
+        self.notify();
     }
 }
 
@@ -601,14 +743,25 @@ impl Part {
 /// other all the way back to the window. Telling them apart does not pay.
 fn resolve(units: &[u16], bytes: &[u8; 1 << 16], output: &mut [u8]) {
     assert_eq!(units.len(), output.len());
-    let mut units = units.chunks_exact(8);
-    let mut output = output.chunks_exact_mut(8);
-    for (units, output) in units.by_ref().zip(output.by_ref()) {
-        let mut word = 0;
-        for (index, &unit) in units.iter().enumerate() {
-            word |= u64::from(bytes[usize::from(unit)]) << (8 * index);
-        }
-        output.copy_from_slice(&word.to_le_bytes());
+    let mut units = units.chunks_exact(16);
+    let mut output = output.chunks_exact_mut(16);
+    for (u, o) in units.by_ref().zip(output.by_ref()) {
+        // Balanced tree avoids an 8-deep serial shift-OR dependency chain.
+        let pack = |s: &[u16]| -> u64 {
+            let b0 = u64::from(bytes[usize::from(s[0])]);
+            let b1 = u64::from(bytes[usize::from(s[1])]);
+            let b2 = u64::from(bytes[usize::from(s[2])]);
+            let b3 = u64::from(bytes[usize::from(s[3])]);
+            let b4 = u64::from(bytes[usize::from(s[4])]);
+            let b5 = u64::from(bytes[usize::from(s[5])]);
+            let b6 = u64::from(bytes[usize::from(s[6])]);
+            let b7 = u64::from(bytes[usize::from(s[7])]);
+            let lo = (b0 | (b1 << 8)) | ((b2 | (b3 << 8)) << 16);
+            let hi = (b4 | (b5 << 8)) | ((b6 | (b7 << 8)) << 16);
+            lo | (hi << 32)
+        };
+        o[..8].copy_from_slice(&pack(&u[..8]).to_le_bytes());
+        o[8..].copy_from_slice(&pack(&u[8..]).to_le_bytes());
     }
     for (byte, &unit) in output.into_remainder().iter_mut().zip(units.remainder()) {
         *byte = bytes[usize::from(unit)];
@@ -669,6 +822,25 @@ fn find_block(bytes: &[u8], end: usize) -> Option<usize> {
     None
 }
 
+/// Handle that returns decoded chunk buffers to a [`ParallelDecoder`] from
+/// another thread (such as a counting worker parsing the chunk directly).
+#[derive(Clone)]
+pub(crate) struct Recycler {
+    shared: Arc<Shared>,
+}
+
+impl Recycler {
+    pub(crate) fn recycle(&self, bytes: Vec<u8>) {
+        let mut state = self.shared.lock();
+        if !bytes.is_empty()
+            && state.spare_bytes.len() < 2
+            && bytes.capacity() <= 2 * UNITS
+        {
+            state.spare_bytes.push(bytes);
+        }
+    }
+}
+
 /// The decompressed output of a gzip file, decoded on several threads.
 pub(crate) struct ParallelDecoder {
     shared: Arc<Shared>,
@@ -679,15 +851,20 @@ pub(crate) struct ParallelDecoder {
 }
 
 impl ParallelDecoder {
-    /// Decode `file`, a regular file of `size` bytes, on `threads` threads.
-    pub(crate) fn new(file: File, size: u64, threads: usize) -> io::Result<Self> {
+    fn new_shared(
+        file: File,
+        size: u64,
+        threads: usize,
+        ahead: usize,
+        wakeup: Option<Arc<Wakeup>>,
+    ) -> io::Result<Arc<Shared>> {
         let chunks = usize::try_from(size.div_ceil(CHUNK).max(1))
             .map_err(|_| io::Error::other("file too large"))?;
-        let shared = Arc::new(Shared {
+        Ok(Arc::new(Shared {
             file,
             size,
             chunks,
-            ahead: threads + threads / 2 + 2,
+            ahead: ahead.max(4),
             threads: threads.max(1),
             state: Mutex::new(State {
                 next: 0,
@@ -706,7 +883,13 @@ impl ParallelDecoder {
                 spare_bytes: Vec::new(),
             }),
             changed: Condvar::new(),
-        });
+            wakeup,
+        }))
+    }
+
+    /// Decode `file`, a regular file of `size` bytes, on `threads` threads.
+    pub(crate) fn new(file: File, size: u64, threads: usize) -> io::Result<Self> {
+        let shared = Self::new_shared(file, size, threads, 2 * threads + 2, None)?;
         let mut decoder = Self {
             shared,
             threads: Vec::new(),
@@ -726,6 +909,44 @@ impl ParallelDecoder {
             decoder.threads.push(thread);
         }
         Ok(decoder)
+    }
+
+    /// Decode `file` cooperatively using external worker threads via the
+    /// returned [`Helper`], optionally spawning `extra_threads` dedicated
+    /// decoder threads on spare cores (0 when workers already fill the machine).
+    pub(crate) fn new_cooperative(
+        file: File,
+        size: u64,
+        skip: usize,
+        ahead: usize,
+        extra_threads: usize,
+        wakeup: Arc<Wakeup>,
+    ) -> io::Result<(Self, Helper)> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let shared = Self::new_shared(file, size, skip, ahead, Some(wakeup))?;
+        let helper = Helper {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            shared: Arc::clone(&shared),
+        };
+        let mut decoder = Self {
+            shared,
+            threads: Vec::new(),
+            checksum: crc32fast::Hasher::new(),
+            length: 0,
+        };
+        for index in 0..extra_threads {
+            let shared = Arc::clone(&decoder.shared);
+            let thread = std::thread::Builder::new()
+                .name(format!("decoder-{index}"))
+                .spawn(move || {
+                    let work = std::panic::AssertUnwindSafe(|| shared.work());
+                    if std::panic::catch_unwind(work).is_err() {
+                        shared.close();
+                    }
+                })?;
+            decoder.threads.push(thread);
+        }
+        Ok((decoder, helper))
     }
 
     /// The next bytes of the output: some range of a buffer, which is empty at
@@ -749,7 +970,7 @@ impl ParallelDecoder {
             let part = part?;
             state.read = part.chunks;
             drop(state);
-            self.shared.changed.notify_all();
+            self.shared.notify();
             for check in &part.checks {
                 self.checksum.combine(&check.checksum);
                 self.length = self.length.wrapping_add(check.length as u32);
@@ -767,14 +988,37 @@ impl ParallelDecoder {
         }
     }
 
+    /// A handle for returning decoded buffers from worker threads.
+    pub(crate) fn recycler(&self) -> Recycler {
+        Recycler {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Return the allocation of a part that has been read.
     pub(crate) fn recycle(&mut self, bytes: Vec<u8>) {
         let mut state = self.shared.lock();
         if !bytes.is_empty()
-            && state.spare_bytes.len() < self.shared.ahead
+            && state.spare_bytes.len() < 2
             && bytes.capacity() <= 2 * UNITS
         {
             state.spare_bytes.push(bytes);
+        }
+    }
+}
+
+/// Return freed multi-megabyte chunk buffers from macOS per-thread libmalloc
+/// magazines back to the OS so Phase 1 buffers do not inflate Phase 2 peak RSS.
+pub(crate) fn release_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut core::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: null zone relieves all malloc zones; goal 0 relieves all
+        // purgeable/free pages without affecting live allocations.
+        unsafe {
+            malloc_zone_pressure_relief(core::ptr::null_mut(), 0);
         }
     }
 }
@@ -785,6 +1029,7 @@ impl Drop for ParallelDecoder {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        release_memory();
     }
 }
 

@@ -148,22 +148,35 @@ impl Fields {
                 self.at = self.at.add(8);
                 return;
             }
-            // Less than a byte is pending, so the field fits above it.
+            // Buffer up to 63 bits in registers before flushing whole bytes,
+            // avoiding an overlapping 8-byte store on every small field.
+            if self.filled + bits >= 64 {
+                self.at.cast::<u64>().write_unaligned(self.pending.to_le());
+                let whole = self.filled >> 3;
+                self.at = self.at.add(whole as usize);
+                self.pending >>= 8 * whole;
+                self.filled &= 7;
+            }
             self.pending |= value << self.filled;
-            self.at.cast::<u64>().write_unaligned(self.pending.to_le());
             self.filled += bits;
-            let whole = self.filled / 8;
-            self.at = self.at.add(whole as usize);
-            self.pending >>= 8 * whole;
-            self.filled %= 8;
         }
     }
 
-    /// Where the next byte goes after the last field.
+    /// Flush any buffered bits and return where the next byte goes after the
+    /// last field.
+    ///
+    /// # Safety
+    /// Eight bytes at `self.at` must be writable when `self.filled > 0`.
     #[inline(always)]
-    fn end(self) -> *mut u8 {
-        // (The byte begun has been written with the last field.)
-        self.at.wrapping_add(usize::from(self.filled > 0))
+    unsafe fn end(self) -> *mut u8 {
+        if self.filled > 0 {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                self.at.cast::<u64>().write_unaligned(self.pending.to_le());
+                return self.at.add(self.filled.div_ceil(8) as usize);
+            }
+        }
+        self.at
     }
 }
 
@@ -395,6 +408,7 @@ unsafe fn pack_lows(values: &[u64], base: u64, low: u32, at: *mut u8) {
             Some(last) if low <= MAX_FIELD => last,
             _ => {
                 values.iter().for_each(|of| fields.push(value(of), low));
+                fields.end();
                 return;
             }
         };
@@ -406,6 +420,7 @@ unsafe fn pack_lows(values: &[u64], base: u64, low: u32, at: *mut u8) {
             for value in values {
                 fields.push(value.wrapping_sub(base) & kept, low);
             }
+            fields.end();
         }
         // The last eight once more, some of which may have been written: that
         // goes without a loop for the rest, which would be mispredicted.
@@ -418,6 +433,7 @@ unsafe fn pack_lows(values: &[u64], base: u64, low: u32, at: *mut u8) {
         for value in last {
             fields.push(value.wrapping_sub(base) & kept, low);
         }
+        fields.end();
     }
 }
 
@@ -472,7 +488,8 @@ unsafe fn pack_counts(
     PackedCounts {
         all,
         exceptions,
-        end: fields.end(),
+        // SAFETY: `pack_counts` caller guarantees 8 bytes of slack past the end.
+        end: unsafe { fields.end() },
     }
 }
 

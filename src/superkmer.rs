@@ -397,15 +397,25 @@ impl Run<'_> {
         // the rest is guaranteed by the caller.
         unsafe {
             let source = self.packed.as_ptr().add(self.at / 4);
+            let shift = 2 * (self.at % 4) as u32;
+            *target = (self.kmers - 1) as u8;
+            let bases = target.add(1);
+            // >99% of super-k-mers for k <= 32 have at most 33 k-mers (<= 64
+            // bases = 16 bytes), avoiding a 3rd word load/shift/store.
+            if self.kmers <= 33 {
+                let packed = u128::from_be(source.cast::<u128>().read_unaligned());
+                let last = u128::from(*source.add(16)) >> (8 - shift);
+                bases
+                    .cast::<u128>()
+                    .write_unaligned(((packed << shift) | last).to_be());
+                return;
+            }
             let word =
                 |index: usize| u64::from_be(source.add(8 * index).cast::<u64>().read_unaligned());
-            let shift = 2 * (self.at % 4) as u32;
             let (first, second, third) = (word(0), word(1), word(2));
             // A shift by 64 in two steps, for when there is none to do.
             let joined = |high: u64, low: u64| (high << shift) | ((low >> 1) >> (63 - shift));
             let last = u64::from(*source.add(24)) >> (8 - shift);
-            *target = (self.kmers - 1) as u8;
-            let bases = target.add(1);
             let store = |index: usize, word: u64| {
                 bases.add(8 * index).cast::<u64>().write_unaligned(word.to_be())
             };
@@ -948,9 +958,44 @@ mod neon {
                 done += 64;
             }
             if done < bases.len() {
-                let mut tail = [b'A'; 64];
-                tail[..bases.len() - done].copy_from_slice(&bases[done..]);
-                step(tail.as_ptr(), done / 4);
+                // If the sequence is at least 64 bases and 4-base aligned
+                // (e.g. 100 bp reads), an overlapping 64-base step finishes
+                // the tail with zero stack copy or wasted lanes.
+                if bases.len() >= 64 && bases.len().is_multiple_of(4) {
+                    let start = bases.len() - 64;
+                    step(bases.as_ptr().add(start), start / 4);
+                } else {
+                    let gather4 = vld1q_u8([0_u8, 4, 8, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_ptr());
+                    while done + 16 <= bases.len() {
+                        let (f0, b0) = quads(vld1q_u8(bases.as_ptr().add(done)));
+                        let forward = vqtbl1q_u8(f0, gather4);
+                        let backward = vmvnq_u8(vqtbl1q_u8(b0, gather4));
+                        packed
+                            .add(done / 4)
+                            .cast::<u32>()
+                            .write_unaligned(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(forward)));
+                        complement
+                            .add(done / 4)
+                            .cast::<u32>()
+                            .write_unaligned(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(backward)));
+                        done += 16;
+                    }
+                    if done < bases.len() {
+                        let mut tail = [b'A'; 16];
+                        tail[..bases.len() - done].copy_from_slice(&bases[done..]);
+                        let (f0, b0) = quads(vld1q_u8(tail.as_ptr()));
+                        let forward = vqtbl1q_u8(f0, gather4);
+                        let backward = vmvnq_u8(vqtbl1q_u8(b0, gather4));
+                        packed
+                            .add(done / 4)
+                            .cast::<u32>()
+                            .write_unaligned(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(forward)));
+                        complement
+                            .add(done / 4)
+                            .cast::<u32>()
+                            .write_unaligned(vgetq_lane_u32::<0>(vreinterpretq_u32_u8(backward)));
+                    }
+                }
             }
             vmaxvq_u8(wrong) == 0
         }
@@ -962,16 +1007,165 @@ mod neon {
     pub(super) unsafe fn find(shape: &Shape, scratch: &mut Scratch) -> usize {
         // SAFETY: the kernels stay within `SLACK` of what `shape` describes.
         unsafe {
-            if shape.minimizer > WORD_MINIMIZER {
-                hash::<true>(shape, scratch);
+            if shape.minimizer <= WORD_MINIMIZER && shape.window == 21 {
+                if shape.strands != 0 {
+                    hash_slide_21::<true>(shape, scratch);
+                    reverse(shape, scratch);
+                } else {
+                    hash_slide_21::<false>(shape, scratch);
+                }
             } else {
-                hash::<false>(shape, scratch);
-            }
-            slide(shape, scratch.hashes.as_mut_ptr());
-            if shape.strands != 0 {
-                reverse(shape, scratch);
+                if shape.minimizer > WORD_MINIMIZER {
+                    hash::<true>(shape, scratch);
+                } else {
+                    hash::<false>(shape, scratch);
+                }
+                slide(shape, scratch.hashes.as_mut_ptr());
+                if shape.strands != 0 {
+                    reverse(shape, scratch);
+                }
             }
             compare(shape, scratch)
+        }
+    }
+
+    /// Fused m-mer hashing and 21-wide sliding minimum (k = 31, m = 11):
+    /// keeps all raw hashes and 4-wide minima in NEON registers and writes
+    /// only the final k-mer minima to `scratch.hashes`.
+    #[inline(always)]
+    unsafe fn hash_slide_21<const CANONICAL: bool>(shape: &Shape, scratch: &mut Scratch) {
+        // SAFETY (for all of the below): `shape.window == 21` implies
+        // `shape.mmers == shape.kmers + 20 >= 21`, so at least two 16-base
+        // groups are read; all loads and stores stay within `SLACK`.
+        unsafe {
+            let packed = scratch.packed.as_ptr();
+            let complement = scratch.complement.as_ptr().add(LEAD);
+            let hashes = scratch.hashes.as_mut_ptr();
+            let mask = vdupq_n_u32(u32::MAX >> (32 - 2 * shape.minimizer));
+            let shift = 32 - 2 * shape.minimizer as i32;
+            let forward_shifts = vld1q_s32([-shift, 2 - shift, 4 - shift, 6 - shift].as_ptr());
+            let reverse_shifts = vld1q_s32([0, -2, -4, -6].as_ptr());
+            let big = |byte: u32| {
+                vreinterpretq_u8_u32(vdupq_n_u32(0x0001_0203 + byte * 0x0101_0101))
+            };
+            let little = |byte: u32| {
+                vreinterpretq_u8_u32(vdupq_n_u32(0x0302_0100 + byte * 0x0101_0101))
+            };
+            let big = [big(0), big(1), big(2), big(3)];
+            let little = [little(0), little(1), little(2), little(3)];
+            let seed = vdupq_n_u32(SEED);
+            let one = vdupq_n_u32(1);
+
+            let hash4 = |forward: uint8x16_t, backward: uint8x16_t, byte: usize| -> uint32x4_t {
+                let words = vreinterpretq_u32_u8(vqtbl1q_u8(forward, big[byte]));
+                let mmer = vandq_u32(vshlq_u32(words, forward_shifts), mask);
+                let words = vreinterpretq_u32_u8(vqtbl1q_u8(backward, little[byte]));
+                let reverse = vandq_u32(vshlq_u32(words, reverse_shifts), mask);
+                let x = veorq_u32(vminq_u32(mmer, reverse), seed);
+                let x = veorq_u32(x, vshrq_n_u32::<16>(x));
+                let x = vmulq_n_u32(x, C1);
+                let x = veorq_u32(x, vshrq_n_u32::<15>(x));
+                let x = vmulq_n_u32(x, C2);
+                let x = veorq_u32(x, vshrq_n_u32::<16>(x));
+                if CANONICAL {
+                    vbslq_u32(one, vcgtq_u32(mmer, reverse), x)
+                } else {
+                    vbicq_u32(x, one)
+                }
+            };
+
+            // Warm-up block 0 (hashes 0..16 -> m4[0], m4[1]).
+            let f0 = vld1q_u8(packed);
+            let b0 = vld1q_u8(complement);
+            let h0 = hash4(f0, b0, 0);
+            let h1 = hash4(f0, b0, 1);
+            let h2 = hash4(f0, b0, 2);
+            let h3 = hash4(f0, b0, 3);
+            let m2_0 = vminq_u32(h0, vextq_u32::<1>(h0, h1));
+            let m2_1 = vminq_u32(h1, vextq_u32::<1>(h1, h2));
+            let m2_2 = vminq_u32(h2, vextq_u32::<1>(h2, h3));
+            let mut v0 = vminq_u32(m2_0, vextq_u32::<2>(m2_0, m2_1));
+            let mut v1 = vminq_u32(m2_1, vextq_u32::<2>(m2_1, m2_2));
+
+            // Warm-up block 1 (hashes 16..32 -> m4[2..6] and first min21[0]).
+            let f1 = vld1q_u8(packed.add(4));
+            let b1 = vld1q_u8(complement.add(4));
+            let h4 = hash4(f1, b1, 0);
+            let h5 = hash4(f1, b1, 1);
+            let h6 = hash4(f1, b1, 2);
+            let h7 = hash4(f1, b1, 3);
+            let m2_3 = vminq_u32(h3, vextq_u32::<1>(h3, h4));
+            let m2_4 = vminq_u32(h4, vextq_u32::<1>(h4, h5));
+            let m2_5 = vminq_u32(h5, vextq_u32::<1>(h5, h6));
+            let m2_6 = vminq_u32(h6, vextq_u32::<1>(h6, h7));
+            let mut v2 = vminq_u32(m2_2, vextq_u32::<2>(m2_2, m2_3));
+            let mut v3 = vminq_u32(m2_3, vextq_u32::<2>(m2_3, m2_4));
+            let mut v4 = vminq_u32(m2_4, vextq_u32::<2>(m2_4, m2_5));
+            let v5 = vminq_u32(m2_5, vextq_u32::<2>(m2_5, m2_6));
+            let first = vminq_u32(
+                vminq_u32(vminq_u32(v0, v1), vminq_u32(v2, v3)),
+                vminq_u32(v4, vextq_u32::<1>(v4, v5)),
+            );
+            vst1q_u32(hashes, first);
+            v0 = v1;
+            v1 = v2;
+            v2 = v3;
+            v3 = v4;
+            v4 = v5;
+            let mut prev_m2 = m2_6;
+            let mut prev_h = h7;
+
+            // Steady-state: each 4 hashes directly emit 4 final window-21 minima.
+            let mut at = 32;
+            let mut out = 4;
+            while at < shape.mmers {
+                let forward = vld1q_u8(packed.add(at / 4));
+                let backward = vld1q_u8(complement.add(at / 4));
+                for byte in 0..4 {
+                    let h = hash4(forward, backward, byte);
+                    let m2 = vminq_u32(prev_h, vextq_u32::<1>(prev_h, h));
+                    let v5 = vminq_u32(prev_m2, vextq_u32::<2>(prev_m2, m2));
+                    let min21 = vminq_u32(
+                        vminq_u32(vminq_u32(v0, v1), vminq_u32(v2, v3)),
+                        vminq_u32(v4, vextq_u32::<1>(v4, v5)),
+                    );
+                    vst1q_u32(hashes.add(out), min21);
+                    v0 = v1;
+                    v1 = v2;
+                    v2 = v3;
+                    v3 = v4;
+                    v4 = v5;
+                    prev_m2 = m2;
+                    prev_h = h;
+                    out += 4;
+                }
+                at += 16;
+            }
+
+            // Flush at most two remaining k-mer vectors from `prev_m2` and `prev_h`.
+            if out < shape.kmers {
+                let m2_last = vminq_u32(prev_h, vextq_u32::<1>(prev_h, prev_h));
+                let v5 = vminq_u32(prev_m2, vextq_u32::<2>(prev_m2, m2_last));
+                let min21 = vminq_u32(
+                    vminq_u32(vminq_u32(v0, v1), vminq_u32(v2, v3)),
+                    vminq_u32(v4, vextq_u32::<1>(v4, v5)),
+                );
+                vst1q_u32(hashes.add(out), min21);
+                out += 4;
+                if out < shape.kmers {
+                    v0 = v1;
+                    v1 = v2;
+                    v2 = v3;
+                    v3 = v4;
+                    v4 = v5;
+                    let v5 = vminq_u32(m2_last, vextq_u32::<2>(m2_last, m2_last));
+                    let min21 = vminq_u32(
+                        vminq_u32(vminq_u32(v0, v1), vminq_u32(v2, v3)),
+                        vminq_u32(v4, vextq_u32::<1>(v4, v5)),
+                    );
+                    vst1q_u32(hashes.add(out), min21);
+                }
+            }
         }
     }
 
@@ -1007,6 +1201,8 @@ mod neon {
                 [little(0), little(1), little(2), little(3)],
             );
             let strand = vdupq_n_u32(shape.strands);
+            let one = vdupq_n_u32(1);
+            let seed = vdupq_n_u32(SEED);
             let mut at = 0;
             while at < shape.mmers {
                 let forward = vld1q_u8(packed.add(at / 4));
@@ -1023,14 +1219,14 @@ mod neon {
                         reverse = vorrq_u32(reverse, vshlq_u32(next, after_reverse));
                     }
                     let (mmer, reverse) = (vandq_u32(mmer, mask), vandq_u32(reverse, mask));
-                    let x = veorq_u32(vminq_u32(mmer, reverse), vdupq_n_u32(SEED));
+                    let x = veorq_u32(vminq_u32(mmer, reverse), seed);
                     let x = veorq_u32(x, vshrq_n_u32::<16>(x));
                     let x = vmulq_n_u32(x, C1);
                     let x = veorq_u32(x, vshrq_n_u32::<15>(x));
                     let x = vmulq_n_u32(x, C2);
                     let x = veorq_u32(x, vshrq_n_u32::<16>(x));
                     let flipped = vandq_u32(vcgtq_u32(mmer, reverse), strand);
-                    let x = vsliq_n_u32::<1>(flipped, vshrq_n_u32::<1>(x));
+                    let x = vbslq_u32(one, flipped, x);
                     vst1q_u32(hashes.add(at + 4 * byte), x);
                 }
                 at += 16;
@@ -1045,6 +1241,47 @@ mod neon {
         unsafe {
             let load = |at: usize| vld1q_u32(hashes.add(at));
             let mut width = 1;
+            if shape.window >= 4 {
+                // First doubling of 4 in registers: one aligned load per 4 hashes.
+                let mut cur = load(0);
+                let mut at = 0;
+                while at < shape.mmers {
+                    let next = load(at + 4);
+                    let s1 = vextq_u32::<1>(cur, next);
+                    let s2 = vextq_u32::<2>(cur, next);
+                    let s3 = vextq_u32::<3>(cur, next);
+                    let m4 = vminq_u32(vminq_u32(cur, s1), vminq_u32(s2, s3));
+                    vst1q_u32(hashes.add(at), m4);
+                    cur = next;
+                    at += 4;
+                }
+                width = 4;
+                // Common case: k = 31, m = 11 -> window = 21. Combine the five
+                // aligned 4-wide minima and the shifted +17 minimum in a single
+                // register-carried pass (one aligned load per 4 k-mers).
+                if shape.window == 21 {
+                    let mut v0 = load(0);
+                    let mut v1 = load(4);
+                    let mut v2 = load(8);
+                    let mut v3 = load(12);
+                    let mut v4 = load(16);
+                    let mut at = 0;
+                    while at < shape.kmers {
+                        let v5 = load(at + 20);
+                        let p01 = vminq_u32(v0, v1);
+                        let p23 = vminq_u32(v2, v3);
+                        let tail = vminq_u32(v4, vextq_u32::<1>(v4, v5));
+                        vst1q_u32(hashes.add(at), vminq_u32(vminq_u32(p01, p23), tail));
+                        v0 = v1;
+                        v1 = v2;
+                        v2 = v3;
+                        v3 = v4;
+                        v4 = v5;
+                        at += 4;
+                    }
+                    return;
+                }
+            }
             // Two doublings at a time, while they fit.
             while width * 4 <= shape.window {
                 let mut at = 0;
@@ -1098,16 +1335,25 @@ mod neon {
             };
             let borders = shape.kmers - 1;
             let (mut at, mut found) = (0, 0);
-            while at < borders {
+            while at + 64 <= borders {
                 let low = vpaddq_u8(sixteen(at), sixteen(at + 16));
                 let high = vpaddq_u8(sixteen(at + 32), sixteen(at + 48));
                 let sums = vpaddq_u8(low, high);
                 let sums = vreinterpretq_u64_u8(vpaddq_u8(sums, sums));
-                let left = borders - at;
-                let valid = if left < 64 { (1 << left) - 1 } else { u64::MAX };
-                let mask = vgetq_lane_u64::<0>(sums) & valid;
+                let mask = vgetq_lane_u64::<0>(sums);
                 found += store_ends(mask, at + 1, ends.add(found));
                 at += 64;
+            }
+            while at < borders {
+                let block = sixteen(at);
+                let p1 = vpaddq_u8(block, block);
+                let p2 = vpaddq_u8(p1, p1);
+                let sums = vreinterpretq_u16_u8(vpaddq_u8(p2, p2));
+                let left = borders - at;
+                let valid = if left < 16 { (1u64 << left) - 1 } else { 0xffff };
+                let mask = u64::from(vgetq_lane_u16::<0>(sums)) & valid;
+                found += store_ends(mask, at + 1, ends.add(found));
+                at += 16;
             }
             *ends.add(found) = shape.kmers as u16;
             found + 1
@@ -1200,15 +1446,7 @@ mod avx2 {
             ));
             let halves = _mm256_setr_epi32(0, 4, 1, 1, 1, 1, 1, 1);
             let mut wrong = _mm256_setzero_si256();
-            let mut done = 0;
-            while done < bases.len() {
-                let mut tail = [b'A'; 32];
-                let from = if done + 32 <= bases.len() {
-                    bases.as_ptr().add(done)
-                } else {
-                    tail[..bases.len() - done].copy_from_slice(&bases[done..]);
-                    tail.as_ptr()
-                };
+            let mut step = |from: *const u8, at: usize| {
                 let block = _mm256_loadu_si256(from.cast());
                 let code = _mm256_and_si256(_mm256_srli_epi16::<1>(block), _mm256_set1_epi8(3));
                 let high = _mm256_and_si256(_mm256_srli_epi16::<1>(code), _mm256_set1_epi8(1));
@@ -1227,9 +1465,23 @@ mod avx2 {
                 let forward = quads(0x0104, 0x0001_0010);
                 let backward = quads(0x0401, 0x0010_0001);
                 let backward = _mm_xor_si128(backward, _mm_set1_epi8(-1));
-                _mm_storel_epi64(packed.add(done / 4).cast(), forward);
-                _mm_storel_epi64(complement.add(done / 4).cast(), backward);
+                _mm_storel_epi64(packed.add(at).cast(), forward);
+                _mm_storel_epi64(complement.add(at).cast(), backward);
+            };
+            let mut done = 0;
+            while done + 32 <= bases.len() {
+                step(bases.as_ptr().add(done), done / 4);
                 done += 32;
+            }
+            if done < bases.len() {
+                if bases.len() >= 32 && bases.len().is_multiple_of(4) {
+                    let start = bases.len() - 32;
+                    step(bases.as_ptr().add(start), start / 4);
+                } else {
+                    let mut tail = [b'A'; 32];
+                    tail[..bases.len() - done].copy_from_slice(&bases[done..]);
+                    step(tail.as_ptr(), done / 4);
+                }
             }
             _mm256_testz_si256(wrong, wrong) != 0
         }
@@ -1359,6 +1611,47 @@ mod avx2 {
             let load = |at: usize| _mm256_loadu_si256(hashes.add(at).cast());
             let store = |at: usize, x| _mm256_storeu_si256(hashes.add(at).cast(), x);
             let mut width = 1;
+            if shape.window >= 4 {
+                // First doubling of 4 in registers: one load per 8 hashes.
+                let mut cur = load(0);
+                let mut at = 0;
+                while at < shape.mmers {
+                    let next = load(at + 8);
+                    let mid = _mm256_permute2x128_si256::<0x21>(cur, next);
+                    let s1 = _mm256_alignr_epi8::<4>(mid, cur);
+                    let s2 = _mm256_alignr_epi8::<8>(mid, cur);
+                    let s3 = _mm256_alignr_epi8::<12>(mid, cur);
+                    let m4 = _mm256_min_epu32(_mm256_min_epu32(cur, s1), _mm256_min_epu32(s2, s3));
+                    store(at, m4);
+                    cur = next;
+                    at += 8;
+                }
+                width = 4;
+                // Common case: k = 31, m = 11 -> window = 21. Combine the five
+                // 4-wide minima and the shifted +17 minimum in a single
+                // register-carried pass (one load per 8 k-mers).
+                if shape.window == 21 {
+                    let mut w0 = load(0);
+                    let mut w1 = load(8);
+                    let mut w2 = load(16);
+                    let mut at = 0;
+                    while at < shape.kmers {
+                        let w3 = load(at + 24);
+                        let w01 = _mm256_permute2x128_si256::<0x21>(w0, w1);
+                        let w12 = _mm256_permute2x128_si256::<0x21>(w1, w2);
+                        let w23 = _mm256_permute2x128_si256::<0x21>(w2, w3);
+                        let p01 = _mm256_min_epu32(w0, w01);
+                        let p23 = _mm256_min_epu32(w1, w12);
+                        let tail = _mm256_min_epu32(w2, _mm256_alignr_epi8::<4>(w23, w2));
+                        store(at, _mm256_min_epu32(_mm256_min_epu32(p01, p23), tail));
+                        w0 = w1;
+                        w1 = w2;
+                        w2 = w3;
+                        at += 8;
+                    }
+                    return;
+                }
+            }
             while width * 4 <= shape.window {
                 let mut at = 0;
                 while at < shape.mmers {
@@ -1399,7 +1692,7 @@ mod avx2 {
             let bins = _mm256_set1_epi32(shape.same as i32);
             let borders = shape.kmers - 1;
             let (mut at, mut found) = (0, 0);
-            while at < borders {
+            while at + 64 <= borders {
                 let mut same = 0_u64;
                 for eight in 0..8 {
                     let here = _mm256_loadu_si256(hashes.add(at + 8 * eight).cast());
@@ -1409,10 +1702,19 @@ mod avx2 {
                     let bits = _mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32;
                     same |= u64::from(bits) << (8 * eight);
                 }
-                let left = borders - at;
-                let valid = if left < 64 { (1 << left) - 1 } else { u64::MAX };
-                found += store_ends(!same & valid, at + 1, ends.add(found));
+                found += store_ends(!same, at + 1, ends.add(found));
                 at += 64;
+            }
+            while at < borders {
+                let here = _mm256_loadu_si256(hashes.add(at).cast());
+                let next = _mm256_loadu_si256(hashes.add(at + 1).cast());
+                let changed = _mm256_and_si256(_mm256_xor_si256(here, next), bins);
+                let equal = _mm256_cmpeq_epi32(changed, _mm256_setzero_si256());
+                let same = u64::from(_mm256_movemask_ps(_mm256_castsi256_ps(equal)) as u32);
+                let left = borders - at;
+                let valid = if left < 8 { (1 << left) - 1 } else { 0xff };
+                found += store_ends(!same & valid, at + 1, ends.add(found));
+                at += 8;
             }
             *ends.add(found) = shape.kmers as u16;
             found + 1
@@ -1649,7 +1951,7 @@ mod tests {
 
     #[test]
     fn kernels_agree_with_the_portable_one() {
-        let cutters = [1, 7, 22, 32, 33, 256].into_iter().flat_map(|k| {
+        let cutters = [1, 7, 22, 31, 32, 33, 256].into_iter().flat_map(|k| {
             [false, true].map(|canonical| Cutter::new(k, canonical))
         });
         // Minimizers of fourteen bases and more are hashed in another way.

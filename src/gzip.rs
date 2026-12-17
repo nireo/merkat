@@ -287,8 +287,9 @@ const FUSED_LENGTH: u32 = 29;
 const FUSED_COUNT: u32 = 38;
 const FUSED_LITERALS: u32 = 40;
 
-/// Combine the two tables of a block into the fused one.
-fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) {
+/// Combine the two tables of a block into the fused one. Returns whether
+/// enough entries contain a match to use the branchless match-first loop.
+fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) -> bool {
     const _: () = assert!(LITLEN_BITS <= FUSED_BITS && OFFSET_BITS <= FUSED_BITS);
     // Taking `used` more bits before the distance adds this many times `used`.
     const TAKE: u64 = 1 | (1 << FUSED_USED);
@@ -306,14 +307,18 @@ fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) {
                 | (u64::from(entry >> 16) << FUSED_DISTANCE);
         }
     }
-    for index in 0..FUSED {
-        let entry = litlen[index & ((1 << LITLEN_BITS) - 1)];
-        if entry & LITERAL != 0 {
-            // A literal, and whatever the rest of the index stands for, if
-            // that fits in the bits that are left. A shorter index comes
-            // earlier, so its entry is known (but not for index zero).
+    let mut matches = 0usize;
+    let litlen_mask = (1 << LITLEN_BITS) - 1;
+    let offset_mask = (1 << OFFSET_BITS) - 1;
+    let half = 1 << LITLEN_BITS;
+    // Pass 1: fill the lower half (`0..2048`), which is all that any
+    // `index >> used` lookup can ever reference (since `used >= 1`).
+    for index in 0..half {
+        // SAFETY: `index < half == litlen.len()` and `index >> used < FUSED`.
+        let entry = unsafe { *litlen.get_unchecked(index) };
+        let value = if entry & LITERAL != 0 {
             let used = entry & 0xff;
-            let rest = fused[index >> used];
+            let rest = unsafe { *fused.get_unchecked(index >> used) };
             let literals = (rest >> FUSED_COUNT) & 3;
             let byte = u64::from(entry >> 16) & 0xff;
             let fits = (index != 0)
@@ -324,19 +329,54 @@ fn fuse(fused: &mut [u64; FUSED], litlen: &[u32], offsets: &[u32]) {
             let joined = ((rest & REST) + u64::from(used) * TAKE)
                 | ((literals + 1) << FUSED_COUNT)
                 | ((((rest >> FUSED_LITERALS) << 8) | byte) << FUSED_LITERALS);
-            fused[index] = if fits { joined } else { alone };
+            if fits { joined } else { alone }
         } else if entry & EXCEPTIONAL == 0 && entry & 0xff < FUSED_BITS {
             let used = entry & 0xff;
             let extra = (index & ((1 << used) - 1)) >> ((entry >> 8) & 0xf);
             let length = u64::from(entry >> 16) + extra as u64;
-            let distance = distances[(index >> used) & ((1 << OFFSET_BITS) - 1)];
+            let distance = unsafe { *distances.get_unchecked((index >> used) & offset_mask) };
             let fits = (distance >> FUSED_USED) & 63 <= u64::from(FUSED_BITS - used);
             let joined = distance + u64::from(used) * TAKE + (length << FUSED_LENGTH);
-            fused[index] = if fits { joined } else { UNFUSED };
+            if fits { joined } else { UNFUSED }
         } else {
-            fused[index] = UNFUSED;
-        }
+            UNFUSED
+        };
+        unsafe { *fused.get_unchecked_mut(index) = value };
+        matches += usize::from(value & MATCH != 0);
     }
+    // Pass 2: if `FUSED > 2048` (Apple `FUSED_BITS = 12`), fill `2048..4096`.
+    // Every `index >> used` is strictly `< 2048`, so this pass has zero
+    // loop-carried dependencies.
+    for index in half..FUSED {
+        let entry = unsafe { *litlen.get_unchecked(index & litlen_mask) };
+        let value = if entry & LITERAL != 0 {
+            let used = entry & 0xff;
+            let rest = unsafe { *fused.get_unchecked(index >> used) };
+            let literals = (rest >> FUSED_COUNT) & 3;
+            let byte = u64::from(entry >> 16) & 0xff;
+            let fits = (rest & UNFUSED == 0)
+                & ((rest >> FUSED_USED) & 63 <= u64::from(FUSED_BITS - used))
+                & (literals < 3);
+            let alone = (u64::from(used) * TAKE) | (1 << FUSED_COUNT) | (byte << FUSED_LITERALS);
+            let joined = ((rest & REST) + u64::from(used) * TAKE)
+                | ((literals + 1) << FUSED_COUNT)
+                | ((((rest >> FUSED_LITERALS) << 8) | byte) << FUSED_LITERALS);
+            if fits { joined } else { alone }
+        } else if entry & EXCEPTIONAL == 0 && entry & 0xff < FUSED_BITS {
+            let used = entry & 0xff;
+            let extra = (index & ((1 << used) - 1)) >> ((entry >> 8) & 0xf);
+            let length = u64::from(entry >> 16) + extra as u64;
+            let distance = unsafe { *distances.get_unchecked((index >> used) & offset_mask) };
+            let fits = (distance >> FUSED_USED) & 63 <= u64::from(FUSED_BITS - used);
+            let joined = distance + u64::from(used) * TAKE + (length << FUSED_LENGTH);
+            if fits { joined } else { UNFUSED }
+        } else {
+            UNFUSED
+        };
+        unsafe { *fused.get_unchecked_mut(index) = value };
+        matches += usize::from(value & MATCH != 0);
+    }
+    matches * 5 >= FUSED
 }
 
 /// What a decoder writes: bytes, or (see the module documentation) 16-bit
@@ -482,48 +522,116 @@ static STRIDES: [u8; 17] = {
     strides
 };
 
-/// [`Unit::copy_match`] in bytes: copies at least `WHOLE` bytes.
-///
-/// # Safety
-/// As for [`Unit::copy_match`], in bytes; `WHOLE` is a multiple of 16.
-#[inline(always)]
-unsafe fn copy_bytes<S: Simd, const WHOLE: usize>(
+/// Slow path for overlapping short-distance copies (`1 <= distance < 16` bytes).
+#[cold]
+#[inline(never)]
+unsafe fn copy_bytes_short<S: Simd>(
     _simd: S,
     target: *mut u8,
     distance: usize,
     length: usize,
 ) {
-    // SAFETY (for all of the below): guaranteed by the caller. Reads begin
-    // at most `distance`, or the stride, before the byte written: a stride
-    // is less than `distance + 16`, and only used 16 bytes into the target.
+    // SAFETY: guaranteed by the caller (`1 <= distance < 16`).
     unsafe {
-        // Whether the copy overlaps is data here, not a branch, where there
-        // is a byte shuffle; elsewhere the first vector of an overlapping
-        // copy is put together a byte at a time.
-        let short = distance.min(16);
-        let first = if vector::shuffles::<S>() || distance >= 16 {
+        let first = if vector::shuffles::<S>() {
             let first = vector::load(target.sub(distance));
-            vector::shuffle::<S>(first, REPEATS.get_unchecked(short).as_ptr())
+            vector::shuffle::<S>(first, REPEATS.get_unchecked(distance).as_ptr())
         } else {
             let mut bytes = [0; 16];
-            for (byte, &index) in bytes.iter_mut().zip(REPEATS.get_unchecked(short)) {
+            for (byte, &index) in bytes.iter_mut().zip(REPEATS.get_unchecked(distance)) {
                 *byte = *target.sub(distance).add(usize::from(index));
             }
             vector::load(bytes.as_ptr())
         };
         vector::store(target, first);
-        let stride = usize::from(*STRIDES.get_unchecked(short));
-        let stride = std::hint::select_unpredictable(distance > 16, distance, stride);
+        let stride = usize::from(*STRIDES.get_unchecked(distance));
         let mut done = 16;
-        while done < WHOLE {
-            let next = vector::load(target.add(done).sub(stride));
-            vector::store(target.add(done), next);
-            done += 16;
-        }
         while done < length {
             let next = vector::load(target.add(done).sub(stride));
             vector::store(target.add(done), next);
             done += 16;
+        }
+    }
+}
+
+/// [`Unit::copy_match`] in bytes for `u8`: fast path for non-overlapping or
+/// zero-length copies (`distance == 0 || distance >= 16`), which cover >97% of
+/// matches and 100% of literal-only fused steps.
+#[inline(always)]
+unsafe fn copy_bytes_u8<S: Simd>(
+    simd: S,
+    target: *mut u8,
+    distance: usize,
+    length: usize,
+) {
+    // SAFETY: `length + 32` bytes (and 64 bytes when `length == 0`, within SLACK)
+    // at `target` are writable, and `distance` before `target` is in bounds.
+    unsafe {
+        if distance.wrapping_sub(1) >= 15 {
+            // For distance == 0 (length == 0), read 32 bytes ahead (in SLACK)
+            // so the dummy load never stalls on store-to-load forwarding from
+            // the literals just written at `target - count`.
+            let src = if distance == 0 {
+                target.add(32)
+            } else {
+                target.sub(distance)
+            };
+            vector::store(target, vector::load(src));
+            if length > 16 {
+                let mut done = 16;
+                while done < length {
+                    vector::store(target.add(done), vector::load(src.add(done)));
+                    done += 16;
+                }
+            }
+        } else {
+            copy_bytes_short(simd, target, distance, length);
+        }
+    }
+}
+
+/// [`Unit::copy_match`] in bytes for `u16`: copies 32 bytes (16 units) in two
+/// non-overlapping vector loads/stores whenever `distance == 0 || distance >= 16`.
+#[inline(always)]
+unsafe fn copy_bytes_u16<S: Simd>(
+    simd: S,
+    target: *mut u8,
+    distance_units: usize,
+    length_units: usize,
+) {
+    let distance = 2 * distance_units;
+    let length = 2 * length_units;
+    // SAFETY: `length + 64` bytes (and 96 bytes when `length == 0`, within SLACK)
+    // at `target` are writable, and `distance` before `target` is in bounds.
+    unsafe {
+        if distance_units.wrapping_sub(1) >= 15 {
+            let src = if distance == 0 {
+                target.add(64)
+            } else {
+                target.sub(distance)
+            };
+            let v0 = vector::load(src);
+            let v1 = vector::load(src.add(16));
+            vector::store(target, v0);
+            vector::store(target.add(16), v1);
+            if length > 32 {
+                let mut done = 32;
+                while done < length {
+                    vector::store(target.add(done), vector::load(src.add(done)));
+                    done += 16;
+                }
+            }
+        } else if distance >= 16 {
+            // 8 <= distance_units <= 15: first 16 bytes don't overlap, second may.
+            let src = target.sub(distance);
+            vector::store(target, vector::load(src));
+            let mut done = 16;
+            while done < length {
+                vector::store(target.add(done), vector::load(target.add(done).sub(distance)));
+                done += 16;
+            }
+        } else {
+            copy_bytes_short(simd, target, distance, length);
         }
     }
 }
@@ -547,7 +655,7 @@ impl Unit for u8 {
     #[inline(always)]
     unsafe fn copy_match(simd: impl Simd, target: *mut Self, distance: usize, length: usize) {
         // SAFETY: guaranteed by the caller.
-        unsafe { copy_bytes::<_, 32>(simd, target, distance, length) }
+        unsafe { copy_bytes_u8(simd, target, distance, length) }
     }
 }
 
@@ -573,7 +681,7 @@ impl Unit for u16 {
     #[inline(always)]
     unsafe fn copy_match(simd: impl Simd, target: *mut Self, distance: usize, length: usize) {
         // SAFETY: guaranteed by the caller.
-        unsafe { copy_bytes::<_, 64>(simd, target.cast(), 2 * distance, 2 * length) }
+        unsafe { copy_bytes_u16(simd, target.cast(), distance, length) }
     }
 }
 
@@ -685,6 +793,8 @@ pub(crate) struct GzDecoder<R, T = u8> {
     litlen: Vec<u32>,
     offsets: Vec<u32>,
     fused: Box<[u64; FUSED]>,
+    /// Whether the current block has enough matches to skip the literal-only branch.
+    match_heavy: bool,
     /// The end of the previous chunk: `history` bytes at the end.
     window: Vec<T>,
     history: usize,
@@ -719,6 +829,7 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
             litlen: vec![0; LITLEN_ENOUGH],
             offsets: vec![0; OFFSET_ENOUGH],
             fused: Box::new([0; FUSED]),
+            match_heavy: false,
             window: vec![T::default(); WINDOW],
             history: 0,
             floor: WINDOW,
@@ -1151,7 +1262,7 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
             true,
         )
         .map_err(|_| "invalid distances set")?;
-        fuse(&mut self.fused, &self.litlen, &self.offsets);
+        self.match_heavy = fuse(&mut self.fused, &self.litlen, &self.offsets);
         self.state = State::Coded;
         Ok(())
     }
@@ -1243,12 +1354,21 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
         limit: usize,
     ) -> Result<Fast, &'static str> {
         let mut lane = Lane::new(self, chunk, *out, limit);
-        let result = vectorized!(simd => loop {
-            // SAFETY: the decoder's buffers and the chunk are not used meanwhile.
-            if let Some(end) = unsafe { lane.iteration(simd) } {
-                break end;
-            }
-        });
+        let result = if self.match_heavy {
+            vectorized!(simd => loop {
+                // SAFETY: the decoder's buffers and the chunk are not used meanwhile.
+                if let Some(end) = unsafe { lane.iteration::<true>(simd) } {
+                    break end;
+                }
+            })
+        } else {
+            vectorized!(simd => loop {
+                // SAFETY: the decoder's buffers and the chunk are not used meanwhile.
+                if let Some(end) = unsafe { lane.iteration::<false>(simd) } {
+                    break end;
+                }
+            })
+        };
         lane.leave(self, out);
         result
     }
@@ -1288,20 +1408,36 @@ pub(crate) fn advance_two<R: Read, T: Unit>(
                 return Ok((1, step));
             }
         }
+        let match_heavy = first.match_heavy && second.match_heavy;
         let mut one = Lane::new(first, first_chunk, *first_out, limits[0]);
         let mut two = Lane::new(second, second_chunk, *second_out, limits[1]);
-        let (ended, result) = vectorized!(simd => loop {
-            // SAFETY: the decoders' buffers and the chunks are not used
-            // meanwhile.
-            unsafe {
-                if let Some(end) = one.iteration(simd) {
-                    break (0, end);
+        let (ended, result) = if match_heavy {
+            vectorized!(simd => loop {
+                // SAFETY: the decoders' buffers and the chunks are not used
+                // meanwhile.
+                unsafe {
+                    if let Some(end) = one.iteration::<true>(simd) {
+                        break (0, end);
+                    }
+                    if let Some(end) = two.iteration::<true>(simd) {
+                        break (1, end);
+                    }
                 }
-                if let Some(end) = two.iteration(simd) {
-                    break (1, end);
+            })
+        } else {
+            vectorized!(simd => loop {
+                // SAFETY: the decoders' buffers and the chunks are not used
+                // meanwhile.
+                unsafe {
+                    if let Some(end) = one.iteration::<false>(simd) {
+                        break (0, end);
+                    }
+                    if let Some(end) = two.iteration::<false>(simd) {
+                        break (1, end);
+                    }
                 }
-            }
-        });
+            })
+        };
         if let Fast::EndOfBlock = result.map_err(invalid)? {
             let ended = if ended == 0 { &mut *first } else { &mut *second };
             ended.state = ended.after_block();
@@ -1364,7 +1500,10 @@ impl<T: Unit> Lane<T> {
     /// The buffers of the decoder and the chunk are still where they were, and
     /// nothing else uses them.
     #[inline(always)]
-    unsafe fn iteration(&mut self, simd: impl Simd) -> Option<Result<Fast, &'static str>> {
+    unsafe fn iteration<const MATCH_HEAVY: bool>(
+        &mut self,
+        simd: impl Simd,
+    ) -> Option<Result<Fast, &'static str>> {
         // SAFETY (for all of the below): `position <= last` at the start of
         // an iteration, and an iteration refills at most twice, moving
         // `position` by at most 7 bytes each time; every 8-byte read is
@@ -1429,9 +1568,21 @@ impl<T: Unit> Lane<T> {
                 self.count -= all;
             };
         }
-        if entry & (UNFUSED | MATCH) == 0 {
-            literals!();
-            entry = lookup!();
+        if MATCH_HEAVY {
+            // Two fused steps per refill: after `refill!()`, `count >= 56`
+            // bits, and a fused step uses at most `FUSED_BITS + 13 <= 25`
+            // bits, leaving at least 31 bits for a second fused step without
+            // putting `position -> load(input)` on every step's critical path.
+            if entry & UNFUSED == 0 {
+                step!();
+                entry = lookup!();
+                if entry & UNFUSED == 0 {
+                    step!();
+                    return None;
+                }
+                refill!();
+            }
+        } else {
             if entry & (UNFUSED | MATCH) == 0 {
                 literals!();
                 entry = lookup!();
@@ -1440,16 +1591,20 @@ impl<T: Unit> Lane<T> {
                     entry = lookup!();
                     if entry & (UNFUSED | MATCH) == 0 {
                         literals!();
-                        return None;
+                        entry = lookup!();
+                        if entry & (UNFUSED | MATCH) == 0 {
+                            literals!();
+                            return None;
+                        }
                     }
                 }
+                refill!();
             }
-            refill!();
-        }
-        // At most 25 bits.
-        if entry & UNFUSED == 0 {
-            step!();
-            return None;
+            // At most 25 bits.
+            if entry & UNFUSED == 0 {
+                step!();
+                return None;
+            }
         }
         // One symbol, or a length and its distance, the long way: at
         // most 20 bits for a length and 28 for the distance, of the 56 a

@@ -40,25 +40,42 @@ pub(crate) const RECORD_SLACK: usize = 32;
 /// Updates per group, on average.
 const GROUP_UPDATES: usize = 8 * 1024;
 /// Groups of a bin, at most: one stream each is written to while expanding.
-/// The cache line each stream writes to next stays in the L1 cache: 128 KiB
-/// on Apple's cores, 32 to 64 KiB on x86 and other Arm cores.
+/// 512 keeps group sizes under L1/L2 on Apple Silicon's 16 KiB pages, while
+/// 128 avoids L1 dTLB thrashing on 4 KiB-page x86 targets.
 const MAX_GROUPS: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
     512
 } else {
-    256
+    128
 };
 const MIN_GROUPS: usize = 16;
+/// Group sizes above this are pre-split into L1d-resident tiles before
+/// bucket-dividing and sorting (triggers on 32 KiB-L1d x86 targets and on
+/// unusually large groups on Apple Silicon).
+const TILE_THRESHOLD: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+    32 * 1024
+} else {
+    4 * 1024
+};
+const TILE_TARGET: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+    8 * 1024
+} else {
+    2 * 1024
+};
 /// Updates per bucket when a group is sorted, on average, or fewer.
 const UPDATES_PER_BUCKET: usize = 2;
-/// Rounds of exchanges between neighbours before the insertion sort.
-const EXCHANGES: usize = 4;
 /// A bucket of more updates than this is sorted on its own.
 const LARGE_BUCKET: u32 = 24;
 
 /// Records in a part of the merger, on average.
 const PART_RECORDS: usize = 4 * 1024;
 /// Parts of the merger at most, and records a part has room for at least.
-const MAX_PARTS: usize = 1024;
+/// 1024 keeps each part's hash table + entries inside Apple Silicon's 128 KiB
+/// L1d; 256 balances L1 dTLB pressure and L2 fit on 4 KiB-page x86 targets.
+const MAX_PARTS: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+    1024
+} else {
+    256
+};
 const MIN_PART: usize = if cfg!(test) { 8 } else { 256 };
 
 /// The low bit of every two-bit base.
@@ -175,6 +192,52 @@ pub(crate) trait Update: Copy + Ord + Send {
     fn low_bits(group_bits: u32, weight_bits: u32) -> u32;
     /// Sort `updates` into `sorted`, as long.
     fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>);
+    /// Sort `updates` (of `group`) and sum equal keys into `keys`/`counts`.
+    #[inline(always)]
+    fn count_group<const KEYS: bool>(
+        updates: &[Self],
+        sorted: &mut Vec<Self>,
+        _tile: &mut Vec<Self>,
+        buckets: &mut Vec<u32>,
+        keys: &mut Vec<Self>,
+        counts: &mut Vec<u64>,
+        group: u64,
+        group_bits: u32,
+        weight_bits: u32,
+    ) -> usize {
+        let length = updates.len();
+        grow(sorted, length + 1, Self::ZERO);
+        Self::sort(updates, &mut sorted[..length], buckets);
+        if KEYS {
+            grow(keys, length, Self::ZERO);
+        }
+        grow(counts, length, 0);
+        sorted[length] = sorted[length - 1].flipped();
+        let weight_mask = u64::MAX >> (64 - weight_bits);
+        let sorted = &sorted[..length + 1];
+        let (keys, counts) = (&mut keys[..], &mut counts[..length]);
+        let (mut found, mut run) = (0_usize, 0_u64);
+        let mut update = sorted[0];
+        for &next in &sorted[1..] {
+            run = run.wrapping_add(update.last() & weight_mask);
+            let ended = !update.same_key(&next, weight_bits);
+            debug_assert!(found < length);
+            // SAFETY: at most one entry has been kept for each update before this one.
+            unsafe {
+                if KEYS {
+                    *keys.get_unchecked_mut(found) = update.kept(group, weight_bits);
+                }
+                *counts.get_unchecked_mut(found) = run;
+            }
+            found += usize::from(ended);
+            run = std::hint::select_unpredictable(ended, 0, run);
+            update = next;
+        }
+        if KEYS {
+            Self::restore(&mut keys[..found], group, group_bits, weight_bits);
+        }
+        found
+    }
     /// What to keep of an update until [`Update::restore`]: for a key that is
     /// one word, already the key.
     fn kept(self, group: u64, weight_bits: u32) -> Self;
@@ -212,6 +275,30 @@ impl Update for u64 {
     #[inline(always)]
     fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>) {
         sort_updates_with(updates, sorted, buckets);
+    }
+
+    #[inline(always)]
+    fn count_group<const KEYS: bool>(
+        updates: &[Self],
+        sorted: &mut Vec<Self>,
+        tile: &mut Vec<Self>,
+        buckets: &mut Vec<u32>,
+        keys: &mut Vec<Self>,
+        counts: &mut Vec<u64>,
+        group: u64,
+        _group_bits: u32,
+        weight_bits: u32,
+    ) -> usize {
+        count_u64_group::<KEYS>(
+            updates,
+            sorted,
+            tile,
+            buckets,
+            keys,
+            counts,
+            group,
+            weight_bits,
+        )
     }
 
     #[inline(always)]
@@ -285,6 +372,8 @@ impl Keys for Mixed {
         debug_assert!(kmers <= MAX_RUN && updates.groups.len() >= 1 << (key_bits(k) - low_bits));
         let mut left = kmers;
         let mut index = 0;
+        let mut groups_ptr = updates.groups.as_mut_ptr();
+        let mut arena_ptr = updates.arena.as_mut_ptr();
         loop {
             let mut bases = after(index);
             for _ in 0..left.min(32) {
@@ -308,10 +397,22 @@ impl Keys for Mixed {
                 }
                 // The group bits leave at the top.
                 let update = (mixed << weight_bits) | weight;
-                // SAFETY: a mixed key has `key_bits(k)` bits, which leaves
-                // `low_bits` fewer for the index: it is below the number of
-                // groups.
-                unsafe { updates.push((mixed >> low_bits) as usize, update)? };
+                let g = (mixed >> low_bits) as usize;
+                // SAFETY: `g < updates.groups.len()`, and hoisting `groups_ptr`
+                // and `arena_ptr` avoids reloading both pointers and `group.next`
+                // on every k-mer due to `&mut Updates` aliasing.
+                unsafe {
+                    let group = &mut *groups_ptr.add(g);
+                    let next = group.next;
+                    if next != group.end {
+                        *arena_ptr.add(next) = update;
+                        group.next = next + 1;
+                    } else {
+                        updates.overflow(g, update)?;
+                        groups_ptr = updates.groups.as_mut_ptr();
+                        arena_ptr = updates.arena.as_mut_ptr();
+                    }
+                }
             }
             if left <= 32 {
                 return Ok(());
@@ -361,6 +462,8 @@ struct GroupScratch<U> {
     /// Its updates where they are not already together, and once sorted.
     joined: Vec<U>,
     sorted: Vec<U>,
+    /// L1-resident tile scratch when pre-splitting large groups.
+    tile: Vec<U>,
     buckets: Vec<u32>,
     /// Its distinct keys, and their counts.
     keys: Vec<U>,
@@ -386,6 +489,7 @@ impl<K: Keys, const R: usize> Updates<K, R> {
             scratch: GroupScratch {
                 joined: Vec::new(),
                 sorted: Vec::new(),
+                tile: Vec::new(),
                 buckets: Vec::new(),
                 keys: Vec::new(),
                 counts: Vec::new(),
@@ -457,6 +561,7 @@ impl<K: Keys, const R: usize> Updates<K, R> {
             + overflow
             + scratch.joined.capacity()
             + scratch.sorted.capacity()
+            + scratch.tile.capacity()
             + scratch.keys.capacity();
         let other = 8 * scratch.counts.capacity() + 4 * scratch.buckets.capacity();
         (size_of::<K::Update>() * updates + other) as u64
@@ -495,17 +600,57 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     pub(crate) fn merge_block(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
         let k = self.keys.k();
         vectorized!(_simd => {
-            for_each_record(block, k, |kmers, words| {
-                let entry = Entry::new(words, kmers, k);
-                merger.add(entry, |entry| self.add_merged(entry))
-            })
+            if R == 3 {
+                // Fast 2-word (24-byte) merger path for k <= 32: >99% of
+                // super-k-mers fit in 64 bases (2 words). Rare longer records
+                // expand directly without inflating every merger entry to 32B.
+                let end = block.len() - RECORD_SLACK;
+                let mut at = 0;
+                while at < end {
+                    // SAFETY: `at < end`, and `RECORD_SLACK == 32` follows `end`.
+                    let kmers =
+                        usize::from(unsafe { *block.get_unchecked(at) } & (MAX_RUN - 1) as u8) + 1;
+                    let next = at + record_bytes(kmers, k);
+                    if next > end {
+                        return Err(invalid("truncated record in the temporary bin file"));
+                    }
+                    let bases_ptr = unsafe { block.as_ptr().add(at + 1) };
+                    let w0 = unsafe { u64::from_be(bases_ptr.cast::<u64>().read_unaligned()) };
+                    let w1 = unsafe { u64::from_be(bases_ptr.add(8).cast::<u64>().read_unaligned()) };
+                    if kmers + k - 1 <= 64 {
+                        let entry = Entry::<2>::new(&[w0, w1], kmers, k);
+                        merger.add2(entry, |entry| self.add_merged2(entry))?;
+                    } else {
+                        let w2 =
+                            unsafe { u64::from_be(bases_ptr.add(16).cast::<u64>().read_unaligned()) };
+                        let mut words = [0u64; R];
+                        words[0] = w0;
+                        words[1] = w1;
+                        words[2] = w2;
+                        self.add(&words, kmers, 1)?;
+                    }
+                    at = next;
+                }
+                Ok(())
+            } else {
+                for_each_record(block, k, |kmers, words| {
+                    let entry = Entry::new(words, kmers, k);
+                    merger.add(entry, |entry| self.add_merged(entry))
+                })
+            }
         })
     }
 
     /// Add the k-mers of all the records that `merger` still holds.
     #[inline(never)]
     pub(crate) fn finish_merging(&mut self, merger: &mut Merger<R>) -> Result<(), Error> {
-        vectorized!(_simd => merger.finish(|entry| self.add_merged(entry)))
+        vectorized!(_simd => {
+            if R == 3 {
+                merger.finish2(|entry| self.add_merged2(entry))
+            } else {
+                merger.finish(|entry| self.add_merged(entry))
+            }
+        })
     }
 
     /// Add the `kmers` k-mers of a record, with `copies` occurrences each.
@@ -524,7 +669,16 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     /// Add the k-mers of a merged record.
     #[inline(always)]
     fn add_merged(&mut self, entry: &Entry<R>) -> Result<(), Error> {
-        self.add(&entry.words, entry.kmers(), entry.copies >> 8)
+        self.add(&entry.words, entry.kmers(), entry.copy_count())
+    }
+
+    /// Add the k-mers of a compact 2-word merged record (`R == 3`).
+    #[inline(always)]
+    fn add_merged2(&mut self, entry: &Entry<2>) -> Result<(), Error> {
+        let mut words = [0u64; R];
+        words[0] = entry.words[0];
+        words[1] = entry.words[1];
+        self.add(&words, entry.kmers(), entry.copy_count())
     }
 
     #[cold]
@@ -722,48 +876,28 @@ impl<U: Update> GroupScratch<U> {
         group_bits: u32,
         weight_bits: u32,
     ) -> usize {
-        let length = self.sort_with(stored, overflow);
-        if length == 0 {
+        let updates = if overflow.is_empty() {
+            stored
+        } else {
+            self.joined.clear();
+            self.joined.extend_from_slice(stored);
+            self.joined.extend_from_slice(overflow);
+            &self.joined
+        };
+        if updates.is_empty() {
             return 0;
         }
-        if KEYS {
-            grow(&mut self.keys, length, U::ZERO);
-        }
-        grow(&mut self.counts, length, 0);
-        // A key that differs from the last one ends it.
-        self.sorted[length] = self.sorted[length - 1].flipped();
-        let weight_mask = u64::MAX >> (64 - weight_bits);
-        let sorted = &self.sorted[..length + 1];
-        let (keys, counts) = (&mut self.keys[..], &mut self.counts[..length]);
-        // Every update is stored with the weight up to it, and kept if the
-        // next has another key: whether it does is data, not a branch.
-        let (mut found, mut total) = (0_usize, 0_u64);
-        let mut update = sorted[0];
-        for &next in &sorted[1..] {
-            total = total.wrapping_add(update.last() & weight_mask);
-            debug_assert!(found < length);
-            // SAFETY: at most one entry has been kept for each of the
-            // updates before this one, so `found` is below their number.
-            unsafe {
-                if KEYS {
-                    *keys.get_unchecked_mut(found) = update.kept(group, weight_bits);
-                }
-                *counts.get_unchecked_mut(found) = total;
-            }
-            found += usize::from(!update.same_key(&next, weight_bits));
-            update = next;
-        }
-        // Counts are the differences between the totals.
-        let mut previous = 0;
-        for count in &mut counts[..found] {
-            let total = *count;
-            *count = total.wrapping_sub(previous);
-            previous = total;
-        }
-        if KEYS {
-            U::restore(&mut keys[..found], group, group_bits, weight_bits);
-        }
-        found
+        U::count_group::<KEYS>(
+            updates,
+            &mut self.sorted,
+            &mut self.tile,
+            &mut self.buckets,
+            &mut self.keys,
+            &mut self.counts,
+            group,
+            group_bits,
+            weight_bits,
+        )
     }
 
     /// Keep only those of the first `found` keys whose counts match `filter`.
@@ -779,6 +913,266 @@ impl<U: Update> GroupScratch<U> {
             kept += usize::from(count >= least && count <= most);
         }
         kept
+    }
+}
+
+/// Sort a `u64` group and sum equal keys using L1d-resident tiling for large
+/// groups, O(n) 3-way repeat-bucket partitioning, and key-ordered fused `sort4`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn count_u64_group<const KEYS: bool>(
+    updates: &[u64],
+    sorted: &mut Vec<u64>,
+    tile: &mut Vec<u64>,
+    buckets: &mut Vec<u32>,
+    keys: &mut Vec<u64>,
+    counts: &mut Vec<u64>,
+    group: u64,
+    weight_bits: u32,
+) -> usize {
+    let length = updates.len();
+    if KEYS {
+        grow(keys, length, 0);
+    }
+    grow(counts, length, 0);
+    let key_bits = 64 - weight_bits;
+    // Tile large groups into L1d-resident slices when at least 3 key bits exist
+    // above the weight so equal keys never split across tiles.
+    if length > TILE_THRESHOLD && key_bits >= 3 {
+        let max_tiles = 1usize << key_bits.saturating_sub(1).min(5);
+        let tiles = (length / TILE_TARGET)
+            .next_power_of_two()
+            .clamp(4, max_tiles);
+        let tile_bits = tiles.trailing_zeros();
+        let tile_shift = 64 - tile_bits;
+        let mut starts = [0u32; 33];
+        for &u in updates {
+            // SAFETY: `u >> tile_shift < tiles <= 32`.
+            unsafe { *starts.get_unchecked_mut((u >> tile_shift) as usize + 1) += 1 };
+        }
+        let mut total = 0u32;
+        for slot in &mut starts[..=tiles] {
+            total += *slot;
+            *slot = total;
+        }
+        let ends = starts;
+        grow(sorted, length, 0);
+        for &u in updates {
+            // SAFETY: `b < tiles` and `*cursor < length`.
+            unsafe {
+                let cursor = starts.get_unchecked_mut((u >> tile_shift) as usize);
+                *sorted.get_unchecked_mut(*cursor as usize) = u;
+                *cursor += 1;
+            }
+        }
+        let mut found = 0;
+        let mut begin = 0usize;
+        for &end in &ends[1..=tiles] {
+            let end = end as usize;
+            let n = end - begin;
+            if n == 0 {
+                continue;
+            }
+            grow(tile, n + 1, 0);
+            sort_u64_for_count(&sorted[begin..end], &mut tile[..n], buckets, tile_bits, weight_bits);
+            found = emit_u64_runs::<KEYS>(tile, n, group, weight_bits, keys, counts, found);
+            begin = end;
+        }
+        return found;
+    }
+    grow(sorted, length + 1, 0);
+    sort_u64_for_count(updates, &mut sorted[..length], buckets, 0, weight_bits);
+    emit_u64_runs::<KEYS>(sorted, length, group, weight_bits, keys, counts, 0)
+}
+
+/// Emit distinct keys and summed counts from a key-sorted slice `sorted[..n]`,
+/// appending at `found` and returning the updated count.
+#[inline(always)]
+fn emit_u64_runs<const KEYS: bool>(
+    sorted: &mut [u64],
+    n: usize,
+    group: u64,
+    weight_bits: u32,
+    keys: &mut [u64],
+    counts: &mut [u64],
+    mut found: usize,
+) -> usize {
+    sorted[n] = !sorted[n - 1];
+    let weight_mask = u64::MAX >> (64 - weight_bits);
+    let group_hi = group << (64 - weight_bits);
+    let mut run = 0_u64;
+    let mut update = sorted[0];
+    for &next in &sorted[1..=n] {
+        run = run.wrapping_add(update & weight_mask);
+        let ended = (update ^ next) >> weight_bits != 0;
+        // SAFETY: `found < total_updates <= keys.len(), counts.len()`.
+        unsafe {
+            if KEYS {
+                *keys.get_unchecked_mut(found) = group_hi | (update >> weight_bits);
+            }
+            *counts.get_unchecked_mut(found) = run;
+        }
+        found += usize::from(ended);
+        run = std::hint::select_unpredictable(ended, 0, run);
+        update = next;
+    }
+    found
+}
+
+/// Partition a large bucket (> `LARGE_BUCKET`) by key (`x >> weight_bits`).
+/// Equal keys (e.g. repetitive k-mers) are grouped in O(n) without sorting
+/// them by their irrelevant weight bits.
+#[cold]
+#[inline(never)]
+fn sort_large_bucket_by_key(bucket: &mut [u64], weight_bits: u32) {
+    let pivot = bucket[bucket.len() / 2] >> weight_bits;
+    let (mut lt, mut i, mut gt) = (0, 0, bucket.len());
+    while i < gt {
+        let key = bucket[i] >> weight_bits;
+        if key < pivot {
+            bucket.swap(lt, i);
+            lt += 1;
+            i += 1;
+        } else if key > pivot {
+            gt -= 1;
+            bucket.swap(i, gt);
+        } else {
+            i += 1;
+        }
+    }
+    if lt > 1 {
+        bucket[..lt].sort_unstable();
+    }
+    if gt + 1 < bucket.len() {
+        bucket[gt..].sort_unstable();
+    }
+}
+
+/// Sort `updates` into `sorted` by key (`x >> weight_bits`), skipping top
+/// `prefix_bits` already shared by every element in the tile.
+#[inline(always)]
+fn sort_u64_for_count(
+    updates: &[u64],
+    sorted: &mut [u64],
+    counts: &mut Vec<u32>,
+    prefix_bits: u32,
+    weight_bits: u32,
+) {
+    debug_assert_eq!(updates.len(), sorted.len());
+    let n = sorted.len();
+    if n <= 32 {
+        sorted.copy_from_slice(updates);
+        insertion_sort(sorted);
+        return;
+    }
+    let avail = (64 - weight_bits).saturating_sub(prefix_bits);
+    let bits = (n / UPDATES_PER_BUCKET)
+        .next_power_of_two()
+        .trailing_zeros()
+        .min(20)
+        .min(avail.max(1));
+    let shift = 64 - bits;
+    let buckets = 1usize << bits;
+    counts.clear();
+    counts.resize(buckets + 1, 0);
+    for &update in updates {
+        let b = ((update << prefix_bits) >> shift) as usize;
+        // SAFETY: `b < buckets`.
+        unsafe { *counts.get_unchecked_mut(b + 1) += 1 };
+    }
+    let mut largest = 0u32;
+    let mut total = 0u32;
+    for count in counts.iter_mut() {
+        largest = largest.max(*count);
+        total += *count;
+        *count = total;
+    }
+    for &update in updates {
+        let b = ((update << prefix_bits) >> shift) as usize;
+        // SAFETY: `b < buckets` and `*cursor < n`.
+        unsafe {
+            let cursor = counts.get_unchecked_mut(b);
+            *sorted.get_unchecked_mut(*cursor as usize) = update;
+            *cursor += 1;
+        }
+    }
+    if largest > LARGE_BUCKET {
+        let mut begin = 0u32;
+        for &end in &counts[..buckets] {
+            if end - begin > LARGE_BUCKET {
+                sort_large_bucket_by_key(&mut sorted[begin as usize..end as usize], weight_bits);
+            }
+            begin = end;
+        }
+    }
+    #[inline(always)]
+    fn sort4(mut a: u64, mut b: u64, mut c: u64, mut d: u64) -> (u64, u64, u64, u64) {
+        (a, b) = (a.min(b), a.max(b));
+        (c, d) = (c.min(d), c.max(d));
+        (a, c) = (a.min(c), a.max(c));
+        (b, d) = (b.min(d), b.max(d));
+        (b, c) = (b.min(c), b.max(c));
+        (a, b, c, d)
+    }
+    #[cold]
+    #[inline(never)]
+    fn fix_quad_by_key(sorted: &mut [u64], start: usize, weight_bits: u32) -> u64 {
+        for index in start..start + 4 {
+            let value = sorted[index];
+            let key = value >> weight_bits;
+            let mut at = index;
+            while at > 0 && (sorted[at - 1] >> weight_bits) > key {
+                sorted[at] = sorted[at - 1];
+                at -= 1;
+            }
+            sorted[at] = value;
+        }
+        sorted[start + 3] >> weight_bits
+    }
+    let (a0, b0, c0, d0) = sort4(sorted[0], sorted[1], sorted[2], sorted[3]);
+    sorted[0] = a0;
+    sorted[1] = b0;
+    let mut prev_key = b0 >> weight_bits;
+    let mut carry = (c0, d0);
+    let mut pos = 4;
+    while pos + 4 <= n {
+        // SAFETY: `pos + 4 <= n` and `pos >= 4`.
+        let (a, b, c, d) = unsafe {
+            sort4(
+                *sorted.get_unchecked(pos),
+                *sorted.get_unchecked(pos + 1),
+                *sorted.get_unchecked(pos + 2),
+                *sorted.get_unchecked(pos + 3),
+            )
+        };
+        let (x0, x1, x2, x3) = sort4(carry.0, carry.1, a, b);
+        let dst = pos - 2;
+        unsafe {
+            *sorted.get_unchecked_mut(dst) = x0;
+            *sorted.get_unchecked_mut(dst + 1) = x1;
+            *sorted.get_unchecked_mut(dst + 2) = x2;
+            *sorted.get_unchecked_mut(dst + 3) = x3;
+        }
+        if (x0 >> weight_bits) < prev_key {
+            prev_key = fix_quad_by_key(sorted, dst, weight_bits);
+        } else {
+            prev_key = x3 >> weight_bits;
+        }
+        carry = (c, d);
+        pos += 4;
+    }
+    let tail = pos - 2;
+    sorted[tail] = carry.0;
+    sorted[tail + 1] = carry.1;
+    for index in tail..n {
+        let value = sorted[index];
+        let key = value >> weight_bits;
+        let mut at = index;
+        while at > 0 && (sorted[at - 1] >> weight_bits) > key {
+            sorted[at] = sorted[at - 1];
+            at -= 1;
+        }
+        sorted[at] = value;
     }
 }
 
@@ -847,12 +1241,78 @@ fn sort_updates_with(updates: &[u64], sorted: &mut [u64], counts: &mut Vec<u32>)
             begin = end;
         }
     }
-    for round in 0..EXCHANGES {
-        for pair in sorted[round % 2..].chunks_exact_mut(2) {
-            (pair[0], pair[1]) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
-        }
+    #[inline(always)]
+    fn sort4(mut a: u64, mut b: u64, mut c: u64, mut d: u64) -> (u64, u64, u64, u64) {
+        (a, b) = (a.min(b), a.max(b));
+        (c, d) = (c.min(d), c.max(d));
+        (a, c) = (a.min(c), a.max(c));
+        (b, d) = (b.min(d), b.max(d));
+        (b, c) = (b.min(c), b.max(c));
+        (a, b, c, d)
     }
-    insertion_sort(sorted);
+    #[cold]
+    #[inline(never)]
+    fn fix_quad(sorted: &mut [u64], start: usize) -> u64 {
+        for index in start..start + 4 {
+            let value = sorted[index];
+            let mut at = index;
+            while at > 0 && sorted[at - 1] > value {
+                sorted[at] = sorted[at - 1];
+                at -= 1;
+            }
+            sorted[at] = value;
+        }
+        sorted[start + 3]
+    }
+    // Single-pass fused 4-element sorting network (offset 0 + offset 2 in
+    // registers) with online boundary invariant check: maintains `sorted[..pos]`
+    // completely sorted on the fly, eliminating both the second sort4 pass and
+    // the full insertion_sort scan across the array.
+    let n = sorted.len();
+    let (a0, b0, c0, d0) = sort4(sorted[0], sorted[1], sorted[2], sorted[3]);
+    sorted[0] = a0;
+    sorted[1] = b0;
+    let mut prev_max = b0;
+    let mut carry = (c0, d0);
+    let mut pos = 4;
+    while pos + 4 <= n {
+        // SAFETY: `pos + 4 <= n`, and `pos >= 4` so `pos - 2 .. pos + 2` is in bounds.
+        let (a, b, c, d) = unsafe {
+            sort4(
+                *sorted.get_unchecked(pos),
+                *sorted.get_unchecked(pos + 1),
+                *sorted.get_unchecked(pos + 2),
+                *sorted.get_unchecked(pos + 3),
+            )
+        };
+        let (x0, x1, x2, x3) = sort4(carry.0, carry.1, a, b);
+        let dst = pos - 2;
+        unsafe {
+            *sorted.get_unchecked_mut(dst) = x0;
+            *sorted.get_unchecked_mut(dst + 1) = x1;
+            *sorted.get_unchecked_mut(dst + 2) = x2;
+            *sorted.get_unchecked_mut(dst + 3) = x3;
+        }
+        if x0 < prev_max {
+            prev_max = fix_quad(sorted, dst);
+        } else {
+            prev_max = x3;
+        }
+        carry = (c, d);
+        pos += 4;
+    }
+    let tail = pos - 2;
+    sorted[tail] = carry.0;
+    sorted[tail + 1] = carry.1;
+    for index in tail..n {
+        let value = sorted[index];
+        let mut at = index;
+        while at > 0 && sorted[at - 1] > value {
+            sorted[at] = sorted[at - 1];
+            at -= 1;
+        }
+        sorted[at] = value;
+    }
 }
 
 #[inline(always)]
@@ -880,6 +1340,10 @@ struct Entry<const R: usize> {
 }
 
 const COPY: u64 = 1 << 8;
+/// Bits of `Entry::copies` holding the copy count (40 bits; up to 2^40 - 1
+/// copies per bin). Bits 48..64 cache the low 16 bits of the record's hash so
+/// `Merger::merge_with` does not hash every record a second time.
+const COPIES_MASK: u64 = 0x0000_ffff_ffff_ff00;
 
 impl<const R: usize> Entry<R> {
     /// For every number of bases, the bits they occupy in a record's words.
@@ -914,6 +1378,25 @@ impl<const R: usize> Entry<R> {
         (self.copies & (COPY - 1)) as usize + 1
     }
 
+    /// How many copies of the record have been merged.
+    #[inline(always)]
+    fn copy_count(&self) -> u64 {
+        (self.copies & COPIES_MASK) >> 8
+    }
+
+    /// Cache the low 16 bits of `hash` in the top 16 bits of `copies`.
+    #[inline(always)]
+    fn with_cached_hash(mut self, hash: u64) -> Self {
+        self.copies = (self.copies & !0xffff_0000_0000_0000) | (hash << 48);
+        self
+    }
+
+    /// The cached low 16 bits of the hash.
+    #[inline(always)]
+    fn cached_hash(&self) -> usize {
+        (self.copies >> 48) as usize
+    }
+
     /// A hash of folded products of pairs of words, each mixed with a
     /// constant.
     #[inline(always)]
@@ -924,6 +1407,9 @@ impl<const R: usize> Entry<R> {
             (product as u64) ^ (product >> 64) as u64
         };
         let (words, kmers) = (&self.words, (self.copies & (COPY - 1)) << 7);
+        if R == 2 {
+            return fold(words[0], words[1] ^ kmers);
+        }
         if R == 3 {
             return fold(words[0], words[1] ^ words[2].rotate_left(23) ^ kmers);
         }
@@ -945,7 +1431,7 @@ impl<const R: usize> Entry<R> {
     /// Add the copies of `other`, the same record.
     #[inline(always)]
     fn add_copies(&mut self, other: &Self) {
-        self.copies += other.copies & !(COPY - 1);
+        self.copies += other.copies & COPIES_MASK;
     }
 }
 
@@ -958,7 +1444,10 @@ impl<const R: usize> Entry<R> {
 /// separately.
 pub(crate) struct Merger<const R: usize = 3> {
     /// Parts of `room` entries each, of which `lengths` are in use.
+    /// When `R == 3`, `entries2` (24-byte `Entry<2>`) is used instead of
+    /// `entries` (32-byte `Entry<3>`) to shrink the working set by 25%.
     entries: Buckets<Entry<R>>,
+    entries2: Buckets<Entry<2>>,
     room: usize,
     lengths: Vec<u32>,
     part_shift: u32,
@@ -972,15 +1461,22 @@ pub(crate) struct Merger<const R: usize = 3> {
 }
 
 impl<const R: usize> Merger<R> {
+    const ENTRY_BYTES: usize = if R == 3 {
+        size_of::<Entry<2>>()
+    } else {
+        size_of::<Entry<R>>()
+    };
+
     /// A merger that takes about `bytes` bytes at most.
     pub(crate) fn new(bytes: u64) -> Self {
         Self {
             entries: Buckets::new(),
+            entries2: Buckets::new(),
             room: 0,
             lengths: Vec::new(),
             part_shift: 0,
             table: Vec::new(),
-            limit: usize::try_from(bytes / size_of::<Entry<R>>() as u64).unwrap_or(usize::MAX),
+            limit: usize::try_from(bytes / Self::ENTRY_BYTES as u64).unwrap_or(usize::MAX),
             added: 0,
             distinct: 0,
         }
@@ -988,7 +1484,7 @@ impl<const R: usize> Merger<R> {
 
     /// Bytes taken by a bin of `records` records, if there are that many.
     pub(crate) fn needed(records: u64) -> u64 {
-        (records + records / 4 + 16 * MAX_PARTS as u64) * size_of::<Entry<R>>() as u64
+        (records + records / 4 + 16 * MAX_PARTS as u64) * Self::ENTRY_BYTES as u64
     }
 
     /// Prepare for a bin of `records` records.
@@ -1002,7 +1498,12 @@ impl<const R: usize> Merger<R> {
         // A quarter more than an even share: parts are nearly even, except
         // that copies of a record are all in one.
         self.room = (records / parts * 5 / 4 + 16).clamp(MIN_PART, usize::from(u16::MAX) / 2);
-        if self.entries.len() < parts * self.room {
+        if R == 3 {
+            if self.entries2.len() < parts * self.room {
+                self.entries2 = Buckets::new();
+                self.entries2 = Buckets::zeroed(parts * self.room)?;
+            }
+        } else if self.entries.len() < parts * self.room {
             self.entries = Buckets::new();
             self.entries = Buckets::zeroed(parts * self.room)?;
         }
@@ -1014,6 +1515,106 @@ impl<const R: usize> Merger<R> {
         Ok(())
     }
 
+    /// Add a compact 2-word record (`R == 3`).
+    #[inline(always)]
+    fn add2(
+        &mut self,
+        entry: Entry<2>,
+        expand: impl FnMut(&Entry<2>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let hash = entry.hash();
+        let entry = entry.with_cached_hash(hash);
+        let part = hash.checked_shr(self.part_shift).unwrap_or(0) as usize;
+        self.added += 1;
+        // SAFETY: `part < parts` and `*length < room`.
+        unsafe {
+            let length = self.lengths.get_unchecked_mut(part);
+            *self
+                .entries2
+                .get_unchecked_mut(part * self.room + *length as usize) = entry;
+            *length += 1;
+            if (*length as usize) < self.room {
+                return Ok(());
+            }
+        }
+        self.full2(part, expand)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn full2(
+        &mut self,
+        part: usize,
+        expand: impl FnMut(&Entry<2>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let distinct = self.merge2(part);
+        self.lengths[part] = distinct as u32;
+        if distinct > self.room / 4 * 3 {
+            vectorized!(_simd => self.expand2(part, expand))?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn merge2(&mut self, part: usize) -> usize {
+        vectorized!(_simd => self.merge_with2(part))
+    }
+
+    #[inline(always)]
+    fn merge_with2(&mut self, part: usize) -> usize {
+        self.table.fill(0);
+        let mask = self.table.len() - 1;
+        let start = part * self.room;
+        let length = self.lengths[part] as usize;
+        let entries = &mut self.entries2[start..start + self.room];
+        let table = &mut self.table[..mask + 1];
+        let mut distinct = 0;
+        for index in 0..length {
+            let entry = entries[index];
+            let mut slot = entry.cached_hash() & mask;
+            loop {
+                let at = usize::from(table[slot]);
+                if at == 0 {
+                    entries[distinct] = entry;
+                    distinct += 1;
+                    table[slot] = distinct as u16;
+                    break;
+                }
+                let other = &mut entries[at - 1];
+                if other.same_record(&entry) {
+                    other.add_copies(&entry);
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+        distinct
+    }
+
+    #[inline(always)]
+    fn expand2(
+        &mut self,
+        part: usize,
+        expand: impl FnMut(&Entry<2>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let start = part * self.room;
+        let length = std::mem::take(&mut self.lengths[part]) as usize;
+        self.distinct += length as u64;
+        self.entries2[start..start + length].iter().try_for_each(expand)
+    }
+
+    #[inline(always)]
+    fn finish2(
+        &mut self,
+        mut expand: impl FnMut(&Entry<2>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        for part in 0..self.lengths.len() {
+            self.lengths[part] = self.merge2(part) as u32;
+            self.expand2(part, &mut expand)?;
+        }
+        Ok(())
+    }
+
     /// Add a record, and give `expand` those that there is no more room for.
     #[inline(always)]
     fn add(
@@ -1021,8 +1622,10 @@ impl<const R: usize> Merger<R> {
         entry: Entry<R>,
         expand: impl FnMut(&Entry<R>) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let hash = entry.hash();
+        let entry = entry.with_cached_hash(hash);
         // With one part the shift is by 64, and the product zero.
-        let part = entry.hash().checked_shr(self.part_shift).unwrap_or(0) as usize;
+        let part = hash.checked_shr(self.part_shift).unwrap_or(0) as usize;
         self.added += 1;
         // SAFETY: there are `2^(64 - part_shift)` parts, each of `room`
         // entries, and `lengths` holds no more than that.
@@ -1072,7 +1675,7 @@ impl<const R: usize> Merger<R> {
         let mut distinct = 0;
         for index in 0..length {
             let entry = entries[index];
-            let mut slot = entry.hash() as usize & mask;
+            let mut slot = entry.cached_hash() & mask;
             loop {
                 let at = usize::from(table[slot]);
                 if at == 0 {

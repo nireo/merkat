@@ -149,6 +149,8 @@ pub struct Stream<'a, 'p> {
     source: Option<PathBuf>,
     /// Threads that decompress a gzip file.
     decoders: usize,
+    /// Concurrent file-reading streams sharing the counter.
+    readers: usize,
     small: SmallFiles,
 }
 
@@ -184,13 +186,15 @@ impl<'a, 'p> Stream<'a, 'p> {
             last_report: now,
             source: None,
             decoders,
+            readers: 1,
             small: SmallFiles::default(),
         }
     }
 
     /// Share the decompressing threads with `readers - 1` other streams.
     fn with_readers(mut self, readers: usize) -> Self {
-        self.decoders = (self.decoders / readers).max(1);
+        self.readers = readers.max(1);
+        self.decoders = (self.decoders / self.readers).max(1);
         self
     }
 
@@ -424,9 +428,20 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
         return count_small_file(&mut file, counting);
     }
     #[cfg(any(unix, windows))]
-    let file = match decode_in_parallel(file, path, counting.decoders)? {
-        Ok(decoded) => return count(decoded, counting),
-        Err(file) => file,
+    let file = {
+        let coop = match &counting.counter {
+            CountSink::Parallel(input) => {
+                let avail = std::thread::available_parallelism().map_or(0, usize::from);
+                let spare = avail.saturating_sub(input.threads());
+                let extra = (spare / counting.readers).min(1);
+                Some((input.decode_hub(), extra))
+            }
+            CountSink::Serial(_) => None,
+        };
+        match decode_in_parallel(file, path, counting.decoders, coop)? {
+            Ok((decoded, _guard)) => return count_decoded_pargz(decoded, counting),
+            Err(file) => file,
+        }
     };
     #[cfg(any(unix, windows))]
     let file = match count_parts(file, metadata.len(), path, counting)? {
@@ -527,15 +542,19 @@ fn count_parts(
     Ok(None)
 }
 
-/// The decoded bytes of a large gzip file, decompressed on `decoders` threads,
-/// or else the file, at its start: also if it is BGZF, which is decompressed on
-/// as many threads without knowing that it is a file.
+/// The decoded bytes of a large gzip file, decompressed on `decoders` threads
+/// (or cooperatively on counting workers when `hub` is provided), or else the
+/// file, at its start: also if it is BGZF, which is decompressed on as many
+/// threads without knowing that it is a file.
 #[cfg(any(unix, windows))]
 fn decode_in_parallel(
     file: File,
     path: &Path,
     decoders: usize,
-) -> io::Result<Result<Decoded<pargz::ParallelDecoder>, File>> {
+    coop: Option<(std::sync::Arc<crate::parallel::DecodeHub>, usize)>,
+) -> io::Result<
+    Result<(Decoded<pargz::ParallelDecoder>, Option<crate::parallel::HelperGuard>), File>,
+> {
     // Reads of a descriptor that is shared must move it along, which those of
     // the threads do not.
     if decoders > 1 && concurrent_file(path) {
@@ -547,8 +566,23 @@ fn decode_in_parallel(
             && start.starts_with(&GZIP)
             && bgzf::member_length(&start).is_none()
         {
+            if let Some((hub, extra_threads)) = coop {
+                let active = decoders + extra_threads;
+                let skip = (active * 3 / 4).max(2);
+                let ahead = (active + 1).max(4);
+                let (decoder, helper) = pargz::ParallelDecoder::new_cooperative(
+                    file,
+                    metadata.len(),
+                    skip,
+                    ahead,
+                    extra_threads,
+                    hub.wakeup(),
+                )?;
+                let guard = hub.register(helper);
+                return Ok(Ok((Decoded::new(decoder), Some(guard))));
+            }
             let decoder = pargz::ParallelDecoder::new(file, metadata.len(), decoders)?;
-            return Ok(Ok(Decoded::new(decoder)));
+            return Ok(Ok((Decoded::new(decoder), None)));
         }
         // Looking at the start of the file has moved past it.
         #[cfg(windows)]
@@ -724,8 +758,8 @@ fn decompressed(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Se
     }
     let file = File::open(path)?;
     #[cfg(any(unix, windows))]
-    let file = match decode_in_parallel(file, path, decoders)? {
-        Ok(decoded) => return Ok(Box::new(decoded)),
+    let file = match decode_in_parallel(file, path, decoders, None)? {
+        Ok((decoded, _)) => return Ok(Box::new(decoded)),
         Err(file) => file,
     };
     decompressed_stream(file, decoders)
@@ -966,11 +1000,11 @@ impl<R: BufRead> Lines<R> {
     /// parser handles it and reports any error with the same line number.
     fn fastq_records(&mut self, counting: &mut Stream<'_, '_>) -> io::Result<()> {
         let buffer = self.reader.fill_buf()?;
-        let mut newlines = Newlines::new(buffer);
         let mut consumed = 0;
         let mut records = 0;
+        let mut expected_len = 0usize;
         let mut result = Ok(());
-        while let Some(record) = split_fastq_record(buffer, consumed, &mut newlines) {
+        while let Some(record) = parse_simple_fastq_record(buffer, consumed, &mut expected_len) {
             counting.start_record()?;
             if let Err(error) = counting.sequence(record.sequence) {
                 // Prefix the sequence line's number, as `Lines::line` does.
@@ -1026,9 +1060,95 @@ impl<R: BufRead> Lines<R> {
 
 /// Alphabetic ambiguity codes and alignment gaps break valid runs in Counter;
 /// whitespace and structural punctuation are errors.
-// Branch-free folds let LLVM validate many bytes per vector instruction.
 #[inline]
 pub(crate) fn valid_sequence(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        if bytes.len() >= 16 {
+            // SAFETY: NEON is baseline on aarch64 and all loads are in bounds.
+            unsafe {
+                let low_bit = vdupq_n_u8(0x20);
+                let a = vdupq_n_u8(b'a');
+                let n26 = vdupq_n_u8(26);
+                let dot = vdupq_n_u8(b'.');
+                let dash = vdupq_n_u8(b'-');
+                let mut ok = vdupq_n_u8(0xff);
+                let check = |v: uint8x16_t| {
+                    let folded = vorrq_u8(v, low_bit);
+                    let letter = vcltq_u8(vsubq_u8(folded, a), n26);
+                    vorrq_u8(letter, vorrq_u8(vceqq_u8(v, dot), vceqq_u8(v, dash)))
+                };
+                if bytes.len() >= 64 {
+                    let mut ok0 = vdupq_n_u8(0xff);
+                    let mut ok1 = vdupq_n_u8(0xff);
+                    let mut ok2 = vdupq_n_u8(0xff);
+                    let mut ok3 = vdupq_n_u8(0xff);
+                    let mut at = 0;
+                    while at + 64 <= bytes.len() {
+                        let v = vld1q_u8_x4(bytes.as_ptr().add(at));
+                        ok0 = vandq_u8(ok0, check(v.0));
+                        ok1 = vandq_u8(ok1, check(v.1));
+                        ok2 = vandq_u8(ok2, check(v.2));
+                        ok3 = vandq_u8(ok3, check(v.3));
+                        at += 64;
+                    }
+                    if at < bytes.len() {
+                        let v = vld1q_u8_x4(bytes.as_ptr().add(bytes.len() - 64));
+                        ok0 = vandq_u8(ok0, check(v.0));
+                        ok1 = vandq_u8(ok1, check(v.1));
+                        ok2 = vandq_u8(ok2, check(v.2));
+                        ok3 = vandq_u8(ok3, check(v.3));
+                    }
+                    let all = vandq_u8(vandq_u8(ok0, ok1), vandq_u8(ok2, ok3));
+                    return vminvq_u8(all) != 0;
+                }
+                let mut at = 0;
+                while at + 16 <= bytes.len() {
+                    ok = vandq_u8(ok, check(vld1q_u8(bytes.as_ptr().add(at))));
+                    at += 16;
+                }
+                if at < bytes.len() {
+                    ok = vandq_u8(ok, check(vld1q_u8(bytes.as_ptr().add(bytes.len() - 16))));
+                }
+                return vminvq_u8(ok) != 0;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        if bytes.len() >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64 and all loads are in bounds.
+            unsafe {
+                let low_bit = _mm_set1_epi8(0x20);
+                let sub_a = _mm_set1_epi8(b'a' as i8);
+                let bias = _mm_set1_epi8(-128_i8);
+                let limit = _mm_set1_epi8((26_u8 ^ 0x80) as i8);
+                let dot = _mm_set1_epi8(b'.' as i8);
+                let dash = _mm_set1_epi8(b'-' as i8);
+                let mut ok = _mm_set1_epi8(-1);
+                let check = |v: __m128i| {
+                    let folded = _mm_or_si128(v, low_bit);
+                    let delta = _mm_xor_si128(_mm_sub_epi8(folded, sub_a), bias);
+                    let letter = _mm_cmplt_epi8(delta, limit);
+                    _mm_or_si128(letter, _mm_or_si128(_mm_cmpeq_epi8(v, dot), _mm_cmpeq_epi8(v, dash)))
+                };
+                let mut at = 0;
+                while at + 16 <= bytes.len() {
+                    ok = _mm_and_si128(ok, check(_mm_loadu_si128(bytes.as_ptr().add(at).cast())));
+                    at += 16;
+                }
+                if at < bytes.len() {
+                    ok = _mm_and_si128(
+                        ok,
+                        check(_mm_loadu_si128(bytes.as_ptr().add(bytes.len() - 16).cast())),
+                    );
+                }
+                return _mm_movemask_epi8(ok) == 0xffff;
+            }
+        }
+    }
     bytes.iter().fold(true, |valid, &byte| {
         let folded = byte | 0x20;
         valid & ((folded.wrapping_sub(b'a') < 26) | (byte == b'.') | (byte == b'-'))
@@ -1038,6 +1158,79 @@ pub(crate) fn valid_sequence(bytes: &[u8]) -> bool {
 /// Quality scores are printable ASCII, '!' through '~'.
 #[inline]
 pub(crate) fn valid_quality(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        if bytes.len() >= 16 {
+            // SAFETY: NEON is baseline on aarch64 and all loads are in bounds.
+            unsafe {
+                let bang = vdupq_n_u8(b'!');
+                let range = vdupq_n_u8(b'~' - b'!');
+                if bytes.len() >= 64 {
+                    let mut b0 = vdupq_n_u8(0);
+                    let mut b1 = vdupq_n_u8(0);
+                    let mut b2 = vdupq_n_u8(0);
+                    let mut b3 = vdupq_n_u8(0);
+                    let mut at = 0;
+                    while at + 64 <= bytes.len() {
+                        let v = vld1q_u8_x4(bytes.as_ptr().add(at));
+                        b0 = vorrq_u8(b0, vcgtq_u8(vsubq_u8(v.0, bang), range));
+                        b1 = vorrq_u8(b1, vcgtq_u8(vsubq_u8(v.1, bang), range));
+                        b2 = vorrq_u8(b2, vcgtq_u8(vsubq_u8(v.2, bang), range));
+                        b3 = vorrq_u8(b3, vcgtq_u8(vsubq_u8(v.3, bang), range));
+                        at += 64;
+                    }
+                    if at < bytes.len() {
+                        let v = vld1q_u8_x4(bytes.as_ptr().add(bytes.len() - 64));
+                        b0 = vorrq_u8(b0, vcgtq_u8(vsubq_u8(v.0, bang), range));
+                        b1 = vorrq_u8(b1, vcgtq_u8(vsubq_u8(v.1, bang), range));
+                        b2 = vorrq_u8(b2, vcgtq_u8(vsubq_u8(v.2, bang), range));
+                        b3 = vorrq_u8(b3, vcgtq_u8(vsubq_u8(v.3, bang), range));
+                    }
+                    let all = vorrq_u8(vorrq_u8(b0, b1), vorrq_u8(b2, b3));
+                    return vmaxvq_u8(all) == 0;
+                }
+                let mut bad = vdupq_n_u8(0);
+                let mut at = 0;
+                while at + 16 <= bytes.len() {
+                    let v = vld1q_u8(bytes.as_ptr().add(at));
+                    bad = vorrq_u8(bad, vcgtq_u8(vsubq_u8(v, bang), range));
+                    at += 16;
+                }
+                if at < bytes.len() {
+                    let v = vld1q_u8(bytes.as_ptr().add(bytes.len() - 16));
+                    bad = vorrq_u8(bad, vcgtq_u8(vsubq_u8(v, bang), range));
+                }
+                return vmaxvq_u8(bad) == 0;
+            }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        if bytes.len() >= 16 {
+            // SAFETY: SSE2 is baseline on x86_64 and all loads are in bounds.
+            unsafe {
+                let bang = _mm_set1_epi8(b'!' as i8);
+                let bias = _mm_set1_epi8(-128_i8);
+                let limit = _mm_set1_epi8(((b'~' - b'!') ^ 0x80) as i8);
+                let mut bad = _mm_setzero_si128();
+                let mut at = 0;
+                while at + 16 <= bytes.len() {
+                    let v = _mm_loadu_si128(bytes.as_ptr().add(at).cast());
+                    let delta = _mm_xor_si128(_mm_sub_epi8(v, bang), bias);
+                    bad = _mm_or_si128(bad, _mm_cmpgt_epi8(delta, limit));
+                    at += 16;
+                }
+                if at < bytes.len() {
+                    let v = _mm_loadu_si128(bytes.as_ptr().add(bytes.len() - 16).cast());
+                    let delta = _mm_xor_si128(_mm_sub_epi8(v, bang), bias);
+                    bad = _mm_or_si128(bad, _mm_cmpgt_epi8(delta, limit));
+                }
+                return _mm_movemask_epi8(bad) == 0;
+            }
+        }
+    }
     bytes.iter().fold(true, |valid, &byte| {
         valid & (byte.wrapping_sub(b'!') <= b'~' - b'!')
     })
@@ -1181,6 +1374,270 @@ pub(crate) fn split_fastq_record<'a>(
         sequence_start: header_end + 1,
         end: quality_end + 1,
     })
+}
+
+#[inline(always)]
+fn find_header_newline(bytes: &[u8], from: usize) -> Option<usize> {
+    if let Some(block) = bytes[from..].first_chunk::<64>() {
+        let mask = newline_mask(block);
+        if mask != 0 {
+            return Some(from + mask.trailing_zeros() as usize);
+        }
+        return memchr::memchr(b'\n', &bytes[from + 64..]).map(|offset| from + 64 + offset);
+    }
+    memchr::memchr(b'\n', &bytes[from..]).map(|offset| from + offset)
+}
+
+/// Parse one complete, single-line FASTQ record starting at `start`, predicting
+/// fixed read length `expected_len` to skip newline scanning over sequence and
+/// quality lines. Falls back to scanning newlines for variable-length reads,
+/// CRLF, or `+comment` lines, and returns `None` for wrapped or invalid records.
+#[inline]
+fn parse_simple_fastq_record<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    expected_len: &mut usize,
+) -> Option<FastqRecord<'a>> {
+    if bytes.get(start) != Some(&b'@') {
+        return None;
+    }
+    let header_end = find_header_newline(bytes, start + 1)?;
+    let header_ok = bytes[start + 1] > b' ' && bytes[start + 1] != b'\r';
+    let len = *expected_len;
+    if len > 0 {
+        let seq_start = header_end + 1;
+        let seq_end = seq_start + len;
+        let qual_start = seq_end + 3;
+        let qual_end = qual_start + len;
+        if qual_end < bytes.len()
+            && bytes[seq_end] == b'\n'
+            && bytes[seq_end + 1] == b'+'
+            && bytes[seq_end + 2] == b'\n'
+            && bytes[qual_end] == b'\n'
+        {
+            let named = header_ok
+                || without_cr(&bytes[start + 1..header_end])
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace());
+            let sequence = &bytes[seq_start..seq_end];
+            let quality = &bytes[qual_start..qual_end];
+            // Neither valid_sequence nor valid_quality allows '\n' or '\r', so
+            // both lines are guaranteed single-line LF-terminated.
+            if named && valid_sequence(sequence) && valid_quality(quality) {
+                return Some(FastqRecord {
+                    sequence,
+                    sequence_start: seq_start,
+                    end: qual_end + 1,
+                });
+            }
+        }
+    }
+    let seq_start = header_end + 1;
+    let sequence_end = seq_start + memchr::memchr(b'\n', &bytes[seq_start..])?;
+    if bytes.get(sequence_end + 1) != Some(&b'+') {
+        return None;
+    }
+    let sep_start = sequence_end + 1;
+    let separator_end = sep_start + memchr::memchr(b'\n', &bytes[sep_start..])?;
+    let qual_start = separator_end + 1;
+    let quality_end = qual_start + memchr::memchr(b'\n', &bytes[qual_start..])?;
+    let header = without_cr(&bytes[start + 1..header_end]);
+    let sequence = without_cr(&bytes[seq_start..sequence_end]);
+    let quality = without_cr(&bytes[qual_start..quality_end]);
+    let accepted = sequence.len() == quality.len()
+        && (header_ok || header.iter().any(|byte| !byte.is_ascii_whitespace()))
+        && valid_sequence(sequence)
+        && valid_quality(quality);
+    if accepted {
+        *expected_len = sequence.len();
+        Some(FastqRecord {
+            sequence,
+            sequence_start: seq_start,
+            end: quality_end + 1,
+        })
+    } else {
+        None
+    }
+}
+
+/// Parse an entire record-aligned slice of simple FASTQ records into `(start, end)`
+/// byte offsets relative to `base`, returning `(records, bases)` iff every byte
+/// of `slice` was consumed as valid single-line FASTQ records.
+#[cfg(any(unix, windows))]
+pub(crate) fn parse_fastq_spans(
+    slice: &[u8],
+    base: usize,
+    spans: &mut Vec<(usize, usize)>,
+    expected_len: &mut usize,
+) -> Option<(u64, u64)> {
+    spans.clear();
+    let mut at = 0;
+    let mut records = 0u64;
+    let mut bases = 0u64;
+    while at < slice.len() {
+        let record = parse_simple_fastq_record(slice, at, expected_len)?;
+        spans.push((
+            base + record.sequence_start,
+            base + record.sequence_start + record.sequence.len(),
+        ));
+        records += 1;
+        bases += record.sequence.len() as u64;
+        at = record.end;
+    }
+    Some((records, bases))
+}
+
+/// Find a verified FASTQ record boundary near the end of `bytes[start..end]`
+/// by scanning backwards at most 4 KiB. Returns `cut` in `(start, end]`.
+#[cfg(any(unix, windows))]
+fn find_fastq_cut(bytes: &[u8], start: usize, end: usize, expected_len: &mut usize) -> Option<usize> {
+    let search_start = end.saturating_sub(4096).max(start);
+    let mut pos = end;
+    while pos > search_start {
+        let rel = memchr::memrchr(b'\n', &bytes[search_start..pos])?;
+        let candidate = search_start + rel + 1;
+        pos = search_start + rel;
+        if candidate <= start || candidate >= end || bytes[candidate] != b'@' {
+            continue;
+        }
+        let mut probe_len = *expected_len;
+        if let Some(first) = parse_simple_fastq_record(&bytes[..end], candidate, &mut probe_len)
+            && (first.end == end || bytes[first.end] == b'@')
+        {
+            *expected_len = probe_len;
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Minimum decoded chunk size worth dispatching to a worker thread.
+#[cfg(any(unix, windows))]
+const MIN_WORKER_FASTQ_CHUNK: usize = 64 * 1024;
+
+/// Count a `pargz`-decoded file. When the input is single-line FASTQ and
+/// counting is parallel, hand decoded chunks straight to counting workers so
+/// parsing, validation, and super-k-mer cutting run in parallel with zero copy.
+#[cfg(any(unix, windows))]
+fn count_decoded_pargz(
+    mut decoded: Decoded<pargz::ParallelDecoder>,
+    counting: &mut Stream<'_, '_>,
+) -> io::Result<()> {
+    let is_parallel = matches!(counting.counter, CountSink::Parallel(_));
+    let first = decoded.fill_buf()?.first().copied();
+    if !is_parallel || first != Some(b'@') {
+        return count(decoded, counting);
+    }
+    let recycler = decoded.source.recycler();
+    let tracker = crate::parallel::ChunkTracker::new();
+    let base_records = counting.records;
+    let base_bases = counting.bases;
+    let mut expected_len = 0usize;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut reader_records = 0u64;
+    let mut reader_bases = 0u64;
+
+    loop {
+        if tracker.aborted.load(Ordering::Relaxed) {
+            break;
+        }
+        // Take the current decoded chunk directly without copying.
+        if decoded.unread.is_empty() {
+            let used = std::mem::take(&mut decoded.chunk);
+            decoded.unread = 0..0;
+            (decoded.chunk, decoded.unread) = decoded.source.next(used)?;
+            if decoded.unread.is_empty() {
+                break;
+            }
+        }
+        let chunk = std::mem::take(&mut decoded.chunk);
+        let range = std::mem::replace(&mut decoded.unread, 0..0);
+        let mut start = range.start;
+        let end = range.end;
+
+        // Finish any trailing incomplete record carried from the previous chunk.
+        if !carry.is_empty() {
+            let orig_carry = carry.len();
+            let peek = (end - start).min(4096);
+            carry.extend_from_slice(&chunk[start..start + peek]);
+            let mut pos = 0;
+            let mut ok = true;
+            while pos < orig_carry {
+                let Some(rec) = parse_simple_fastq_record(&carry, pos, &mut expected_len) else {
+                    ok = false;
+                    break;
+                };
+                if let CountSink::Parallel(input) = &mut counting.counter {
+                    input.add_record(rec.sequence)?;
+                }
+                reader_records += 1;
+                reader_bases += rec.sequence.len() as u64;
+                pos = rec.end;
+            }
+            if !ok {
+                // Restore `carry` + `chunk` and fall back to the general parser.
+                carry.truncate(orig_carry);
+                decoded.chunk = chunk;
+                decoded.unread = range;
+                break;
+            }
+            start += pos - orig_carry;
+            carry.clear();
+        }
+
+        if end - start >= MIN_WORKER_FASTQ_CHUNK
+            && let Some(cut) = find_fastq_cut(&chunk, start, end, &mut expected_len)
+        {
+            carry.extend_from_slice(&chunk[cut..end]);
+            tracker.wait_room((counting.decoders + 1).max(2));
+            let submitted = if let CountSink::Parallel(input) = &mut counting.counter {
+                input.submit_fastq_chunk(chunk, start, cut, recycler.clone(), Arc::clone(&tracker))
+            } else {
+                unreachable!("checked parallel above")
+            };
+            if let Err(error) = submitted {
+                tracker.wait_all();
+                return Err(error.into());
+            }
+            counting.records = base_records + reader_records + tracker.records.load(Ordering::Relaxed);
+            counting.bases = base_bases + reader_bases + tracker.bases.load(Ordering::Relaxed);
+            counting.report()?;
+            continue;
+        }
+
+        // Small tail chunk or no simple boundary found: fall back cleanly.
+        decoded.chunk = chunk;
+        decoded.unread = start..end;
+        break;
+    }
+
+    let rejected = tracker.wait_all();
+    counting.records = base_records + reader_records + tracker.records.load(Ordering::Relaxed);
+    counting.bases = base_bases + reader_bases + tracker.bases.load(Ordering::Relaxed);
+
+    for (bytes, start, end) in rejected {
+        let mut lines = Lines {
+            reader: io::Cursor::new(&bytes[start..end]),
+            number: 0,
+        };
+        fastq(&mut lines, counting)?;
+        recycler.recycle(bytes);
+    }
+
+    // Parse any remaining carried bytes + unread decoded stream with the exact
+    // general FASTQ parser.
+    if !carry.is_empty() || !decoded.unread.is_empty() || !decoded.fill_buf()?.is_empty() {
+        let chained = io::BufReader::with_capacity(
+            READ_BUFFER_SIZE,
+            io::Cursor::new(carry).chain(decoded),
+        );
+        let mut lines = Lines {
+            reader: chained,
+            number: 0,
+        };
+        fastq(&mut lines, counting)?;
+    }
+    counting.flush()
 }
 
 /// What is wrong with a file that is none of those that are read.

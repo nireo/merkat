@@ -59,8 +59,8 @@ use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::sink::Output;
 use crate::sortcount::{Keys, Merger, RECORD_SLACK, Updates};
 use crate::superkmer::{
-    BINS, Cutter, MARK_BYTES, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
-    write_mark,
+    BINS, Cutter, MARK_BYTES, MAX_K, MAX_RECORD, MAX_RUN, RECORD_ROOM, Scratch, max_record,
+    record_bytes, record_room, write_mark,
 };
 use crate::table::Buckets;
 use crate::{CountFilter, Error, StrandMode, lock};
@@ -73,6 +73,19 @@ const MIN_BLOCK: usize = 64;
 const _: () = assert!(MAX_RECORD <= MIN_BLOCK);
 /// Bytes a worker collects for a bin before taking the bin's lock.
 const LOCAL: usize = 1024;
+/// Two-stage bin scatter for 4 KiB-page targets (x86 / non-Apple ARM):
+/// Stage 1 writes into 64 coarse 4 KiB pages (256 KiB = 64 pages, fitting
+/// inside Broadwell's 64-entry L1 dTLB instead of scattering across 540 pages).
+/// Stage 2 flushes each full 4 KiB coarse page into its 32 fine bins (32 cache
+/// lines = 2 KiB, 100% L1d and L1 dTLB hit). Apple Silicon's 16 KiB pages and
+/// 192-entry L1 dTLB already keep direct scatter inside the L1 dTLB and L2.
+const USE_TWO_STAGE: bool = !cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
+const COARSE_GROUPS: usize = 64;
+const FINE_PER_COARSE: usize = BINS / COARSE_GROUPS;
+const COARSE_SHIFT: usize = FINE_PER_COARSE.trailing_zeros() as usize;
+const COARSE_STRIDE: usize = 4096;
+const COARSE_LIMIT: usize = COARSE_STRIDE - (1 + RECORD_ROOM);
+const _: () = assert!(COARSE_GROUPS * FINE_PER_COARSE == BINS && FINE_PER_COARSE <= 256);
 /// Bins a thread counts without merging after one with few repeats.
 const UNMERGED: usize = if cfg!(test) { 1 } else { 7 };
 
@@ -422,6 +435,9 @@ struct Locals {
     records: Buckets<u8>,
     stride: usize,
     local: Vec<Local>,
+    /// Stage-1 coarse buffers (only allocated when `USE_TWO_STAGE` is true).
+    coarse_records: Buckets<u8>,
+    coarse_len: Vec<u16>,
     /// An empty block to replace the next one this worker fills.
     spare: Block,
 }
@@ -497,6 +513,33 @@ impl Bins {
         let (k, full) = (self.k, self.local_bytes());
         let longest = if LONG || MARKED { self.longest } else { MAX_RECORD };
         let BinBuffers { scratch, locals } = buffers;
+        if USE_TWO_STAGE && !LONG && !MARKED {
+            for record in records {
+                self.cutter.cut(record, scratch, |run| {
+                    let bytes = record_bytes(run.kmers, k);
+                    let coarse = run.bin >> COARSE_SHIFT;
+                    let fine = (run.bin & (FINE_PER_COARSE - 1)) as u8;
+                    // SAFETY: `coarse < COARSE_GROUPS`, and before each write
+                    // `len <= COARSE_LIMIT - (1 + MAX_RECORD)` so writing 1
+                    // fine byte + `RECORD_ROOM` bytes stays within `COARSE_STRIDE`.
+                    unsafe {
+                        let len = locals.coarse_len.get_unchecked_mut(coarse);
+                        let at = locals
+                            .coarse_records
+                            .as_mut_ptr()
+                            .add(coarse * COARSE_STRIDE + usize::from(*len));
+                        *at = fine;
+                        run.write(at.add(1));
+                        *len += (1 + bytes) as u16;
+                        if usize::from(*len) + 1 + MAX_RECORD > COARSE_LIMIT {
+                            return self.flush_coarse(locals, coarse);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        }
         for record in records {
             self.cutter.cut(record, scratch, |run| {
                 let bytes = record_bytes(run.kmers, k);
@@ -529,6 +572,50 @@ impl Bins {
                 }
                 Ok(())
             })?;
+        }
+        Ok(())
+    }
+
+    /// Scatter one full 4 KiB coarse buffer into its 32 fine local bins.
+    #[cold]
+    fn flush_coarse(&self, locals: &mut Locals, coarse: usize) -> Result<(), Error> {
+        let len = usize::from(std::mem::replace(&mut locals.coarse_len[coarse], 0));
+        if len == 0 {
+            return Ok(());
+        }
+        let (k, full) = (self.k, self.local_bytes());
+        let base_bin = coarse << COARSE_SHIFT;
+        let start = coarse * COARSE_STRIDE;
+        let mut pos = 0;
+        while pos < len {
+            // SAFETY: every entry written to `coarse_records` is 1 fine-bin
+            // byte followed by a valid k <= 32 record of `bytes` bytes.
+            unsafe {
+                let src = locals.coarse_records.as_ptr().add(start + pos);
+                let fine = usize::from(*src);
+                let header = *src.add(1);
+                let kmers = usize::from(header & (MAX_RUN - 1) as u8) + 1;
+                let bytes = record_bytes(kmers, k);
+                let bin = base_bin | fine;
+                let local = locals.local.get_unchecked_mut(bin);
+                let dst = locals
+                    .records
+                    .as_mut_ptr()
+                    .add(bin * locals.stride + local.bytes as usize);
+                // Fixed-size 32-byte copy avoids a `memcpy` call per record;
+                // both `coarse_records` (`COARSE_LIMIT = COARSE_STRIDE - 33`)
+                // and `locals.records` (`stride = full + RECORD_ROOM`) leave
+                // at least 32 bytes of slack after `bytes`.
+                let chunk = src.add(1).cast::<[u8; RECORD_ROOM]>().read_unaligned();
+                dst.cast::<[u8; RECORD_ROOM]>().write_unaligned(chunk);
+                local.bytes += bytes as u32;
+                local.kmers += kmers as u32;
+                local.records += 1;
+                if local.bytes as usize + MAX_RECORD > full {
+                    self.hand(locals, bin)?;
+                }
+                pos += 1 + bytes;
+            }
         }
         Ok(())
     }
@@ -586,12 +673,22 @@ impl Backend for Bins {
 
     fn buffers(&self) -> Result<BinBuffers, Error> {
         let stride = self.local_bytes() + self.room;
+        let (coarse_records, coarse_len) = if USE_TWO_STAGE && self.k <= 32 && !self.marked {
+            (
+                Buckets::zeroed(COARSE_GROUPS * COARSE_STRIDE)?,
+                vec![0; COARSE_GROUPS],
+            )
+        } else {
+            (Buckets::new(), Vec::new())
+        };
         Ok(BinBuffers {
             scratch: Scratch::new(),
             locals: Locals {
                 records: Buckets::zeroed(BINS * stride)?,
                 stride,
                 local: vec![Local::default(); BINS],
+                coarse_records,
+                coarse_len,
                 spare: Block::default(),
             },
         })
@@ -614,6 +711,11 @@ impl Backend for Bins {
     }
 
     fn flush(&self, buffers: &mut BinBuffers) -> Result<(), Error> {
+        for coarse in 0..buffers.locals.coarse_len.len() {
+            if buffers.locals.coarse_len[coarse] > 0 {
+                self.flush_coarse(&mut buffers.locals, coarse)?;
+            }
+        }
         for bin in 0..BINS {
             if buffers.locals.local[bin].bytes > 0 {
                 self.hand(&mut buffers.locals, bin)?;

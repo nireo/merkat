@@ -6,11 +6,15 @@
 
 use crossbeam_channel as channel;
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex};
+#[cfg(any(unix, windows))]
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::disk::Bins;
+#[cfg(any(unix, windows))]
+use crate::pargz;
 #[cfg(any(unix, windows))]
 use crate::plain::{Parser, Part};
 use crate::{ByteCounts, ByteMap, Counter, Counts, Error, MAX_WIDE_K, StrandMode, add_delta, lock, visit_bytes};
@@ -48,12 +52,145 @@ impl Batch {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[derive(Default)]
+struct TrackerState {
+    pending: usize,
+    rejected: Vec<(Vec<u8>, usize, usize)>,
+}
+
+/// Tracks decoded FASTQ chunks parsed and counted directly on worker threads.
+#[cfg(any(unix, windows))]
+pub(crate) struct ChunkTracker {
+    pub(crate) records: AtomicU64,
+    pub(crate) bases: AtomicU64,
+    pub(crate) aborted: AtomicBool,
+    state: Mutex<TrackerState>,
+    done: Condvar,
+}
+
+#[cfg(any(unix, windows))]
+impl ChunkTracker {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            records: AtomicU64::new(0),
+            bases: AtomicU64::new(0),
+            aborted: AtomicBool::new(false),
+            state: Mutex::default(),
+            done: Condvar::new(),
+        })
+    }
+
+    pub(crate) fn add_pending(&self) {
+        lock(&self.state).pending += 1;
+    }
+
+    /// Bound in-flight `FastqChunk` memory by waiting until fewer than `limit`
+    /// chunks for this file are pending on workers.
+    pub(crate) fn wait_room(&self, limit: usize) {
+        let mut state = lock(&self.state);
+        while state.pending >= limit {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn complete(&self, rejected: Option<(Vec<u8>, usize, usize)>) {
+        let mut state = lock(&self.state);
+        if let Some(chunk) = rejected {
+            state.rejected.push(chunk);
+        }
+        state.pending = state.pending.saturating_sub(1);
+        self.done.notify_all();
+    }
+
+    /// Wait until all submitted chunks have finished, returning any that
+    /// could not be parsed on the fast path (wrapped or malformed FASTQ).
+    pub(crate) fn wait_all(&self) -> Vec<(Vec<u8>, usize, usize)> {
+        let mut state = lock(&self.state);
+        while state.pending > 0 {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        std::mem::take(&mut state.rejected)
+    }
+}
+
+/// A decoded FASTQ chunk aligned on record boundaries, parsed and counted
+/// directly by a worker thread without copying sequences into a [`Batch`].
+#[cfg(any(unix, windows))]
+pub(crate) struct FastqChunk {
+    bytes: Vec<u8>,
+    start: usize,
+    end: usize,
+    sample: u32,
+    recycler: pargz::Recycler,
+    tracker: Arc<ChunkTracker>,
+    completed: bool,
+}
+
+#[cfg(any(unix, windows))]
+impl FastqChunk {
+    pub(crate) fn new(
+        bytes: Vec<u8>,
+        start: usize,
+        end: usize,
+        sample: u32,
+        recycler: pargz::Recycler,
+        tracker: Arc<ChunkTracker>,
+    ) -> Self {
+        tracker.add_pending();
+        Self {
+            bytes,
+            start,
+            end,
+            sample,
+            recycler,
+            tracker,
+            completed: false,
+        }
+    }
+
+    fn reject(mut self) {
+        self.tracker.aborted.store(true, Ordering::Relaxed);
+        let bytes = std::mem::take(&mut self.bytes);
+        self.completed = true;
+        self.tracker.complete(Some((bytes, self.start, self.end)));
+    }
+
+    fn finish(mut self, records: u64, bases: u64) {
+        self.tracker.records.fetch_add(records, Ordering::Relaxed);
+        self.tracker.bases.fetch_add(bases, Ordering::Relaxed);
+        let bytes = std::mem::take(&mut self.bytes);
+        self.recycler.recycle(bytes);
+        self.completed = true;
+        self.tracker.complete(None);
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for FastqChunk {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            self.tracker.complete(None);
+        }
+    }
+}
+
 /// What workers do next.
 enum Work {
     Batch(Batch),
     /// Read some of a file of a sample, and count that.
     #[cfg(any(unix, windows))]
     Part(Part, u32),
+    /// Parse a decoded FASTQ chunk directly on the worker and count it.
+    #[cfg(any(unix, windows))]
+    FastqChunk(FastqChunk),
 }
 
 // Keep unrelated partition locks off the same cache line.
@@ -258,6 +395,83 @@ pub struct ParallelStats {
     pub finishing: Duration,
 }
 
+/// Coordinates counting workers stealing gzip decode/resolve jobs from active
+/// [`pargz::ParallelDecoder`] instances whenever the counting queue is empty.
+#[cfg(any(unix, windows))]
+pub(crate) struct DecodeHub {
+    wakeup: Arc<pargz::Wakeup>,
+    helpers: Mutex<Vec<pargz::Helper>>,
+    active: AtomicUsize,
+}
+
+#[cfg(any(unix, windows))]
+impl DecodeHub {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            wakeup: Arc::new(pargz::Wakeup::new()),
+            helpers: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+        })
+    }
+
+    pub(crate) fn wakeup(&self) -> Arc<pargz::Wakeup> {
+        Arc::clone(&self.wakeup)
+    }
+
+    fn has_helpers(&self) -> bool {
+        self.active.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn register(self: &Arc<Self>, helper: pargz::Helper) -> HelperGuard {
+        let id = helper.id();
+        lock(&self.helpers).push(helper);
+        self.active.fetch_add(1, Ordering::Release);
+        self.wakeup.notify_all();
+        HelperGuard {
+            hub: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn steal(&self, scratch: &mut pargz::DecodeScratch, cursor: &mut usize) -> bool {
+        let helpers: Vec<pargz::Helper> = lock(&self.helpers).clone();
+        let len = helpers.len();
+        if len == 0 {
+            return false;
+        }
+        let start = *cursor % len;
+        *cursor = cursor.wrapping_add(1);
+        for offset in 0..len {
+            if helpers[(start + offset) % len].step(scratch) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Unregisters a cooperative `pargz` decoder helper when dropped.
+#[cfg(any(unix, windows))]
+pub(crate) struct HelperGuard {
+    hub: Arc<DecodeHub>,
+    id: u64,
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for HelperGuard {
+    fn drop(&mut self) {
+        let mut helpers = lock(&self.hub.helpers);
+        let before = helpers.len();
+        helpers.retain(|helper| helper.id() != self.id);
+        let removed = before - helpers.len();
+        drop(helpers);
+        if removed > 0 {
+            self.hub.active.fetch_sub(removed, Ordering::Release);
+            self.hub.wakeup.notify_all();
+        }
+    }
+}
+
 /// Threads that count batches of sequence. Drop closes and joins them.
 pub(crate) struct Workers<B: Backend> {
     sender: Option<channel::Sender<Work>>,
@@ -265,6 +479,8 @@ pub(crate) struct Workers<B: Backend> {
     handles: Vec<JoinHandle<Result<(), Error>>>,
     failure: Arc<Mutex<Option<Error>>>,
     shared: Option<Arc<B>>,
+    #[cfg(any(unix, windows))]
+    hub: Arc<DecodeHub>,
     pub(crate) k: usize,
     pub(crate) threads: usize,
     /// Threads that decompress gzip files, between the files read at once.
@@ -283,26 +499,41 @@ impl<B: Backend> Workers<B> {
         handles.try_reserve(threads)?;
         let (sender, receiver) = channel::bounded::<Work>(queued);
         let (recycle, recycled) = channel::unbounded();
+        #[cfg(any(unix, windows))]
+        let hub = DecodeHub::new();
         let mut workers = Self {
             sender: Some(sender),
             recycled,
             handles,
             failure: Arc::default(),
             shared: Some(Arc::clone(&shared)),
+            #[cfg(any(unix, windows))]
+            hub: Arc::clone(&hub),
             k,
             threads,
-            // Decoding reads takes about as long as splitting them.
-            decoders: threads.div_ceil(2).max(threads.min(2)),
+            // Cooperative workers share gzip decoding and counting dynamically,
+            // so up to `threads` workers can contribute to decoding.
+            decoders: threads,
         };
         for index in 0..threads {
             let (shared, failure) = (Arc::clone(&shared), Arc::clone(&workers.failure));
             let (receiver, recycle) = (receiver.clone(), recycle.clone());
+            #[cfg(any(unix, windows))]
+            let hub = Arc::clone(&hub);
             let work = move || {
                 let mut buffers = shared.buffers()?;
                 let mut turn = index;
                 #[cfg(any(unix, windows))]
                 let mut parser = Parser::default();
-                while let Ok(work) = receiver.recv() {
+                #[cfg(any(unix, windows))]
+                let mut fastq_spans: Vec<(usize, usize)> = Vec::new();
+                #[cfg(any(unix, windows))]
+                let mut expected_len: usize = 0;
+                #[cfg(any(unix, windows))]
+                let mut decode_scratch: Option<pargz::DecodeScratch> = None;
+                #[cfg(any(unix, windows))]
+                let mut steal_cursor = index;
+                let mut handle_work = |work: Work| -> Result<bool, Error> {
                     if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
                         return Err(error);
                     }
@@ -311,7 +542,7 @@ impl<B: Backend> Workers<B> {
                             shared.count(batch.records(), batch.sample, &mut buffers, turn)?;
                             batch.clear();
                             if recycle.send(batch).is_err() {
-                                break;
+                                return Ok(false);
                             }
                         }
                         #[cfg(any(unix, windows))]
@@ -320,8 +551,66 @@ impl<B: Backend> Workers<B> {
                                 shared.count(records, sample, &mut buffers, turn)?;
                             }
                         }
+                        #[cfg(any(unix, windows))]
+                        Work::FastqChunk(chunk) => {
+                            if chunk.tracker.aborted.load(Ordering::Relaxed) {
+                                chunk.reject();
+                            } else if let Some((records, bases)) = crate::input::parse_fastq_spans(
+                                &chunk.bytes[chunk.start..chunk.end],
+                                chunk.start,
+                                &mut fastq_spans,
+                                &mut expected_len,
+                            ) {
+                                let bytes = &chunk.bytes;
+                                let seqs = fastq_spans.iter().map(|&(s, e)| &bytes[s..e]);
+                                shared.count(seqs, chunk.sample, &mut buffers, turn)?;
+                                chunk.finish(records, bases);
+                            } else {
+                                chunk.reject();
+                            }
+                        }
                     }
                     turn = turn.wrapping_add(1);
+                    Ok(true)
+                };
+                #[cfg(any(unix, windows))]
+                loop {
+                    match receiver.try_recv() {
+                        Ok(work) => {
+                            if !handle_work(work)? {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(channel::TryRecvError::Disconnected) => break,
+                        Err(channel::TryRecvError::Empty) => {}
+                    }
+                    let seen = hub.wakeup.snapshot();
+                    match receiver.try_recv() {
+                        Ok(work) => {
+                            if !handle_work(work)? {
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(channel::TryRecvError::Disconnected) => break,
+                        Err(channel::TryRecvError::Empty) => {}
+                    }
+                    if hub.has_helpers()
+                        && hub.steal(
+                            decode_scratch.get_or_insert_with(pargz::DecodeScratch::new),
+                            &mut steal_cursor,
+                        )
+                    {
+                        continue;
+                    }
+                    hub.wakeup.wait(seen);
+                }
+                #[cfg(not(any(unix, windows)))]
+                while let Ok(work) = receiver.recv() {
+                    if !handle_work(work)? {
+                        break;
+                    }
                 }
                 shared.flush(&mut buffers)
             };
@@ -359,6 +648,8 @@ impl<B: Backend> Workers<B> {
             sender,
             recycled: self.recycled.clone(),
             failure: Arc::clone(&self.failure),
+            #[cfg(any(unix, windows))]
+            hub: Arc::clone(&self.hub),
             batch: self.recycled.try_recv().unwrap_or_default(),
             record_start: None,
             continuation: Vec::new(),
@@ -379,9 +670,13 @@ impl<B: Backend> Workers<B> {
     /// Wait for the workers to count all that was submitted.
     pub(crate) fn join(mut self) -> Result<B, Error> {
         self.sender.take();
+        #[cfg(any(unix, windows))]
+        self.hub.wakeup.notify_all();
         while let Some(worker) = self.handles.pop() {
             worker.join().map_err(|_| Error::WorkerFailed)??;
         }
+        #[cfg(any(unix, windows))]
+        pargz::release_memory();
         let shared = self.shared.take().and_then(Arc::into_inner);
         shared.ok_or(Error::WorkerFailed)
     }
@@ -390,6 +685,8 @@ impl<B: Backend> Workers<B> {
 impl<B: Backend> Drop for Workers<B> {
     fn drop(&mut self) {
         self.sender.take();
+        #[cfg(any(unix, windows))]
+        self.hub.wakeup.notify_all();
         for worker in self.handles.drain(..) {
             let _ = worker.join();
         }
@@ -589,6 +886,8 @@ pub struct ParallelInput<'a> {
     sender: channel::Sender<Work>,
     recycled: channel::Receiver<Batch>,
     failure: Arc<Mutex<Option<Error>>>,
+    #[cfg(any(unix, windows))]
+    hub: Arc<DecodeHub>,
     batch: Batch,
     record_start: Option<usize>,
     continuation: Vec<u8>,
@@ -627,10 +926,39 @@ impl ParallelInput<'_> {
         Ok(())
     }
 
+    /// Shared hub for cooperatively stealing `pargz` decoding jobs on workers.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn decode_hub(&self) -> Arc<DecodeHub> {
+        Arc::clone(&self.hub)
+    }
+
     /// Have a worker read, parse and count a part of a file.
     #[cfg(any(unix, windows))]
     pub(crate) fn submit_part(&self, part: Part) -> Result<(), Error> {
-        self.sender.send(Work::Part(part, self.sample)).map_err(|_| self.failed())
+        self.sender
+            .send(Work::Part(part, self.sample))
+            .map_err(|_| self.failed())?;
+        self.hub.wakeup.notify_one();
+        Ok(())
+    }
+
+    /// Have a worker parse and count a decoded FASTQ chunk directly.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn submit_fastq_chunk(
+        &mut self,
+        bytes: Vec<u8>,
+        start: usize,
+        end: usize,
+        recycler: pargz::Recycler,
+        tracker: Arc<ChunkTracker>,
+    ) -> Result<(), Error> {
+        self.start_record();
+        let chunk = FastqChunk::new(bytes, start, end, self.sample, recycler, tracker);
+        self.sender
+            .send(Work::FastqChunk(chunk))
+            .map_err(|_| self.failed())?;
+        self.hub.wakeup.notify_one();
+        Ok(())
     }
 
     /// Whether workers have enough to do for now.
@@ -707,6 +1035,8 @@ impl ParallelInput<'_> {
         let mut batch = std::mem::replace(&mut self.batch, replacement);
         batch.sample = self.sample;
         self.sender.send(Work::Batch(batch)).map_err(|_| self.failed())?;
+        #[cfg(any(unix, windows))]
+        self.hub.wakeup.notify_one();
         // Fill the worker pool quickly on small inputs, then amortize routing
         // and synchronization with larger batches on sustained streams.
         if self.warm_batches > 0 {

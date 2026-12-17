@@ -10,7 +10,7 @@ const BUFFER: usize = 4 * 1024 * 1024;
 /// Writes of whole pages at multiples of this can go past the system's cache.
 const PAGE: usize = 16 * 1024;
 /// Buffers of which one is filled while the others are written.
-const BUFFERS: usize = 2;
+const BUFFERS: usize = 4;
 
 /// A file that is written from start to end.
 ///
