@@ -796,8 +796,8 @@ fn fastk_tables_hold_canonical_kmers_of_5_bases_or_more() {
 fn damaged_fastk_tables_are_refused() {
     let temp = TempDir::new();
     let path = temp.join("db");
-    let model = model(&[random_sequence(500, 4)], 21, StrandMode::Canonical);
-    let kmers: Vec<(Vec<u8>, u64)> = model.into_iter().collect();
+    let kmers = model(&[random_sequence(500, 4)], 21, StrandMode::Canonical);
+    let kmers: Vec<(Vec<u8>, u64)> = kmers.into_iter().collect();
     let (stub, part) = fastk_paths(&path, 1);
     let error = |what: &str| {
         let opened = Convert::open(&stub).and_then(|convert| {
@@ -829,13 +829,28 @@ fn damaged_fastk_tables_are_refused() {
     error("an index that does not ascend");
     fs::write(&stub, &index[..index.len() - 1]).unwrap();
     error("a short stub");
-    // Both strands, as Symmex has them.
-    let mut both = kmers.clone();
-    both.push((reverse_complement(&kmers[0].0), kmers[0].1));
-    both.sort();
-    both.dedup();
-    fastk_files(&path, 21, 1, &[&both], 1);
-    error("k-mers of both strands");
+    // Both strands, as Symmex has them, of k-mers of one word or more: the
+    // reverse complement of one, and of more, one whose first word is that of
+    // its reverse complement, which is less only after it.
+    for k in [21, 40, 70] {
+        let table = model(&[random_sequence(500, 4)], k, StrandMode::Canonical);
+        let kmers: Vec<(Vec<u8>, u64)> = table.into_iter().collect();
+        let mut planted = vec![reverse_complement(&kmers[0].0)];
+        if k > 32 {
+            let ends = random_sequence(k - 32 * ((k - 1) / 32), 5);
+            let middle = random_sequence(k - 2 * ends.len(), 6);
+            let middle = middle.clone().max(reverse_complement(&middle));
+            planted.push([ends.as_slice(), &middle, &reverse_complement(&ends)].concat());
+        }
+        for kmer in planted {
+            let mut both = kmers.clone();
+            both.push((kmer, 3));
+            both.sort();
+            both.dedup_by(|a, b| a.0 == b.0);
+            fastk_files(&path, k, 1, &[&both], 1);
+            error(&format!("k-mers of both strands, k={k}"));
+        }
+    }
 }
 
 /// Bytes of the header of a part.

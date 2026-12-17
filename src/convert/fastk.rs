@@ -45,6 +45,13 @@ fn damaged() -> io::Error {
     invalid("damaged FastK table")
 }
 
+fn both_strands() -> io::Error {
+    invalid(
+        "FastK table of k-mers of both strands, such as Symmex makes: \
+         merkat reads tables of canonical k-mers",
+    )
+}
+
 /// The stub of the FastK table that `path` names, with `.ktab` or without,
 /// and the part with that number.
 pub fn fastk_paths(path: impl AsRef<Path>, part: usize) -> (PathBuf, PathBuf) {
@@ -214,7 +221,9 @@ impl Source for Fastk {
         let kbyte = k.div_ceil(4);
         let pad = (8 * kbyte - 2 * k) as u32;
         let n = words_of(k);
-        let mut kmer = vec![0_u8; kbyte];
+        // Bases of the first word.
+        let first_bases = k - 32 * (n - 1);
+        let (mut kmer, mut reverse) = (vec![0_u8; kbyte], vec![0_u64; n]);
         let mut rest = bytes.as_slice();
         for entry in first..end {
             let (records, after) =
@@ -237,10 +246,7 @@ impl Source for Fastk {
                         return Err(damaged());
                     }
                     if revcomp64(key, k) < key {
-                        return Err(invalid(
-                            "FastK table of k-mers of both strands, such as Symmex makes: \
-                             merkat reads tables of canonical k-mers",
-                        ));
+                        return Err(both_strands());
                     }
                     chunk.keys.push(key);
                 } else {
@@ -251,6 +257,20 @@ impl Source for Fastk {
                     words::from_be(&kmer, kmer_words);
                     if !words::shift_right(kmer_words, pad) {
                         return Err(damaged());
+                    }
+                    // The first word of the reverse complement is of the last
+                    // bases, and only if it is the same are the rest needed.
+                    let first = revcomp64(kmer_words[n - 1], first_bases);
+                    let reversed = match first.cmp(&kmer_words[0]) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Equal => {
+                            words::reverse_complement(kmer_words, k, &mut reverse);
+                            *reverse < *kmer_words
+                        }
+                        std::cmp::Ordering::Greater => false,
+                    };
+                    if reversed {
+                        return Err(both_strands());
                     }
                 }
             }
