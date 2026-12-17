@@ -559,6 +559,35 @@ pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
     1 + (kmers + k - 1).div_ceil(4)
 }
 
+/// Set in the first byte of a mark, which is that of no record: those have
+/// their number of k-mers there, less one.
+const MARK: u8 = 0x80;
+const _: () = assert!(MAX_RUN <= MARK as usize);
+/// Bytes of a mark.
+pub(crate) const MARK_BYTES: usize = 5;
+
+/// Store a mark that the records after it are of `sample`.
+///
+/// # Safety
+/// [`MARK_BYTES`] bytes at `target` must be writable.
+#[inline(always)]
+pub(crate) unsafe fn write_mark(target: *mut u8, sample: u32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        target.write(MARK);
+        target.add(1).cast::<u32>().write_unaligned(sample.to_le());
+    }
+}
+
+/// The sample of the mark that `bytes` start with, if they do with one.
+#[inline(always)]
+pub(crate) fn read_mark(bytes: &[u8]) -> Option<u32> {
+    let &[MARK, a, b, c, d, ..] = bytes else {
+        return None;
+    };
+    Some(u32::from_le_bytes([a, b, c, d]))
+}
+
 impl Cutter {
     /// `k` must be from 1 to [`MAX_K`].
     pub(crate) fn new(k: usize, canonical: bool) -> Self {

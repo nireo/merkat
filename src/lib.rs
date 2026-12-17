@@ -50,7 +50,7 @@ pub use histogram::Histogram;
 use histogram::Tally;
 pub use input::InputStats;
 pub use lookup::{CountsAlong, Database};
-pub use matrix::{Matrix, MatrixLayout, MatrixSummary};
+pub use matrix::{Matrix, MatrixCounter, MatrixCounts, MatrixLayout, MatrixSummary};
 pub use panel::{PanelCounter, PanelCounts};
 #[doc(hidden)]
 pub use memory::total_memory;

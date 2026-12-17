@@ -276,8 +276,15 @@ Breaking it again is fine: older versions are no longer read either.
   for how many samples the rows have. 8 samples of 87 million 31-mers (142
   million rows) on 10 cores: TSV in 0.66 s, `.npy` in 1.13 s, the rows of all 8
   in 0.46 s, in under 160 MB; their union takes 0.45 s.
-- **Left:** sparse output, for many samples that share few k-mers; a comparison
-  with MKMC and kmtricks.
+- **Done:** `merkat matrix -k`, `MatrixCounter` in Rust: the matrix of sequences
+  with no databases, for k up to 256, within a memory limit. Super-k-mers that
+  samples share are expanded once, so genomes of a species take little more than
+  one of them: 64 haplotypes of chromosome 22 in 1.4 s, against 7.4 s for a
+  database of each and their matrix, and in 1.6 s within 1 GB. Samples of reads
+  take as long either way (`benches/matrix.sh`).
+- **Left:** sparse output, for many samples that share few k-mers; `matrix -k` in
+  Python and R; a comparison with MKMC, kmtricks and GGCAT, which merges equal
+  super-k-mers of many genomes too, but keeps only which have them.
 
 ### 14. Adding to a database
 

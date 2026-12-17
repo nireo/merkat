@@ -645,6 +645,57 @@ fn matrices_have_a_column_for_each_database() {
 }
 
 #[test]
+fn matrices_of_sequences_are_those_of_their_databases() {
+    let temp = TempDir::new();
+    let mut databases = Vec::new();
+    let mut inputs = Vec::new();
+    for (sample, input) in SAMPLES.iter().enumerate() {
+        let database = temp.path(&format!("s{sample}.merkat"));
+        ok(&["count", "-k", "5", "--format", "binary", "-o", &database], input);
+        databases.push(database);
+        inputs.push(match sample {
+            0 => temp.file("s0.fa", input),
+            _ => temp.file(&format!("s{sample}.fa.gz"), &gzip(input)),
+        });
+    }
+    let sorted = |matrix: Vec<u8>| {
+        let mut lines: Vec<String> = String::from_utf8(matrix).unwrap().lines().map(str::to_owned).collect();
+        lines[1..].sort();
+        lines
+    };
+    let matrix = |files: &[String], extra: &[&str]| {
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        sorted(ok(&[&["matrix", "-o", "-"][..], &files, extra].concat(), b""))
+    };
+    for extra in [&[][..], &["--min-count", "2", "--min-samples", "2"], &["--presence", "--max-samples", "1"]] {
+        let want = matrix(&databases, extra);
+        assert_eq!(matrix(&inputs, &[&["-k", "5"], extra].concat()), want, "{extra:?}");
+        assert_eq!(matrix(&inputs, &[&["-k", "5", "-m", "64M", "-t", "1"], extra].concat()), want, "{extra:?}");
+    }
+    // A list, and a sample of two files, which is as if it were counted twice.
+    let list = format!("{}\n\nx={}\nx={}\n", inputs[0], inputs[1], inputs[1]);
+    let list = format!("@{}", temp.file("list", list.as_bytes()));
+    let twice = matrix(&[list], &["-k", "5"]);
+    assert_eq!(twice[0], "kmer\ts0\tx");
+    let once = matrix(&databases[..2], &[]);
+    assert_eq!(twice.len(), once.len());
+    for (twice, once) in twice.iter().zip(&once).skip(1) {
+        let cells = |row: &str| row.rsplit_once('\t').map(|(rest, cell)| (rest.to_owned(), cell.parse().unwrap())).unwrap();
+        let ((rest, twice), (of_once, once)): ((_, u64), (_, u64)) = (cells(twice), cells(once));
+        assert!(rest == of_once && twice == 2 * once);
+    }
+    let npy = temp.path("m.npy");
+    ok(&["matrix", "-k", "5", "--count-bytes", "2", &inputs[0], &inputs[1], "-o", &npy], b"");
+    let bytes = fs::read(&npy).unwrap();
+    let length = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let header = std::str::from_utf8(&bytes[10..10 + length]).unwrap();
+    let rows = once.len() - 1;
+    let want = format!("{{'descr': [('kmer', '|S5'), ('counts', '<u2', (2,))], 'fortran_order': False, 'shape': ({rows},)");
+    assert!(header.starts_with(&want), "{header}");
+    assert_eq!(bytes.len(), 10 + length + 9 * rows);
+}
+
+#[test]
 fn profiles_and_filters_go_by_the_kmers_of_reads() {
     let temp = TempDir::new();
     let k = 25;
@@ -879,6 +930,13 @@ fn mistakes_are_reported_and_leave_files_alone() {
         (&["convert", &input, "-o", &keep, "--to", "kff"], b"", "not a merkat database, KMC database, KFF file or FastK"),
         (&["matrix", &database, &other, "-o", &keep], b"", "'c' has k = 5, but 'other' k = 6"),
         (&["matrix", &database, &database, "-o", &keep], b"", "two samples are named 'c'"),
+        (&["matrix", "-k", "5", &input, &input, "-o", &keep], b"", "two samples are named 'input'"),
+        (&["matrix", "-k", "5", &database, "-o", &keep], b"", "leave out -k"),
+        (&["matrix", "-k", "300", &input, "-o", &keep], b"", "k from 1 to 256"),
+        (&["matrix", "-k", "5", &input, "-", "-o", &keep], b"", "not '-'"),
+        (&["matrix", "-k", "5", &input, "-o", &input], b"", "output must not be an input"),
+        (&["matrix", "--forward", &database, "-o", &keep], b"", "-k"),
+        (&["matrix", "-m", "1G", &database, "-o", &keep], b"", "with -k"),
         (&["filter", &database, &input, "-o", &keep, "-p", &second], b"", "in pairs"),
         (&["filter", &database, &input, "--min-kmers", "1.5"], b"", "from 0.0 to 1.0"),
         (&["filter", &database, &input, "--trim", "--mask"], b"", "cannot be used with"),

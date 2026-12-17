@@ -1008,6 +1008,7 @@ impl Backend for Panel {
     fn count<'r>(
         &self,
         records: impl Iterator<Item = &'r [u8]>,
+        _sample: u32,
         buffers: &mut PanelBuffers,
         _turn: usize,
     ) -> Result<(), Error> {

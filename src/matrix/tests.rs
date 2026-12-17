@@ -3,7 +3,7 @@ use std::io::Cursor;
 
 use super::*;
 use crate::testing::{
-    Table, contents, counted, database_of, opened, random, random_sequence, written,
+    Table, TempDir, contents, counted, database_of, gzip, opened, random, random_sequence, written,
 };
 use crate::StrandMode;
 
@@ -40,14 +40,14 @@ fn expected(samples: &[Table], matrix: &Matrix<'_>) -> (Rows, u64) {
     let mut rows = Rows::new();
     for (kmer, mut cells) in all {
         for cell in &mut cells {
-            if *cell < matrix.min_count {
+            if *cell < matrix.choices.limits.min_count {
                 *cell = 0;
-            } else if matrix.presence {
+            } else if matrix.choices.presence {
                 *cell = 1;
             }
         }
         let have = cells.iter().filter(|&&cell| cell > 0).count();
-        if (matrix.min_samples..=matrix.max_samples).contains(&have) {
+        if matrix.choices.limits.keep(have) {
             rows.insert(kmer, cells);
         }
     }
@@ -298,4 +298,150 @@ fn samples_must_be_alike_and_named_plainly() {
     let error = Matrix::new().sample("a", &a).unwrap().sample("a", &a).unwrap_err();
     assert_eq!(error.to_string(), "two samples are named 'a'");
     assert!(Matrix::new().write_tsv(io::sink()).is_err());
+}
+
+/// The samples' matrix, counted within `memory` bytes: their records are
+/// submitted in turns, from several threads.
+fn counted_matrix(samples: &[Vec<Vec<u8>>], k: usize, strand: StrandMode, memory: u64) -> MatrixCounts {
+    let mut counter = MatrixCounter::new(k, strand, 3, memory, &std::env::temp_dir()).unwrap();
+    for index in 0..samples.len() {
+        assert_eq!(counter.sample(format!("s{index}")).unwrap(), index);
+    }
+    std::thread::scope(|scope| {
+        for thread in 0..2 {
+            let counter = &counter;
+            scope.spawn(move || {
+                // Half of the reads of each sample, a few at a time.
+                for part in 0..3 {
+                    for (index, reads) in samples.iter().enumerate() {
+                        let mut input = counter.input(index).unwrap();
+                        for read in reads.iter().skip(thread + 2 * part).step_by(6) {
+                            input.add_record(read).unwrap();
+                        }
+                        input.finish().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    counter.finish().unwrap()
+}
+
+#[test]
+fn matrices_of_sequences_are_those_of_their_databases() {
+    let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+    for (k, strand, samples) in [
+        (1, canonical, 3),
+        (5, forward, 4),
+        (12, canonical, 4),
+        (21, canonical, 70),
+        (31, canonical, 5),
+        (32, forward, 4),
+        (32, canonical, 4),
+        (33, canonical, 4),
+        (47, forward, 4),
+        (64, canonical, 4),
+        (65, canonical, 4),
+        (96, forward, 3),
+        (128, canonical, 4),
+        (129, canonical, 4),
+        (170, forward, 3),
+        (200, canonical, 4),
+        (256, canonical, 3),
+    ] {
+        let reads: Vec<_> = (0..samples).map(|seed| sample(seed, 4000)).collect();
+        let databases: Vec<Database> = (reads.iter())
+            .map(|reads| opened(&database_of(reads, k, strand, Some(64 << 20))).unwrap())
+            .collect();
+        let mut of_databases = Matrix::new();
+        for (index, database) in databases.iter().enumerate() {
+            of_databases = of_databases.sample(format!("s{index}"), database).unwrap();
+        }
+        // The second limit makes each bin take several passes, and nearly
+        // all records go to the file.
+        for memory in [1 << 30, 100 << 10] {
+            for (min_count, min_samples, max_samples) in [(1, 1, usize::MAX), (2, 1, 2), (1, 3, usize::MAX)] {
+                let case = format!("k={k} {strand:?} {memory} {min_count} {min_samples} {max_samples}");
+                let of_databases =
+                    (of_databases.clone().min_count(min_count).min_samples(min_samples)).max_samples(max_samples);
+                let counted = || {
+                    (counted_matrix(&reads, k, strand, memory).min_count(min_count).min_samples(min_samples))
+                        .max_samples(max_samples)
+                };
+                let mut want = Vec::new();
+                let summary = of_databases.write_tsv(&mut want).unwrap();
+                let mut tsv = Vec::new();
+                let counts = counted();
+                assert!(memory == 1 << 30 || counts.temporary_bytes() > 0, "{case}");
+                assert_eq!(counts.ordered(true).write_tsv(&mut tsv).unwrap(), summary, "{case}");
+                if memory == 1 << 30 {
+                    // In the same order, too.
+                    assert!(tsv == want, "{case}");
+                }
+                let names = of_databases.names();
+                assert!(read_tsv(&tsv, names) == read_tsv(&want, names), "{case}");
+                if samples > 10 {
+                    continue;
+                }
+                // In binary, in any order.
+                for (presence, packed) in [(false, true), (true, false)] {
+                    let of_databases = of_databases.clone().presence(presence).packed(packed);
+                    let want = written(|out| of_databases.write_rows(out));
+                    let want = read_rows(&want, of_databases.layout().unwrap());
+                    let counts = counted().presence(presence).packed(packed).threads(2);
+                    let layout = counts.layout();
+                    assert_eq!(layout.count_bytes, if presence { 0 } else { 4 });
+                    let mut npy = Cursor::new(Vec::new());
+                    assert_eq!(counts.write_npy(&mut npy).unwrap(), summary, "{case}");
+                    assert!(read_npy(npy.get_ref(), layout, summary.rows) == want, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn counts_of_sequences_are_capped_at_what_their_bytes_hold() {
+    let samples = [vec![b"ACGTACGTAC".to_vec(); 300], vec![b"TTTTTTT".to_vec(); 100]];
+    for (bytes, most) in [(1, 255), (2, 600), (4, 600), (8, 600)] {
+        let counts = counted_matrix(&samples, 5, StrandMode::Forward, 1 << 30);
+        let counts = counts.count_bytes(bytes).unwrap();
+        let layout = counts.layout();
+        assert_eq!(layout.count_bytes, bytes);
+        let rows = read_rows(&written(|out| counts.write_rows(out)), layout);
+        assert_eq!(rows[b"ACGTA".as_slice()], [most, 0], "{bytes}");
+        assert_eq!(rows[b"TTTTT".as_slice()], [0, most.min(300)], "{bytes}");
+    }
+    let counts = counted_matrix(&samples, 5, StrandMode::Forward, 1 << 30);
+    assert!(counts.count_bytes(3).is_err());
+}
+
+#[test]
+fn samples_of_files_have_the_columns_they_were_given() {
+    let temp = TempDir::new();
+    let fasta = |reads: &[Vec<u8>]| reads.iter().fold(Vec::new(), |all, read| [&all[..], b">r\n", read, b"\n"].concat());
+    let reads: Vec<_> = (0..4).map(|seed| sample(seed, 40_000)).collect();
+    let mut files = Vec::new();
+    for (index, reads) in reads.iter().enumerate() {
+        // Two files of each, of which some are compressed.
+        let (first, second) = (fasta(&reads[..1]), fasta(&reads[1..]));
+        let first = if index % 2 == 0 { first } else { gzip(&first, 6) };
+        files.push((index, temp.file(&format!("{index}a"), &first)));
+        files.insert(0, (index, temp.file(&format!("{index}b"), &second)));
+    }
+    let want = written(|out| counted_matrix(&reads, 31, StrandMode::Canonical, 1 << 30).ordered(true).write_tsv(out));
+    for readers in [1, 3] {
+        let mut counter =
+            MatrixCounter::new(31, StrandMode::Canonical, 3, 1 << 30, &std::env::temp_dir()).unwrap();
+        for index in 0..reads.len() {
+            counter.sample(format!("s{index}")).unwrap();
+        }
+        assert!(counter.sample("s1").is_err() && counter.input(4).is_err());
+        assert!(counter.add_files(&[(4, &files[0].1)], 1).is_err());
+        let stats = counter.add_files(&files, readers).unwrap();
+        assert_eq!(stats.records, reads.iter().map(|reads| reads.len() as u64).sum::<u64>());
+        assert!(written(|out| counter.finish().unwrap().ordered(true).write_tsv(out)) == want, "{readers}");
+    }
+    let empty = MatrixCounter::new(31, StrandMode::Canonical, 1, 1 << 30, &std::env::temp_dir()).unwrap();
+    assert!(empty.finish().is_err());
 }

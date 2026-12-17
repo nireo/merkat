@@ -35,9 +35,13 @@
 //! Input without such repeats, a genome for instance, shows it in the first
 //! bin, and most later bins skip the merging.
 //!
+//! Samples can be counted apart in one pass (see `samples`): every stretch of
+//! a block's records is then preceded by a mark of the sample they are of.
+//!
 //! K-mers of 33 to [`MAX_K`] bases go the same way, in records of more words,
 //! and are counted as updates of several words each. `write` has the outputs.
 
+mod samples;
 mod write;
 
 use std::collections::BTreeMap;
@@ -55,7 +59,8 @@ use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::sink::Output;
 use crate::sortcount::{Keys, Merger, RECORD_SLACK, Updates};
 use crate::superkmer::{
-    BINS, Cutter, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
+    BINS, Cutter, MARK_BYTES, MAX_K, MAX_RECORD, Scratch, max_record, record_bytes, record_room,
+    write_mark,
 };
 use crate::table::Buckets;
 use crate::{CountFilter, Error, StrandMode, lock};
@@ -377,11 +382,14 @@ type Failure = Arc<Mutex<Option<io::Error>>>;
 pub(crate) struct Bins {
     k: usize,
     cutter: Cutter,
+    /// Whether samples are counted apart, and records marked with theirs.
+    marked: bool,
     /// Memory to count within, about.
     memory: u64,
     /// Bytes in a full block.
     block: usize,
-    /// Bytes of the longest record, and that writing one may take.
+    /// Bytes of the longest record, with a mark before it if there are any,
+    /// and that writing one may take.
     longest: usize,
     room: usize,
     /// Bytes of full blocks that may stay in memory, and how many do.
@@ -398,6 +406,8 @@ struct Local {
     bytes: u32,
     kmers: u32,
     records: u32,
+    /// The sample of its last record, if records are marked.
+    sample: u32,
 }
 
 /// One worker's splitting state.
@@ -418,23 +428,28 @@ struct Locals {
 
 impl Bins {
     /// For `k` from 1 to [`MAX_K`], counted within about `memory` bytes, with
-    /// a temporary file in `directory` if that is too little.
+    /// a temporary file in `directory` if that is too little; samples are
+    /// counted apart if `marked`.
     pub(crate) fn new(
         k: usize,
         strand: StrandMode,
         memory: u64,
         directory: &Path,
+        marked: bool,
     ) -> io::Result<Self> {
+        let mark = if marked { MARK_BYTES } else { 0 };
+        let (longest, room) = (mark + max_record(k), mark + record_room(k));
         // Half the memory may hold bins; a quarter of that, their open blocks.
         let blocks = usize::try_from(memory / 2).unwrap_or(usize::MAX);
-        let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(max_record(k)), MAX_BLOCK);
+        let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(longest), MAX_BLOCK);
         Ok(Self {
             k,
             cutter: Cutter::new(k, strand.is_canonical()),
+            marked,
             memory,
             block,
-            longest: max_record(k),
-            room: record_room(k),
+            longest,
+            room,
             limit: blocks.saturating_sub(BINS * block),
             held: AtomicUsize::new(0),
             spill: Spill::create(directory)?,
@@ -470,26 +485,36 @@ impl Bins {
         LOCAL.min(self.block)
     }
 
-    /// [`Backend::count`], for k <= 32 or (if `LONG`) longer k.
+    /// [`Backend::count`], for k <= 32 or (if `LONG`) longer k, with a mark
+    /// before the records of each sample if `MARKED`.
     #[inline(always)]
-    fn split_with<'r, const LONG: bool>(
+    fn split_with<'r, const LONG: bool, const MARKED: bool>(
         &self,
         records: impl Iterator<Item = &'r [u8]>,
+        sample: u32,
         buffers: &mut BinBuffers,
     ) -> Result<(), Error> {
         let (k, full) = (self.k, self.local_bytes());
-        let longest = if LONG { self.longest } else { MAX_RECORD };
+        let longest = if LONG || MARKED { self.longest } else { MAX_RECORD };
         let BinBuffers { scratch, locals } = buffers;
         for record in records {
             self.cutter.cut(record, scratch, |run| {
                 let bytes = record_bytes(run.kmers, k);
                 // SAFETY: there are `BINS` bins, each with `stride` bytes; a
                 // record is added where those before it leave room for one
-                // of any length.
+                // of any length, and a mark.
                 unsafe {
                     let local = locals.local.get_unchecked_mut(run.bin);
                     let end = run.bin * locals.stride + local.bytes as usize;
-                    let at = locals.records.as_mut_ptr().add(end);
+                    let mut at = locals.records.as_mut_ptr().add(end);
+                    // What a worker hands on may come after the records of
+                    // any sample, so it starts with a mark.
+                    if MARKED && (local.bytes == 0 || local.sample != sample) {
+                        write_mark(at, sample);
+                        at = at.add(MARK_BYTES);
+                        local.bytes += MARK_BYTES as u32;
+                        local.sample = sample;
+                    }
                     if LONG {
                         run.write_long(at, k);
                     } else {
@@ -576,12 +601,15 @@ impl Backend for Bins {
     fn count<'r>(
         &self,
         records: impl Iterator<Item = &'r [u8]>,
+        sample: u32,
         buffers: &mut BinBuffers,
         _turn: usize,
     ) -> Result<(), Error> {
-        match self.k {
-            ..=32 => self.split_with::<false>(records, buffers),
-            _ => self.split_with::<true>(records, buffers),
+        match (self.k <= 32, self.marked) {
+            (true, false) => self.split_with::<false, false>(records, sample, buffers),
+            (false, false) => self.split_with::<true, false>(records, sample, buffers),
+            (true, true) => self.split_with::<false, true>(records, sample, buffers),
+            (false, true) => self.split_with::<true, true>(records, sample, buffers),
         }
     }
 
@@ -816,10 +844,23 @@ impl DiskCounter {
         memory: u64,
         directory: &Path,
     ) -> io::Result<Self> {
+        Self::start(k, strand, threads, memory, directory, false)
+    }
+
+    /// A counter of samples apart, if `marked`, which inputs are then told
+    /// with [`ParallelInput::set_sample`].
+    pub(crate) fn start(
+        k: usize,
+        strand: StrandMode,
+        threads: usize,
+        memory: u64,
+        directory: &Path,
+        marked: bool,
+    ) -> io::Result<Self> {
         if !(1..=MAX_K).contains(&k) || threads == 0 {
             return Err(if threads == 0 { Error::InvalidThreads } else { Error::InvalidK }.into());
         }
-        let bins = Bins::new(k, strand, memory, directory)?;
+        let bins = Bins::new(k, strand, memory, directory, marked)?;
         let failure = Arc::clone(&bins.failure);
         Ok(Self {
             workers: bins.start(threads)?,
@@ -847,7 +888,7 @@ impl DiskCounter {
 
 /// Input split into bins, ready to be counted and written out.
 pub struct DiskCounts {
-    k: usize,
+    pub(crate) k: usize,
     strand: StrandMode,
     threads: usize,
     memory: u64,
@@ -980,6 +1021,26 @@ impl DiskCounts {
         let merger_bytes =
             (self.memory / 8 / self.threads as u64).min(Merger::<R>::needed(largest).max(1));
         let repeats_bytes = merger_bytes * self.threads as u64;
+        // The largest bins first, so that no large one is left for the end
+        // while the other threads idle.
+        let mut order: Vec<(u64, usize)> = self.of_bins(|bin| bin.kmers).zip(0..).collect();
+        order.sort_unstable_by(|a, b| b.cmp(a));
+        let order = order.into_iter().map(|(_, index)| index).collect();
+        self.on_threads(writer, repeats_bytes + extra_reserved, order, |bins| {
+            self.count_bins(bins, merger_bytes, &encode)
+        })
+    }
+
+    /// Have `threads` threads each `count` the bins that it takes, in this
+    /// order, and write from this thread what they make of them. Updates get
+    /// the memory that neither this nor `reserved` bytes take.
+    fn on_threads<K: Keys, const R: usize>(
+        &self,
+        writer: &mut dyn Write,
+        reserved: u64,
+        order: Vec<usize>,
+        count: impl Fn(Turns<'_, K, R>) -> io::Result<()> + Sync,
+    ) -> io::Result<()> {
         // Bounded output channel plus one in-flight buffer per worker.
         let output_bytes = (3 * self.threads * crate::OUTPUT_CHUNK) as u64;
         // Reserve headroom for allocator retention (e.g. pass-1 buffers) and
@@ -988,7 +1049,7 @@ impl DiskCounts {
         let held_bytes: u64 = self.of_bins(Self::bin_bytes).sum();
         let max_limit = self
             .memory
-            .saturating_sub(repeats_bytes + output_bytes + headroom + extra_reserved)
+            .saturating_sub(output_bytes + headroom + reserved)
             .max(self.memory * 3 / 8)
             .max(1);
         let initial_limit = max_limit
@@ -997,12 +1058,9 @@ impl DiskCounts {
             .min(max_limit)
             .max(1);
         let budget = Budget::new(initial_limit, max_limit);
-        // The largest bins first, so that no large one is left for the end
-        // while the other threads idle.
-        let mut order: Vec<(u64, usize)> = self.of_bins(|bin| bin.kmers).zip(0..).collect();
-        order.sort_unstable_by(|a, b| b.cmp(a));
         let progress = Progress {
-            order: order.into_iter().map(|(_, index)| index).collect(),
+            order,
+            most_waiting: self.memory / 8,
             ..Progress::default()
         };
         let (sender, receiver) = crossbeam_channel::bounded::<BinChunk>(2 * self.threads);
@@ -1012,19 +1070,17 @@ impl DiskCounts {
             let _released = ReleaseTurns(&progress);
             for index in 0..self.threads {
                 let (sender, recycled) = (sender.clone(), recycled.clone());
-                let (budget, progress, encode) = (&budget, &progress, &encode);
+                let (budget, progress, count) = (&budget, &progress, &count);
                 std::thread::Builder::new()
                     .name(format!("bin-{index}"))
                     .spawn_scoped(scope, move || {
-                        let result = self.count_bins(
+                        let turns = Turns {
                             budget,
                             progress,
-                            merger_bytes,
-                            encode,
-                            &sender,
-                            &recycled,
-                        );
-                        if let Err(error) = result {
+                            sender: &sender,
+                            recycled: &recycled,
+                        };
+                        if let Err(error) = count(turns) {
                             // Fails harmlessly if the writer already stopped.
                             let _ = sender.send((0, Err(error)));
                         }
@@ -1045,7 +1101,10 @@ impl DiskCounts {
                 if self.ordered && position != turn {
                     let (chunks, done) = waiting.entry(position).or_default();
                     *done |= chunk.is_none();
-                    chunks.extend(chunk);
+                    if let Some(chunk) = chunk {
+                        progress.waiting.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        chunks.push(chunk);
+                    }
                     continue;
                 }
                 if let Some(chunk) = chunk {
@@ -1056,7 +1115,10 @@ impl DiskCounts {
                     loop {
                         turn += 1;
                         let (chunks, done) = waiting.remove(&turn).unwrap_or_default();
-                        chunks.into_iter().try_for_each(&mut write)?;
+                        for chunk in chunks {
+                            progress.waiting.fetch_sub(chunk.len() as u64, Ordering::Relaxed);
+                            write(chunk)?;
+                        }
                         if !done {
                             break;
                         }
@@ -1068,23 +1130,14 @@ impl DiskCounts {
         })
     }
 
-    /// One counting thread: take bins until none are left.
-    fn count_bins<K: Keys, const R: usize>(
+    /// Take bins until none are left, and `count` each, which is given its
+    /// number. Empty ones are passed over.
+    fn each_bin<K: Keys, const R: usize>(
         &self,
-        budget: &Budget<K, R>,
-        progress: &Progress,
-        merger_bytes: u64,
-        encode: &(impl Fn(usize, &mut Updates<K, R>, &mut Output<'_>) -> io::Result<()> + Sync),
-        sender: &crossbeam_channel::Sender<BinChunk>,
-        recycled: &crossbeam_channel::Receiver<Vec<u8>>,
+        turns: &Turns<'_, K, R>,
+        mut count: impl FnMut(usize, Bin, &mut Output<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let canonical = self.strand.is_canonical();
-        let mut merger = Merger::new(merger_bytes);
-        // Bins this thread still counts without merging; see below.
-        let mut unmerged = 0;
-        // Updates per k-mer of the last bin counted with merging, in 256ths.
-        let mut share = 256;
-        let mut block = Buckets::new();
+        let Turns { budget, progress, sender, recycled } = *turns;
         let mut buffer = Vec::new();
         loop {
             let position = progress.next.fetch_add(1, Ordering::Relaxed);
@@ -1106,16 +1159,63 @@ impl DiskCounts {
                 send(Some(std::mem::replace(buffer, replacement)))
             };
             let mut output = Output::new(std::mem::take(&mut buffer), &mut hand_on);
-            // Taking the bin frees its blocks once it has been counted.
             let bin = std::mem::take(&mut *lock(&self.bins[index]));
-            let freed_bin_bytes = Self::bin_bytes(&bin);
             if bin.kmers == 0 {
+                let freed = Self::bin_bytes(&bin);
                 drop(bin);
-                budget.credit_bin_bytes(freed_bin_bytes);
-                buffer = output.finish()?;
-                send(None)?;
-                continue;
+                budget.credit_bin_bytes(freed);
+            } else {
+                count(index, bin, &mut output)?;
             }
+            buffer = output.finish()?;
+            send(None)?;
+        }
+    }
+
+    /// Have the blocks of a bin that are in the file be read while those in
+    /// memory are counted.
+    fn advise_bin(&self, bin: &Bin) {
+        for &(offset, len) in &bin.written {
+            self.spill.advise(offset, len);
+        }
+    }
+
+    /// `read` every block of a bin, with the slack after it; those in the file
+    /// are read into `block`.
+    fn read_bin(
+        &self,
+        bin: &Bin,
+        block: &mut Buckets<u8>,
+        mut read: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for held in bin.held.iter().chain(std::iter::once(&bin.open)) {
+            read(held.with_slack())?;
+        }
+        for &(offset, len) in &bin.written {
+            let len = len as usize;
+            self.spill.read_block(block, offset, len)?;
+            read(&block[..len + RECORD_SLACK])?;
+        }
+        Ok(())
+    }
+
+    /// One counting thread: take bins until none are left.
+    fn count_bins<K: Keys, const R: usize>(
+        &self,
+        turns: Turns<'_, K, R>,
+        merger_bytes: u64,
+        encode: &(impl Fn(usize, &mut Updates<K, R>, &mut Output<'_>) -> io::Result<()> + Sync),
+    ) -> io::Result<()> {
+        let (budget, canonical) = (turns.budget, self.strand.is_canonical());
+        let mut merger = Merger::new(merger_bytes);
+        // Bins this thread still counts without merging; see below.
+        let mut unmerged = 0;
+        // Updates per k-mer of the last bin counted with merging, in 256ths.
+        let mut share = 256;
+        let mut block = Buckets::new();
+        self.each_bin(&turns, |index, bin, output| {
+            // Taking the bin frees its blocks once it has been counted.
+            let freed_bin_bytes = Self::bin_bytes(&bin);
             let bin_kmers = bin.kmers;
             let merging = unmerged == 0;
             // A bin has at most one update per k-mer. One too large for the
@@ -1125,12 +1225,9 @@ impl DiskCounts {
             let updates_per_pass = bin_kmers.div_ceil(passes);
             let needed = Updates::<K, R>::needed(updates_per_pass);
             let mut lease = budget.acquire(self.k, canonical, needed, || {
-                self.spill_held(progress, budget)
+                self.spill_held(turns.progress, budget)
             })?;
-            // Its blocks in the file are read while those in memory are counted.
-            for &(offset, len) in &bin.written {
-                self.spill.advise(offset, len);
-            }
+            self.advise_bin(&bin);
             let updates = lease.updates();
             // Merging leaves fewer. Expecting fewer makes fewer groups, which
             // is faster; if there are more after all, the groups overflow.
@@ -1145,29 +1242,19 @@ impl DiskCounts {
                 if merging {
                     merger.reserve(bin.records)?;
                 }
-                let mut read = |block: &[u8]| {
+                self.read_bin(&bin, &mut block, |block| {
                     if merging {
                         updates.merge_block(&mut merger, block)
                     } else {
                         updates.add_block(block)
                     }
-                };
-                for block in bin.held.iter().chain(std::iter::once(&bin.open)) {
-                    read(block.with_slack())?;
-                }
-                for &(offset, len) in &bin.written {
-                    let len = len as usize;
-                    self.spill.read_block(&mut block, offset, len)?;
-                    read(&block[..len + RECORD_SLACK])?;
-                }
+                })?;
                 if merging {
                     updates.finish_merging(&mut merger)?;
                     share = (updates.added() * 288 / updates_per_pass / passes).clamp(16, 256);
                 }
-                encode(index, updates, &mut output)?;
+                encode(index, updates, output)?;
             }
-            buffer = output.finish()?;
-            send(None)?;
             drop(bin);
             lease.release(freed_bin_bytes);
             // Bins are alike: where few of a bin's records were copies,
@@ -1178,8 +1265,17 @@ impl DiskCounts {
             } else if !merger.was_useful() {
                 unmerged = UNMERGED;
             }
-        }
+            Ok(())
+        })
     }
+}
+
+/// What a thread takes bins from, and hands on what it makes of them with.
+struct Turns<'a, K: Keys, const R: usize> {
+    budget: &'a Budget<K, R>,
+    progress: &'a Progress,
+    sender: &'a crossbeam_channel::Sender<BinChunk>,
+    recycled: &'a crossbeam_channel::Receiver<Vec<u8>>,
 }
 
 /// The group of the sections of a bin of a database that one of `passes`
@@ -1216,13 +1312,21 @@ struct Progress {
     /// Where bins are written in order, the one being written.
     turn: Mutex<usize>,
     turned: Condvar,
+    /// Bytes of output that wait for their bin's turn, and how many may before
+    /// threads wait for that too.
+    waiting: AtomicU64,
+    most_waiting: u64,
 }
 
 impl Progress {
-    /// Wait until no more than `ahead` bins are written before this one.
+    /// Wait until no more than `ahead` bins are written before this one, and
+    /// not too much waits already, unless this is the next.
     fn wait_turn(&self, position: usize, ahead: usize) {
         let mut turn = lock(&self.turn);
-        while position > turn.saturating_add(ahead) {
+        while position > *turn
+            && (position > turn.saturating_add(ahead)
+                || self.waiting.load(Ordering::Relaxed) > self.most_waiting)
+        {
             turn = self
                 .turned
                 .wait(turn)

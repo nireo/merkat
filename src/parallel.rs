@@ -28,6 +28,8 @@ const DECODER_BYTES: u64 = 24 << 20;
 struct Batch {
     bases: Vec<u8>,
     ends: Vec<usize>,
+    /// The sample that all of it is of.
+    sample: u32,
 }
 
 impl Batch {
@@ -49,9 +51,9 @@ impl Batch {
 /// What workers do next.
 enum Work {
     Batch(Batch),
-    /// Read some of a file, and count that.
+    /// Read some of a file of a sample, and count that.
     #[cfg(any(unix, windows))]
-    Part(Part),
+    Part(Part, u32),
 }
 
 // Keep unrelated partition locks off the same cache line.
@@ -197,10 +199,12 @@ pub(crate) trait Backend: Send + Sync + 'static {
 
     fn buffers(&self) -> Result<Self::Buffers, Error>;
 
-    /// Count the k-mers of a batch, the `turn`-th or so.
+    /// Count the k-mers of a batch of `sample`, the `turn`-th or so. Samples
+    /// are all 0 unless they are counted apart.
     fn count<'r>(
         &self,
         records: impl Iterator<Item = &'r [u8]>,
+        sample: u32,
         buffers: &mut Self::Buffers,
         turn: usize,
     ) -> Result<(), Error>;
@@ -223,6 +227,7 @@ impl Backend for ByteShared {
     fn count<'r>(
         &self,
         records: impl Iterator<Item = &'r [u8]>,
+        _sample: u32,
         buffers: &mut ByteUpdates,
         turn: usize,
     ) -> Result<(), Error> {
@@ -303,16 +308,16 @@ impl<B: Backend> Workers<B> {
                     }
                     match work {
                         Work::Batch(mut batch) => {
-                            shared.count(batch.records(), &mut buffers, turn)?;
+                            shared.count(batch.records(), batch.sample, &mut buffers, turn)?;
                             batch.clear();
                             if recycle.send(batch).is_err() {
                                 break;
                             }
                         }
                         #[cfg(any(unix, windows))]
-                        Work::Part(part) => {
+                        Work::Part(part, sample) => {
                             if let Some(records) = part.parse(&mut parser) {
-                                shared.count(records, &mut buffers, turn)?;
+                                shared.count(records, sample, &mut buffers, turn)?;
                             }
                         }
                     }
@@ -361,6 +366,7 @@ impl<B: Backend> Workers<B> {
             k: self.k,
             threads: self.threads,
             decoders: self.decoders,
+            sample: 0,
             _counter: std::marker::PhantomData,
         }
     }
@@ -485,7 +491,7 @@ impl ParallelCounter {
         let started = Instant::now();
         let (own, workers) = if k <= MAX_WIDE_K {
             let memory = crate::total_memory() / 4 * 3;
-            let bins = Bins::new(k, strand, memory, &std::env::temp_dir())
+            let bins = Bins::new(k, strand, memory, &std::env::temp_dir(), false)
                 .map_err(|_| Error::TemporaryFile)?;
             let workers = bins.start(threads)?;
             (workers.producer(), Counting::Bins(workers))
@@ -591,6 +597,8 @@ pub struct ParallelInput<'a> {
     k: usize,
     threads: usize,
     decoders: usize,
+    /// The sample that what is submitted is of.
+    sample: u32,
     _counter: std::marker::PhantomData<&'a ()>,
 }
 
@@ -609,10 +617,20 @@ impl ParallelInput<'_> {
         self.threads
     }
 
+    /// Submit what follows as of `sample`, starting with a new record.
+    pub(crate) fn set_sample(&mut self, sample: u32) -> Result<(), Error> {
+        self.start_record();
+        if sample != self.sample {
+            self.submit()?;
+            self.sample = sample;
+        }
+        Ok(())
+    }
+
     /// Have a worker read, parse and count a part of a file.
     #[cfg(any(unix, windows))]
     pub(crate) fn submit_part(&self, part: Part) -> Result<(), Error> {
-        self.sender.send(Work::Part(part)).map_err(|_| self.failed())
+        self.sender.send(Work::Part(part, self.sample)).map_err(|_| self.failed())
     }
 
     /// Whether workers have enough to do for now.
@@ -686,7 +704,8 @@ impl ParallelInput<'_> {
             return Ok(());
         }
         let replacement = self.recycled.try_recv().unwrap_or_default();
-        let batch = std::mem::replace(&mut self.batch, replacement);
+        let mut batch = std::mem::replace(&mut self.batch, replacement);
+        batch.sample = self.sample;
         self.sender.send(Work::Batch(batch)).map_err(|_| self.failed())?;
         // Fill the worker pool quickly on small inputs, then amortize routing
         // and synchronization with larger batches on sustained streams.
@@ -720,7 +739,7 @@ mod tests {
         for strand in [StrandMode::Forward, StrandMode::Canonical] {
             let shared = ByteShared::new(k, strand, 32, 0).unwrap();
             let mut updates = shared.buffers().unwrap();
-            shared.count([&sequence[..]].into_iter(), &mut updates, 0).unwrap();
+            shared.count([&sequence[..]].into_iter(), 0, &mut updates, 0).unwrap();
             assert!(updates.peak_buffered_bytes >= BYTE_UPDATE_BYTES);
             assert!(
                 updates.peak_buffered_bytes

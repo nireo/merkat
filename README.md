@@ -51,6 +51,10 @@ merkat filter human.merkat reads.fastq.gz --max-kmers 0 -o clean.fastq.gz
 # A count matrix: a row for each k-mer, a column for each sample
 merkat matrix *.merkat -o matrix.tsv
 
+# The same of sequences, with no databases: much faster for many genomes of a
+# species
+merkat matrix -k 31 genomes/*.fa.gz -o matrix.tsv
+
 # KMC databases, KFF files and FastK tables, for Smudgeplot, GeneScope.FK
 # and MerquryFK
 merkat convert counts.kmc_pre -o counts.merkat

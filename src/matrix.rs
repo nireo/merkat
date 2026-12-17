@@ -8,6 +8,8 @@
 //! their values, whichever takes fewer steps for rows of as many records as
 //! those of the range before ([`Merge`]). Rows are in the order of the
 //! values, which is the same for all databases of the same k.
+//!
+//! `counted` makes the same matrices of sequences, with no databases.
 
 use std::io::{self, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
@@ -19,6 +21,72 @@ use crate::sink::{MAX_CELL, Output, push_cell, write_ordered_sized};
 use crate::table::Mixer;
 use crate::table_wide::{HighKey, unmix_lo};
 use crate::{Database, decode_packed32, refused, invalid};
+
+/// Which rows a matrix has, and what is written of them.
+#[derive(Clone, Copy, Debug)]
+struct Choices {
+    limits: Limits,
+    presence: bool,
+    packed: bool,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self {
+            limits: Limits {
+                min_count: 1,
+                least: 1,
+                most: usize::MAX,
+            },
+            presence: false,
+            packed: false,
+        }
+    }
+}
+
+/// The methods of a matrix that make its [`Choices`].
+macro_rules! choices {
+    () => {
+        /// A sample has a k-mer if its count is at least this [default: 1].
+        pub fn min_count(mut self, count: u64) -> Self {
+            self.choices.limits.min_count = count.max(1);
+            self
+        }
+
+        /// Rows are of k-mers that at least this many samples have, at least
+        /// one [default: 1].
+        pub fn min_samples(mut self, samples: usize) -> Self {
+            self.choices.limits.least = samples.max(1);
+            self
+        }
+
+        /// Rows are of k-mers that at most this many samples have [default:
+        /// all].
+        pub fn max_samples(mut self, samples: usize) -> Self {
+            self.choices.limits.most = samples;
+            self
+        }
+
+        /// Cells say only whether a sample has a k-mer: 1 or 0 [default:
+        /// false].
+        pub fn presence(mut self, presence: bool) -> Self {
+            self.choices.presence = presence;
+            self
+        }
+
+        /// In binary, k-mers of up to 32 bases are their keys, of 8 bytes,
+        /// rather than their bases (see [`MatrixLayout::packed`]) [default:
+        /// false].
+        pub fn packed(mut self, packed: bool) -> Self {
+            self.choices.packed = packed;
+            self
+        }
+    };
+}
+
+mod counted;
+
+pub use counted::{MatrixCounter, MatrixCounts};
 
 /// A count matrix of databases, one for each sample: a row for every k-mer
 /// that enough of them have, with its count in each, in one pass over the
@@ -50,11 +118,7 @@ pub struct Matrix<'a> {
     names: Vec<String>,
     inputs: Vec<&'a Database>,
     threads: usize,
-    min_count: u64,
-    min_samples: usize,
-    max_samples: usize,
-    presence: bool,
-    packed: bool,
+    choices: Choices,
 }
 
 impl std::fmt::Debug for Matrix<'_> {
@@ -62,11 +126,7 @@ impl std::fmt::Debug for Matrix<'_> {
         f.debug_struct("Matrix")
             .field("names", &self.names)
             .field("threads", &self.threads)
-            .field("min_count", &self.min_count)
-            .field("min_samples", &self.min_samples)
-            .field("max_samples", &self.max_samples)
-            .field("presence", &self.presence)
-            .field("packed", &self.packed)
+            .field("choices", &self.choices)
             .finish_non_exhaustive()
     }
 }
@@ -153,11 +213,7 @@ impl<'a> Matrix<'a> {
             names: Vec::new(),
             inputs: Vec::new(),
             threads: std::thread::available_parallelism().map_or(1, usize::from),
-            min_count: 1,
-            min_samples: 1,
-            max_samples: usize::MAX,
-            presence: false,
-            packed: false,
+            choices: Choices::default(),
         }
     }
 
@@ -165,18 +221,7 @@ impl<'a> Matrix<'a> {
     /// header of TSV says of it: it may have no tab or line break, and no
     /// other sample may have it.
     pub fn sample(mut self, name: impl Into<String>, database: &'a Database) -> io::Result<Self> {
-        let name = name.into();
-        let wrong = if name.contains(['\t', '\n', '\r']) {
-            Some(format!("a sample's name may have no tab or line break: {name:?}"))
-        } else if self.names.contains(&name) {
-            Some(format!("two samples are named '{name}'"))
-        } else {
-            None
-        };
-        if let Some(message) = wrong {
-            return Err(refused(message));
-        }
-        self.names.push(name);
+        add_name(&mut self.names, name.into())?;
         self.inputs.push(database);
         Ok(self)
     }
@@ -192,38 +237,7 @@ impl<'a> Matrix<'a> {
         self
     }
 
-    /// A sample has a k-mer if its count is at least this [default: 1].
-    pub fn min_count(mut self, count: u64) -> Self {
-        self.min_count = count.max(1);
-        self
-    }
-
-    /// Rows are of k-mers that at least this many samples have, at least one
-    /// [default: 1].
-    pub fn min_samples(mut self, samples: usize) -> Self {
-        self.min_samples = samples.max(1);
-        self
-    }
-
-    /// Rows are of k-mers that at most this many samples have [default: all].
-    pub fn max_samples(mut self, samples: usize) -> Self {
-        self.max_samples = samples;
-        self
-    }
-
-    /// Cells say only whether a sample has a k-mer: 1 or 0 [default: false].
-    pub fn presence(mut self, presence: bool) -> Self {
-        self.presence = presence;
-        self
-    }
-
-    /// In binary, k-mers of up to 32 bases are their keys, of 8 bytes,
-    /// rather than their bases (see [`MatrixLayout::packed`]) [default:
-    /// false].
-    pub fn packed(mut self, packed: bool) -> Self {
-        self.packed = packed;
-        self
-    }
+    choices!();
 
     /// How rows are stored in binary.
     pub fn layout(&self) -> io::Result<MatrixLayout> {
@@ -235,13 +249,7 @@ impl<'a> Matrix<'a> {
     /// failures may leave partial output.
     pub fn write_tsv(&self, mut writer: impl Write) -> io::Result<MatrixSummary> {
         let plan = self.plan()?;
-        let mut header = b"kmer".to_vec();
-        for name in &self.names {
-            header.push(b'\t');
-            header.extend_from_slice(name.as_bytes());
-        }
-        header.push(b'\n');
-        writer.write_all(&header)?;
+        writer.write_all(&tsv_header(&self.names))?;
         self.run(&plan, None, &mut writer)
     }
 
@@ -262,14 +270,7 @@ impl<'a> Matrix<'a> {
     pub fn write_npy<W: Write + Seek>(&self, mut writer: W) -> io::Result<MatrixSummary> {
         let plan = self.plan()?;
         let layout = self.layout_of(&plan);
-        let start = writer.stream_position()?;
-        writer.write_all(&layout.npy_header(0))?;
-        let summary = self.run(&plan, Some(layout), &mut writer)?;
-        let end = writer.stream_position()?;
-        writer.seek(SeekFrom::Start(start))?;
-        writer.write_all(&layout.npy_header(summary.rows))?;
-        writer.seek(SeekFrom::Start(end))?;
-        Ok(summary)
+        write_npy_with(&mut writer, layout, |writer| self.run(&plan, Some(layout), writer))
     }
 
     fn plan(&self) -> io::Result<Plan<'a>> {
@@ -286,13 +287,13 @@ impl<'a> Matrix<'a> {
             .max()
             .unwrap_or(0);
         let count_bytes = match most {
-            _ if self.presence => 0,
+            _ if self.choices.presence => 0,
             0..=0xff => 1,
             0x100..=0xffff => 2,
             0x1_0000..=0xffff_ffff => 4,
             _ => 8,
         };
-        let packed = self.packed && k <= 32;
+        let packed = self.choices.packed && k <= 32;
         MatrixLayout {
             k,
             samples: self.inputs.len(),
@@ -340,8 +341,9 @@ impl<'a> Matrix<'a> {
             key,
             k: plan.header.k,
             samples: self.inputs.len(),
-            presence: self.presence,
+            presence: self.choices.presence,
             layout,
+            capped: false,
         };
         let scratches = Pool::<Scratch>::default();
         let bins = plan.header.bins as usize;
@@ -370,11 +372,7 @@ impl<'a> Matrix<'a> {
             return Ok(());
         };
         let (keys, size) = (plan.header.keys(), plan.header.extra());
-        let limits = Limits {
-            min_count: self.min_count,
-            least: self.min_samples,
-            most: self.max_samples,
-        };
+        let limits = self.choices.limits;
         let Scratch {
             decoded,
             sorting,
@@ -395,6 +393,46 @@ impl<'a> Matrix<'a> {
     }
 }
 
+/// Add the name of a sample to `names`, if it may be.
+fn add_name(names: &mut Vec<String>, name: String) -> io::Result<()> {
+    if name.contains(['\t', '\n', '\r']) {
+        return Err(refused(format!("a sample's name may have no tab or line break: {name:?}")));
+    }
+    if names.contains(&name) {
+        return Err(refused(format!("two samples are named '{name}'")));
+    }
+    names.push(name);
+    Ok(())
+}
+
+/// The first line of a matrix as TSV.
+fn tsv_header(names: &[String]) -> Vec<u8> {
+    let mut header = b"kmer".to_vec();
+    for name in names {
+        header.push(b'\t');
+        header.extend_from_slice(name.as_bytes());
+    }
+    header.push(b'\n');
+    header
+}
+
+/// Write a `.npy` file of the rows that `rows` writes, and then its header
+/// again, with their number.
+fn write_npy_with<W: Write + Seek>(
+    writer: &mut W,
+    layout: MatrixLayout,
+    rows: impl FnOnce(&mut W) -> io::Result<MatrixSummary>,
+) -> io::Result<MatrixSummary> {
+    let start = writer.stream_position()?;
+    writer.write_all(&layout.npy_header(0))?;
+    let summary = rows(writer)?;
+    let end = writer.stream_position()?;
+    writer.seek(SeekFrom::Start(start))?;
+    writer.write_all(&layout.npy_header(summary.rows))?;
+    writer.seek(SeekFrom::Start(end))?;
+    Ok(summary)
+}
+
 /// What a thread makes rows with, and how many it made.
 #[derive(Default)]
 struct Scratch {
@@ -412,16 +450,16 @@ const LANES: usize = 64;
 
 /// Which cells are counts, and which rows are kept: those of k-mers that from
 /// `least` to `most` samples have, with a count of at least `min_count`.
-#[derive(Clone, Copy)]
-struct Limits {
-    min_count: u64,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub(crate) min_count: u64,
     least: usize,
     most: usize,
 }
 
 impl Limits {
     #[inline(always)]
-    fn keep(&self, present: usize) -> bool {
+    pub(crate) fn keep(&self, present: usize) -> bool {
         (self.least..=self.most).contains(&present)
     }
 }
@@ -888,16 +926,19 @@ impl Key for Whole {
 }
 
 /// Encodes rows, as TSV or in binary.
-struct Encoder<'k, K> {
+struct Encoder<'k, K: ?Sized> {
     key: &'k K,
     k: usize,
     samples: usize,
     presence: bool,
     /// How to store rows in binary; TSV if there is none.
     layout: Option<MatrixLayout>,
+    /// Whether counts too large for that are written as the largest that is
+    /// not, rather than being an error.
+    capped: bool,
 }
 
-impl<K: Key> Encoder<'_, K> {
+impl<K: Key + ?Sized> Encoder<'_, K> {
     /// Append the row of the k-mer of this value and these bytes beside it,
     /// with the count of each sample, zero for those without it.
     #[inline(always)]
@@ -955,21 +996,28 @@ impl<K: Key> Encoder<'_, K> {
                     }
                 }
             }
-            1 => put_counts::<1>(bytes, cells)?,
-            2 => put_counts::<2>(bytes, cells)?,
-            4 => put_counts::<4>(bytes, cells)?,
-            _ => put_counts::<8>(bytes, cells)?,
+            1 => put_counts::<1>(bytes, cells, self.capped)?,
+            2 => put_counts::<2>(bytes, cells, self.capped)?,
+            4 => put_counts::<4>(bytes, cells, self.capped)?,
+            _ => put_counts::<8>(bytes, cells, self.capped)?,
         }
         Ok(())
     }
 }
 
-/// Put `cells` in `bytes`, `BYTES` bytes each.
+/// Put `cells` in `bytes`, `BYTES` bytes each, the largest if they are above it
+/// and `capped`.
 #[inline(always)]
-fn put_counts<const BYTES: usize>(bytes: &mut [u8], cells: &[u64]) -> io::Result<()> {
+fn put_counts<const BYTES: usize>(bytes: &mut [u8], cells: &[u64], capped: bool) -> io::Result<()> {
     let most = u64::MAX >> (64 - 8 * BYTES);
     if cells.iter().fold(0, |all, &cell| all | cell) > most {
-        return Err(invalid("a count above what its database's histogram has"));
+        if !capped {
+            return Err(invalid("a count above what its database's histogram has"));
+        }
+        for (bytes, &cell) in bytes.chunks_exact_mut(BYTES).zip(cells) {
+            bytes.copy_from_slice(&cell.min(most).to_le_bytes()[..BYTES]);
+        }
+        return Ok(());
     }
     for (bytes, &cell) in bytes.chunks_exact_mut(BYTES).zip(cells) {
         bytes.copy_from_slice(&cell.to_le_bytes()[..BYTES]);

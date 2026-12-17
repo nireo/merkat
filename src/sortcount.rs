@@ -19,15 +19,17 @@
 //!   the order in which the output wants them.
 
 mod long;
+mod samples;
 
 use std::io;
 
 pub(crate) use long::Shape;
+pub(crate) use samples::{Copies, SampleCount, SampleRecords};
 
 use crate::histogram::Tally;
 use crate::simd::vectorized;
 use crate::sink::{Output, push_mixed_rows};
-use crate::superkmer::{MAX_K, MAX_RUN, record_bytes};
+use crate::superkmer::{MARK_BYTES, MAX_K, MAX_RUN, read_mark, record_bytes};
 use crate::table::{Buckets, Mixer, key_bits};
 use crate::{CountFilter, Error, invalid};
 
@@ -79,10 +81,26 @@ fn for_each_record<const R: usize>(
     k: usize,
     mut visit: impl FnMut(usize, &[u64; R]) -> Result<(), Error>,
 ) -> io::Result<()> {
+    for_each_marked::<R, false>(block, k, |_, kmers, words| visit(kmers, words))
+}
+
+/// The same, of a block with marks of samples, if `MARKED`: each is given to
+/// `visit` as the sample, instead of a record.
+#[inline(always)]
+fn for_each_marked<const R: usize, const MARKED: bool>(
+    block: &[u8],
+    k: usize,
+    mut visit: impl FnMut(Option<u32>, usize, &[u64; R]) -> Result<(), Error>,
+) -> io::Result<()> {
     debug_assert!(R >= (MAX_RUN + k - 1).div_ceil(32));
     let end = block.len() - RECORD_SLACK;
     let mut at = 0;
     while at < end {
+        if MARKED && let Some(sample) = read_mark(&block[at..]) {
+            visit(Some(sample), 0, &[0; R])?;
+            at += MARK_BYTES;
+            continue;
+        }
         // SAFETY: `at` is in bounds.
         let kmers = usize::from(unsafe { *block.get_unchecked(at) } & (MAX_RUN - 1) as u8) + 1;
         let next = at + record_bytes(kmers, k);
@@ -96,7 +114,7 @@ fn for_each_record<const R: usize>(
             let bases = block.as_ptr().add(at + 1 + 8 * index);
             u64::from_be(bases.cast::<u64>().read_unaligned())
         });
-        visit(kmers, &words)?;
+        visit(None, kmers, &words)?;
         at = next;
     }
     Ok(())
@@ -506,8 +524,7 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     /// Add the k-mers of a merged record.
     #[inline(always)]
     fn add_merged(&mut self, entry: &Entry<R>) -> Result<(), Error> {
-        let kmers = (entry.copies & (COPY - 1)) as usize + 1;
-        self.add(&entry.words, kmers, entry.copies >> 8)
+        self.add(&entry.words, entry.kmers(), entry.copies >> 8)
     }
 
     #[cold]
@@ -595,6 +612,29 @@ impl<K: Keys, const R: usize> Updates<K, R> {
         Ok(())
     }
 
+    /// Visit every distinct k-mer, in ascending order of the keys, with its
+    /// updates, whose labels (see [`label`]) ascend too, and drop all updates.
+    /// They must have a word for labels (see [`Shape`]).
+    pub(crate) fn drain_labelled(
+        &mut self,
+        mut visit: impl FnMut(&K::Update, &[K::Update]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (group_bits, weight_bits) = (self.group_bits, self.weight_bits);
+        debug_assert!(self.heavy.is_empty() && weight_bits >= u32::BITS);
+        for group in 0..self.groups.len() {
+            let stored = &self.arena[group * self.room..self.groups[group].next];
+            let length = self.scratch.sort(stored, &self.overflow[group]);
+            let sorted = &self.scratch.sorted[..length];
+            for same in sorted.chunk_by(|a, b| a.same_key(b, weight_bits)) {
+                let mut key = same[0].kept(group as u64, weight_bits);
+                K::Update::restore(std::slice::from_mut(&mut key), group as u64, group_bits, weight_bits);
+                visit(&key, same)?;
+            }
+        }
+        self.clear();
+        Ok(())
+    }
+
     /// Add the counts of all distinct k-mers to `tally`, and drop all updates.
     pub(crate) fn tally(&mut self, tally: &mut Tally) -> io::Result<()> {
         if !self.heavy.is_empty() {
@@ -624,7 +664,38 @@ fn grow<T: Copy>(values: &mut Vec<T>, length: usize, zero: T) {
     }
 }
 
+/// The label of an update that has one.
+#[inline(always)]
+pub(crate) fn label<U: Update>(update: &U) -> u32 {
+    update.last() as u32
+}
+
 impl<U: Update> GroupScratch<U> {
+    /// Sort the updates of `stored` and `overflow` into the first of `sorted`,
+    /// which has room for one more. Returns their number.
+    #[inline(never)]
+    fn sort(&mut self, stored: &[U], overflow: &[U]) -> usize {
+        vectorized!(_simd => self.sort_with(stored, overflow))
+    }
+
+    #[inline(always)]
+    fn sort_with(&mut self, stored: &[U], overflow: &[U]) -> usize {
+        let updates = if overflow.is_empty() {
+            stored
+        } else {
+            self.joined.clear();
+            self.joined.extend_from_slice(stored);
+            self.joined.extend_from_slice(overflow);
+            &self.joined
+        };
+        let length = updates.len();
+        if length > 0 {
+            grow(&mut self.sorted, length + 1, U::ZERO);
+            U::sort(updates, &mut self.sorted[..length], &mut self.buckets);
+        }
+        length
+    }
+
     /// Sort the updates of `stored` and `overflow`, of group `group`, and sum
     /// those of equal keys. Leaves the distinct keys (if `KEYS`) in `keys` and
     /// their counts in `counts`, and returns their number.
@@ -651,24 +722,14 @@ impl<U: Update> GroupScratch<U> {
         group_bits: u32,
         weight_bits: u32,
     ) -> usize {
-        let updates = if overflow.is_empty() {
-            stored
-        } else {
-            self.joined.clear();
-            self.joined.extend_from_slice(stored);
-            self.joined.extend_from_slice(overflow);
-            &self.joined
-        };
-        let length = updates.len();
+        let length = self.sort_with(stored, overflow);
         if length == 0 {
             return 0;
         }
-        grow(&mut self.sorted, length + 1, U::ZERO);
         if KEYS {
             grow(&mut self.keys, length, U::ZERO);
         }
         grow(&mut self.counts, length, 0);
-        U::sort(updates, &mut self.sorted[..length], &mut self.buckets);
         // A key that differs from the last one ends it.
         self.sorted[length] = self.sorted[length - 1].flipped();
         let weight_mask = u64::MAX >> (64 - weight_bits);
@@ -845,6 +906,12 @@ impl<const R: usize> Entry<R> {
             words: std::array::from_fn(|index| words[index] & mask[index]),
             copies: COPY | (kmers - 1) as u64,
         }
+    }
+
+    /// How many k-mers the record has.
+    #[inline(always)]
+    fn kmers(&self) -> usize {
+        (self.copies & (COPY - 1)) as usize + 1
     }
 
     /// A hash of folded products of pairs of words, each mixed with a

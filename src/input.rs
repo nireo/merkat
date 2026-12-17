@@ -260,6 +260,14 @@ impl<'a, 'p> Stream<'a, 'p> {
         }
     }
 
+    /// Read what follows as of `sample`, if samples are counted apart.
+    fn set_sample(&mut self, sample: u32) -> io::Result<()> {
+        if let CountSink::Parallel(input) = &mut self.counter {
+            input.set_sample(sample)?;
+        }
+        Ok(())
+    }
+
     fn start_record(&mut self) -> io::Result<()> {
         match &mut self.counter {
             CountSink::Parallel(counter) => counter.start_record(),
@@ -338,6 +346,18 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
     readers: usize,
     on_progress: Option<ProgressCallback<'_>>,
 ) -> io::Result<InputStats> {
+    count_sample_files(input, paths, |_| 0, readers, on_progress)
+}
+
+/// [`count_parallel_files`], where the file at an index is of the sample that
+/// `sample_of` says.
+pub(crate) fn count_sample_files<'a, P: AsRef<Path> + Sync>(
+    input: impl Fn() -> ParallelInput<'a> + Sync,
+    paths: &[P],
+    sample_of: impl Fn(usize) -> u32 + Sync,
+    readers: usize,
+    on_progress: Option<ProgressCallback<'_>>,
+) -> io::Result<InputStats> {
     if readers == 0 {
         return Err(refused("reader count must be greater than zero"));
     }
@@ -351,7 +371,8 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
         if let Some(report) = on_progress {
             stream = stream.with_progress(report);
         }
-        for path in paths {
+        for (index, path) in paths.iter().enumerate() {
+            stream.set_sample(sample_of(index))?;
             stream.add_file(path)?;
         }
         return stream.finish();
@@ -361,8 +382,7 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
         let mut handles = Vec::new();
         let readers = readers.min(paths.len());
         for index in 0..readers {
-            let next = &next;
-            let input = &input;
+            let (next, input, sample_of) = (&next, &input, &sample_of);
             handles.push(
                 std::thread::Builder::new()
                     .name(format!("reader-{index}"))
@@ -373,8 +393,11 @@ pub fn count_parallel_files<'a, P: AsRef<Path> + Sync>(
                         if let Some(report) = on_progress {
                             stream = stream.with_progress(report);
                         }
-                        while let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(path) = paths.get(index) else { break };
                             let path = path.as_ref();
+                            stream.set_sample(sample_of(index))?;
                             stream = stream.with_source(path);
                             stream.add_file(path)?;
                         }

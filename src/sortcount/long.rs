@@ -17,6 +17,11 @@
 //! that this frees at the bottom, with those that were zero, hold its weight.
 //! Updates then sort as arrays of words do, and those of one k-mer are next to
 //! each other.
+//!
+//! With one word more than that, which is zero in a sort key, any `u32` fits
+//! where the weight is: such updates are **labelled**, with the record that
+//! they are of, say, and are drained with their labels rather than summed (see
+//! [`Updates::drain_labelled`]). Those of k <= 32 are too, as `W = 2`.
 
 use std::io;
 
@@ -25,7 +30,7 @@ use crate::Error;
 use crate::convert::first_bits;
 use crate::sink::{Output, push_words_row};
 use crate::superkmer::MAX_RUN;
-use crate::table::{C1, C2, Mixer, SEED};
+use crate::table::{C1, C2, Mixer, SEED, key_bits};
 use crate::table_wide::{M3, mix_folded, unmix_folded};
 
 /// Words of a k-mer of `k` bases.
@@ -34,7 +39,8 @@ pub(crate) const fn words_of(k: usize) -> usize {
     k.div_ceil(32)
 }
 
-/// How k-mers of `N` words are made sort keys of `W` words, and back.
+/// How k-mers of `N` words are made sort keys of `W` words, and back. With a
+/// word for labels, `N` may be 1.
 ///
 /// A k-mer is a number of 2k bits, two a base (A, C, G and T are 0 to 3), the
 /// first base highest: in `N` words, the most significant first, which holds
@@ -44,11 +50,12 @@ pub(crate) struct Shape<const N: usize, const W: usize> {
     k: usize,
     /// Bits of the first word of a k-mer, 2 to 64.
     top: u32,
-    /// Low bits of a sort key that are zero.
+    /// Low bits of a sort key that are zero, but for the word of a label.
     free: u32,
     /// Bytes that a key has beside its value in a database.
     extra: usize,
-    /// The permutation that makes the values of whole keys of their hash.
+    /// The permutation that makes the values of whole keys of their hash, or
+    /// of k-mers of one word.
     mixer: Mixer,
 }
 
@@ -56,6 +63,8 @@ impl<const N: usize, const W: usize> Shape<N, W> {
     /// Whether keys have the k-mer's high bits beside the value (k <= 128),
     /// rather than all of it.
     const WIDE: bool = N <= 4;
+    /// Whether there is a word for a label after the sort key.
+    const LABELLED: bool = W == if Self::WIDE { N + 1 } else { N + 2 };
 
     /// What the words of a k-mer above its lowest come to, as
     /// `crate::table_wide::HighKey::fold` has it.
@@ -74,7 +83,9 @@ impl<const N: usize, const W: usize> Shape<N, W> {
     #[inline(always)]
     pub(crate) fn sort_key(&self, kmer: &[u64; N]) -> [u64; W] {
         let mut key = [0; W];
-        if Self::WIDE {
+        if N == 1 {
+            key[0] = self.mixer.mix(kmer[0]) << self.free;
+        } else if Self::WIDE {
             key[0] = mix_folded(Self::fold(kmer), kmer[N - 1]);
             // The high words, shifted to the top. A shift by 64 in two steps,
             // for when there is none to do.
@@ -138,15 +149,15 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
 
     fn new(k: usize) -> Self {
         const {
-            assert!(N >= 2 && W == if Self::WIDE { N } else { N + 1 });
+            assert!(Self::LABELLED || N >= 2 && W == if Self::WIDE { N } else { N + 1 });
         }
         assert!(words_of(k) == N, "k = {k} has other words");
         let top = first_bits(k);
         let (free, extra) = match Self::WIDE {
-            true => (64 - top, (2 * k - 64).div_ceil(8)),
+            true => (64 - top, (2 * k).saturating_sub(64).div_ceil(8)),
             false => (64 - 8 * top.div_ceil(8), k.div_ceil(4)),
         };
-        let mixer = Mixer::new(64, SEED);
+        let mixer = Mixer::new(if N == 1 { key_bits(k) } else { 64 }, SEED);
         Self { k, top, free, extra, mixer }
     }
 
@@ -156,11 +167,14 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
     }
 
     fn free(&self) -> u32 {
-        self.free
+        self.free + if Self::LABELLED { 64 } else { 0 }
     }
 
     #[inline(always)]
     fn kmer(&self, key: &[u64; W]) -> [u64; N] {
+        if N == 1 {
+            return [self.mixer.unmix(key[0] >> self.free); N];
+        }
         if Self::WIDE {
             let mut kmer = self.kmer_high(key);
             kmer[N - 1] = unmix_folded(Self::fold(&kmer), key[0]);
@@ -177,7 +191,7 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
     ) -> &'a [u64] {
         values.clear();
         for key in keys {
-            values.push(key[0]);
+            values.push(if N == 1 { key[0] >> self.free } else { key[0] });
             self.push_extra(key, extra);
         }
         values
@@ -289,7 +303,9 @@ impl<const N: usize, const W: usize, const R: usize> Updates<Shape<N, W>, R> {
         let (group_bits, weight_bits) = (self.group_bits, self.weight_bits);
         let heaviest = u64::MAX >> (64 - weight_bits);
         if RARE {
-            if self.passes > 1 && key[0] % self.passes != self.pass {
+            // Of the value, as the low bits of a key of one word are zero.
+            let value = if N == 1 { key[0] >> self.keys.free } else { key[0] };
+            if self.passes > 1 && value % self.passes != self.pass {
                 return Ok(());
             }
             if copies > heaviest {

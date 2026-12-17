@@ -1,6 +1,7 @@
 mod output;
 mod summary;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -14,8 +15,8 @@ use merkat::files::{self, OutputFormat, about, all_cores, gzip_level, parse_size
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
     Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format, Histogram,
-    Limit, Matrix, PanelCounter, ParallelCounter, ParallelInput, Profile, ReadsSummary,
-    SetOperation, StrandMode,
+    Limit, Matrix, MatrixCounter, MatrixLayout, MatrixSummary, PanelCounter, ParallelCounter,
+    ParallelInput, Profile, ReadsSummary, SetOperation, StrandMode,
 };
 use output::OutputFile;
 
@@ -54,9 +55,9 @@ enum Command {
     /// Count the pairs of k-mers that differ at one base into the .smu file
     /// that Smudgeplot plots, as its 'hetmers' does
     Hetmers(HetmersArgs),
-    /// Make a count matrix of databases, one for each sample: a row for every
-    /// k-mer that enough of them have, with its count in each. They are read
-    /// through once and not loaded
+    /// Make a count matrix of databases, one for each sample, or with -k of
+    /// sequences: a row for every k-mer that enough of them have, with its
+    /// count in each. Databases are read through once and not loaded
     Matrix(MatrixArgs),
     /// Write the count of every k-mer of every read in a merkat database, which
     /// is neither loaded nor has to fit in memory
@@ -351,13 +352,30 @@ enum MatrixFormat {
   merkat matrix *.merkat -o matrix.tsv
   merkat matrix *.merkat -o matrix.npy --min-count 2 --min-samples 5
   merkat matrix a=x.merkat b=y.merkat --presence -o presence.npy
+  merkat matrix -k 31 genomes/*.fa.gz -o matrix.tsv
+  merkat matrix -k 31 a=a_1.fq.gz a=a_2.fq.gz b=b.fq.gz -o matrix.tsv
 
-Rows are in the same order for all databases of the same k, but not sorted.")]
+Rows are in the same order for all databases of the same k, but not sorted.
+With -k, samples are counted together, with no databases: much faster for
+samples that have most in common, such as genomes of a species.")]
 struct MatrixArgs {
     /// Databases, one for each sample, in the order of the columns: FILE, of
-    /// a sample named after the file without its extension, or NAME=FILE
+    /// a sample named after the file without its extension, or NAME=FILE. With
+    /// -k, FASTA, FASTQ or BAM files, of which several may have the same NAME
+    /// and are one sample; '@FILE' stands for those that FILE lists, one per
+    /// line
     #[arg(value_name = "[NAME=]FILE", required = true)]
-    databases: Vec<String>,
+    inputs: Vec<String>,
+    /// Count the k-mers of this length of sequences, rather than take the
+    /// counts of databases
+    #[arg(short = 'k', long)]
+    k: Option<usize>,
+    /// With -k, count forward strands separately instead of canonicalizing
+    #[arg(long, requires = "k")]
+    forward: bool,
+    /// With -k, concurrent input-file readers (bounded by input count)
+    #[arg(long, default_value_t = 2, value_parser = parse_threads, requires = "k")]
+    readers: usize,
     /// Output file; '-' means stdout
     #[arg(short, long)]
     output: PathBuf,
@@ -383,8 +401,14 @@ struct MatrixArgs {
     /// than their bases
     #[arg(long)]
     packed: bool,
+    /// With -k, bytes of a count in npy: 1, 2, 4 or 8. Larger counts than fit
+    /// are written as the largest that does. (Databases say what their largest
+    /// count is, so as few as hold that are used.) [default: 4]
+    #[arg(long, value_name = "N", requires = "k", value_parser = PossibleValuesParser::new(["1", "2", "4", "8"])
+          .map(|bytes| bytes.parse::<usize>().expect("one of those")))]
+    count_bytes: Option<usize>,
     #[command(flatten)]
-    threads: ThreadsArgs,
+    resources: ResourceArgs,
 }
 
 #[derive(Args)]
@@ -1058,19 +1082,34 @@ fn input_limits(given: &[String], names: &[&str], flag: &str) -> io::Result<Vec<
     Ok(each.into_iter().map(|own| own.or(all)).collect())
 }
 
-fn matrix(args: MatrixArgs) -> io::Result<()> {
-    let mut samples: Vec<(String, PathBuf)> = Vec::with_capacity(args.databases.len());
-    for given in &args.databases {
-        let (name, path) = match given.split_once('=') {
-            Some((name, path)) if !Path::new(given).exists() => (name.to_owned(), PathBuf::from(path)),
-            _ => {
-                let path = PathBuf::from(given);
-                let name = path.file_stem().unwrap_or(path.as_os_str());
-                (name.to_string_lossy().into_owned(), path)
-            }
+/// A sample of a matrix: its name, whether that was given, and its file.
+struct SampleFile {
+    name: String,
+    named: bool,
+    path: PathBuf,
+}
+
+/// The samples that `given` names, as [NAME=]FILE. Of `sequences`, an extension
+/// of compressed files is not part of the name, as that of the others is not.
+fn sample_files(given: &[String], sequences: bool) -> Vec<SampleFile> {
+    let of_path = |path: PathBuf| {
+        let uncompressed = match path.extension() {
+            Some(extension) if sequences && extension == "gz" => path.with_extension(""),
+            _ => path.clone(),
         };
-        samples.push((name, path));
-    }
+        let name = uncompressed.file_stem().unwrap_or(path.as_os_str());
+        SampleFile { name: name.to_string_lossy().into_owned(), named: false, path }
+    };
+    let file = |given: &String| match given.split_once('=') {
+        Some((name, path)) if !Path::new(given).exists() => {
+            SampleFile { name: name.to_owned(), named: true, path: PathBuf::from(path) }
+        }
+        _ => of_path(PathBuf::from(given)),
+    };
+    given.iter().map(file).collect()
+}
+
+fn matrix(args: MatrixArgs) -> io::Result<()> {
     if let Some(most) = args.max_samples
         && most < args.min_samples
     {
@@ -1083,37 +1122,110 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
     if format == MatrixFormat::Npy && is_stdio(&args.output) {
         return Err(io::Error::other("npy is written to a file, not '-'"));
     }
-    let paths: Vec<PathBuf> = samples.iter().map(|(_, path)| path.clone()).collect();
+    if let Some(k) = args.k {
+        return matrix_of_sequences(&args, k, format);
+    }
+    if args.resources.memory.is_some() || args.resources.temp_dir.is_some() {
+        return Err(io::Error::other(
+            "a matrix of databases takes little memory: --memory and --temp-dir are for sequences, with -k",
+        ));
+    }
+    let samples = sample_files(&args.inputs, false);
+    let paths: Vec<PathBuf> = samples.iter().map(|sample| sample.path.clone()).collect();
     check_outputs(&paths, &[&args.output])?;
     allow_open_files(samples.len());
     let databases = open_databases(&paths)?;
     let mut matrix = Matrix::new()
-        .threads(args.threads.threads)
+        .threads(args.resources.threads)
         .min_count(args.min_count)
         .min_samples(args.min_samples)
         .max_samples(args.max_samples.unwrap_or(usize::MAX))
         .presence(args.presence)
         .packed(args.packed);
-    for ((name, _), database) in samples.iter().zip(&databases) {
-        matrix = matrix.sample(name, database)?;
+    for (sample, database) in samples.iter().zip(&databases) {
+        matrix = matrix.sample(&sample.name, database)?;
     }
     match format {
         MatrixFormat::Tsv => write_to(&args.output, |writer| matrix.write_tsv(writer)).map(drop),
-        MatrixFormat::Npy => {
-            // Written from start to end, then the header again, which has
-            // the number of rows.
-            let layout = matrix.layout()?;
-            let mut writer = output_writer(&args.output)?;
-            writer.write_all(&layout.npy_header(0))?;
-            let summary = matrix.write_rows(&mut writer)?;
-            writer.flush()?;
-            drop(writer);
-            let file = std::fs::OpenOptions::new().write(true).open(&args.output);
-            let mut file = file.map_err(about(&args.output))?;
-            file.write_all(&layout.npy_header(summary.rows))
-                .map_err(about(&args.output))
+        MatrixFormat::Npy => write_npy(&args.output, matrix.layout()?, |writer| matrix.write_rows(writer)),
+    }
+}
+
+/// The matrix of samples that are counted together.
+fn matrix_of_sequences(args: &MatrixArgs, k: usize, format: MatrixFormat) -> io::Result<()> {
+    let most = DiskCounter::MAX_K;
+    if k > most {
+        return Err(io::Error::other(format!("a matrix of sequences has k from 1 to {most}")));
+    }
+    // Lists are of inputs as they are given here, so names and all.
+    let given = expand_lists(args.inputs.iter().map(PathBuf::from).collect())?;
+    let given: Vec<String> = given.iter().map(|given| given.to_string_lossy().into_owned()).collect();
+    let files = sample_files(&given, true);
+    if files.is_empty() {
+        return Err(io::Error::other("no samples"));
+    }
+    let paths: Vec<PathBuf> = files.iter().map(|file| file.path.clone()).collect();
+    if paths.iter().any(|path| is_stdio(path)) {
+        return Err(io::Error::other("samples are read from files, not '-'"));
+    }
+    check_outputs(&paths, &[&args.output])?;
+    for path in paths.iter().filter(|path| path.is_file()) {
+        if Format::of(path).is_ok() {
+            let message = "expected sequences, not a database: leave out -k for a matrix of databases";
+            return Err(about(path)(io::Error::other(message)));
         }
     }
+    let resources = &args.resources;
+    let strand = StrandMode::of(!args.forward);
+    let (threads, directory) = (resources.threads, resources.directory());
+    let mut counter = MatrixCounter::new(k, strand, threads, resources.memory(), &directory)?;
+    // The number of each named sample, as those may have several files.
+    let mut known = HashMap::new();
+    let mut inputs = Vec::with_capacity(files.len());
+    for SampleFile { name, named, path } in files {
+        let sample = match known.get(&name) {
+            Some(&sample) if named => sample,
+            _ => counter.sample(&name)?,
+        };
+        if named {
+            known.insert(name, sample);
+        }
+        inputs.push((sample, path));
+    }
+    counter.add_files(&inputs, args.readers)?;
+    // As in `count_by_sorting`.
+    let idle = if threads > 1 { args.readers.min(inputs.len()) } else { 0 };
+    let counts = counter
+        .finish()?
+        .threads(threads + idle)
+        .ordered(resources.memory.is_none())
+        .min_count(args.min_count)
+        .min_samples(args.min_samples)
+        .max_samples(args.max_samples.unwrap_or(usize::MAX))
+        .presence(args.presence)
+        .packed(args.packed)
+        .count_bytes(args.count_bytes.unwrap_or(4))?;
+    match format {
+        MatrixFormat::Tsv => write_to(&args.output, |writer| counts.write_tsv(writer)).map(drop),
+        MatrixFormat::Npy => write_npy(&args.output, counts.layout(), |writer| counts.write_rows(writer)),
+    }
+}
+
+/// Write a `.npy` file of `rows` from start to end, and then the header again,
+/// which has the number of rows.
+fn write_npy(
+    output: &Path,
+    layout: MatrixLayout,
+    rows: impl FnOnce(&mut dyn Destination) -> io::Result<MatrixSummary>,
+) -> io::Result<()> {
+    let mut writer = output_writer(output)?;
+    writer.write_all(&layout.npy_header(0))?;
+    let summary = rows(&mut *writer)?;
+    writer.flush()?;
+    drop(writer);
+    let file = std::fs::OpenOptions::new().write(true).open(output);
+    let mut file = file.map_err(about(output))?;
+    file.write_all(&layout.npy_header(summary.rows)).map_err(about(output))
 }
 
 /// Let this process have a file open for each of `databases`, and some more,
