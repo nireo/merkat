@@ -754,6 +754,9 @@ fn counts_only_the_kmers_of_a_panel() {
         let unsorted = rows_of(&[&input], b"");
         assert_eq!(unsorted.len(), expected.len());
         assert!(unsorted.into_iter().collect::<Table>() == expected, "k={k}");
+        // The sequences of the panel are the same panel.
+        let of_sequences = rows(&count(&["--only", &panel, &input], b""));
+        assert!(of_sequences.into_iter().collect::<Table>() == expected, "k={k}");
         assert!(rows_of(&["--sorted", "-t", "3", "-"], &gzip(&text)).into_iter().eq(expected.clone()), "k={k}");
         assert!(rows_of(&["--min-count", "1", &input], b"").into_iter().collect::<Table>() == seen);
         let twice: Table = expected.iter().map(|(kmer, count)| (kmer.clone(), 2 * count)).collect();
@@ -776,6 +779,19 @@ fn counts_only_the_kmers_of_a_panel() {
     let warning = String::from_utf8(none.stderr).unwrap();
     assert!(none.status.success() && warning.contains("no k-mer of the panel"), "{warning}");
     assert!(rows(&none.stdout).iter().all(|&(_, count)| count == 0) && !none.stdout.is_empty());
+}
+
+#[test]
+fn writes_a_row_for_every_sequence_of_a_panel() {
+    let temp = TempDir::new();
+    // AAC is in two places, and c has no k-mer.
+    let panel = temp.file("panel.fa.gz", &gzip(b">a one\nAAAC\n>b\nAA\nCG\n>c\nAC\n"));
+    let output = ok(&["count", "-k", "3", "--forward", "--only", &panel, "--per-sequence", "-"], b">r\nAAAA\n>s\nAACG\n");
+    let expected = "sequence\tkmers\tfound\tmin\tmedian\tmean\tunique\tunique_found\tunique_min\tunique_median\tunique_mean\n\
+                    a\t2\t2\t1\t1.5\t1.50\t1\t1\t2\t2\t2.00\n\
+                    b\t2\t2\t1\t1\t1.00\t1\t1\t1\t1\t1.00\n\
+                    c\t0\t0\tNA\tNA\tNA\t0\t0\tNA\tNA\tNA\n";
+    assert_eq!(String::from_utf8(output).unwrap(), expected);
 }
 
 #[test]
@@ -839,7 +855,10 @@ fn mistakes_are_reported_and_leave_files_alone() {
         (&["count", "-k", "6", "--only", &database, &input], b"", "count both the same way"),
         (&["count", "-k", "5", "--forward", "--only", &database, &input], b"", "count both the same way"),
         (&["count", "-k", "5", "--only", &database, "-m", "1G", &input], b"", "leave out --memory"),
-        (&["count", "-k", "5", "--only", &input, &input], b"", "expected a merkat database"),
+        (&["count", "-k", "5", "--only", &kff, &input], b"", "convert it first"),
+        (&["count", "-k", "5", "--only", &database, "--per-sequence", &input], b"", "not a database of it"),
+        (&["count", "-k", "5", "--only", &input, "--per-sequence", "--sorted", &input], b"", "leave out --format"),
+        (&["count", "-k", "5", "--per-sequence", &input], b"", "--only"),
         (&["count", "-k", "5", "--only", &database, "-o", &database, &input], b"", "output must not be an input"),
         (&["count", "-k", "5", "--format", "binary", "--sorted", "-o", &keep, &input], b"", "dump --sorted"),
         (&["count", "-k", "5", "--format", "kmc", &input], b"", "a KMC database is two files"),

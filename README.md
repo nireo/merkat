@@ -33,8 +33,11 @@ merkat histogram counts.merkat > counts.hist
 
 # Count only the k-mers of a panel, such as those of a pangenome graph: a
 # row for each, in the memory of the panel
-merkat count -k 31 --format binary panel.fa -o panel.merkat
-merkat count -k 31 --only panel.merkat reads.fastq.gz -o panel-counts.tsv
+merkat count -k 31 --only panel.fa reads.fastq.gz -o panel-counts.tsv
+
+# A row for each gene instead: its k-mers found, the least, median and mean
+# of their counts, and the same of the k-mers that no other place shares
+merkat count -k 31 --only genes.fa --per-sequence reads.fastq.gz -o genes.tsv
 
 # Look k-mers up in a database, which need not fit in memory
 merkat query counts.merkat -f kmers.txt > found.tsv

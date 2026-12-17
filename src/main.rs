@@ -139,13 +139,20 @@ struct CountArgs {
     /// Count forward strands separately instead of canonicalizing
     #[arg(long)]
     forward: bool,
-    /// Count only the k-mers of this database, a panel of k-mers of up to 256
-    /// bases counted with the same -k and --forward: nothing else is kept, in
-    /// memory or in temporary files. As TSV, the k-mers of the panel that
-    /// were not seen are written too, with a count of 0, unless --min-count
-    /// leaves them out; other formats have only those that were seen
-    #[arg(long, value_name = "DATABASE")]
+    /// Count only the k-mers of this panel: a database of k-mers of up to 256
+    /// bases counted with the same -k and --forward, or a FASTA or FASTQ file
+    /// whose k-mers are the panel. Nothing else is kept, in memory or in
+    /// temporary files. As TSV, the k-mers of the panel that were not seen
+    /// are written too, with a count of 0, unless --min-count leaves them
+    /// out; other formats have only those that were seen
+    #[arg(long, value_name = "PANEL")]
     only: Option<PathBuf>,
+    /// Write a row for every sequence of the --only file rather than for
+    /// every k-mer: its name, how many k-mers it has, how many were found,
+    /// and the least, median and mean of their counts; then the same of its
+    /// unique k-mers, those in one place of all the sequences
+    #[arg(long, requires = "only")]
+    per_sequence: bool,
     #[command(flatten)]
     resources: ResourceArgs,
     /// Concurrent input-file readers (bounded by input count)
@@ -1216,6 +1223,13 @@ fn count(mut args: CountArgs) -> io::Result<()> {
             _ => "databases are not sorted; use 'merkat dump --sorted' to write one so",
         }));
     }
+    let limited = args.filter.min_count.is_some() || args.filter.max_count.is_some();
+    if args.per_sequence && (args.format != OutputFormat::Tsv || args.sorted || limited) {
+        return Err(io::Error::other(
+            "--per-sequence writes a row for every sequence, as TSV: leave out --format, \
+             --sorted, --min-count and --max-count",
+        ));
+    }
     if args.output.is_none() && args.histogram.is_none() {
         args.output = Some(PathBuf::from("-"));
     }
@@ -1374,8 +1388,19 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
         return Err(io::Error::other("--only keeps the panel in memory, and nothing else: leave out --memory"));
     }
     let started = Instant::now();
-    let file = File::open(panel).map_err(about(panel))?;
-    let counter = PanelCounter::new(&file, args.resources.threads).map_err(about(panel))?;
+    let threads = args.resources.threads;
+    let refuse = |message: &str| Err(io::Error::other(format!("{}: {message}", panel.display())));
+    let counter = match Format::of(panel) {
+        Ok(Format::Merkat) if args.per_sequence => {
+            return refuse("--per-sequence needs the sequences of the panel, not a database of it");
+        }
+        Ok(Format::Merkat) => {
+            let file = File::open(panel).map_err(about(panel))?;
+            PanelCounter::new(&file, threads).map_err(about(panel))?
+        }
+        Ok(_) => return refuse("a panel is a merkat database or sequences: convert it first"),
+        Err(_) => PanelCounter::of_sequences(panel, args.k, args.strand(), threads)?,
+    };
     if counter.k() != args.k || counter.strand() != args.strand() {
         let strand = |strand| match strand {
             StrandMode::Canonical => "canonical",
@@ -1402,6 +1427,14 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
     let rows = args.format == OutputFormat::Tsv && filter.matches(0);
     let (finishing, output_started, summary);
     match &args.output {
+        _ if args.per_sequence => {
+            finishing = started.elapsed() - loading - counting;
+            output_started = Instant::now();
+            summary = match &args.output {
+                Some(output) => write_to(output, |writer| counter.write_per_sequence(writer))?,
+                None => counter.write_per_sequence(io::sink())?,
+            };
+        }
         Some(output) if rows => {
             let counts = counter.finish_with_unseen()?;
             finishing = started.elapsed() - loading - counting;

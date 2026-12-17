@@ -9,7 +9,7 @@
 //! is written in pieces, on as many threads, and compressed there if it is to
 //! be; another thread writes the pieces in order.
 
-mod parse;
+pub(crate) mod parse;
 #[cfg(test)]
 mod tests;
 

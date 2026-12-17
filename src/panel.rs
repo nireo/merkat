@@ -36,16 +36,20 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::convert::LongKeys;
 use crate::database::{Keys, Positioned, Summary, Tail};
+use crate::disk::TemporaryFile;
 use crate::dump::{Dump, Records};
+use crate::histogram::Tally;
 use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::query::{CountFilter, revcomp64};
+use crate::reads::parse::{Block, Reader};
 use crate::routes::{Routes, WideRoutes, on_threads};
 use crate::sink::{push_mixed_rows, push_word_rows, write_ordered};
 use crate::simd::{Built, Simd, vectorized};
@@ -55,7 +59,8 @@ use crate::table::{
 };
 use crate::table_wide::{HighKey, M3, PackedCountsWide, mix_folded, unmix_folded};
 use crate::{
-    Counter, Counts, Error, PACKED_PARTITION_BITS, StrandMode, WideCounts, refused, wide_of, invalid,
+    Counter, Counts, Error, PACKED_PARTITION_BITS, ParallelCounter, StrandMode, WideCounts, invalid,
+    refused, wide_of,
 };
 
 /// K-mers that wait to be looked up before they are, all at once: enough for
@@ -1007,38 +1012,55 @@ impl Backend for Panel {
         _turn: usize,
     ) -> Result<(), Error> {
         for record in records {
-            let PanelBuffers {
-                scratches,
-                runs,
-                waiting,
-                wanted,
-                above,
-                ..
-            } = buffers;
-            self.cutter.lookups(record, scratches, |this, before| {
-                // The bits of the minimizers of a block are fetched, and
-                // looked at once the next block has been cut.
-                let mut start = 0;
-                for run in 0..this.runs() {
-                    let (word, _) = self.bit(this.hash(start));
-                    prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
-                    start = this.end(run);
-                }
-                if let Some(before) = before {
-                    self.want(before, runs, waiting, wanted, above);
-                }
-            });
-            if buffers.wanted.len() >= WANTED {
-                self.look_up(buffers);
-                if buffers.found.len() >= FOUND {
-                    self.add(&mut buffers.found)?;
-                }
+            self.cut(record, buffers);
+            if buffers.found.len() >= FOUND {
+                self.add(&mut buffers.found)?;
             }
         }
         Ok(())
     }
 
     fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
+        self.cut_last(buffers);
+        self.add(&mut buffers.found)
+    }
+}
+
+impl Panel {
+    /// Cut a record into runs, and have the k-mers of those that may be of
+    /// the panel wait to be looked up, or looked up if enough do: the counts
+    /// of those that are found are added to `found`. Those of its last block
+    /// wait for the next record, or for [`Self::cut_last`].
+    #[inline(always)]
+    fn cut(&self, record: &[u8], buffers: &mut PanelBuffers) {
+        let PanelBuffers {
+            scratches,
+            runs,
+            waiting,
+            wanted,
+            above,
+            ..
+        } = buffers;
+        self.cutter.lookups(record, scratches, |this, before| {
+            // The bits of the minimizers of a block are fetched, and
+            // looked at once the next block has been cut.
+            let mut start = 0;
+            for run in 0..this.runs() {
+                let (word, _) = self.bit(this.hash(start));
+                prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
+                start = this.end(run);
+            }
+            if let Some(before) = before {
+                self.want(before, runs, waiting, wanted, above);
+            }
+        });
+        if buffers.wanted.len() >= WANTED {
+            self.look_up(buffers);
+        }
+    }
+
+    /// Look up every k-mer that waits to be, those of the last block too.
+    fn cut_last(&self, buffers: &mut PanelBuffers) {
         let PanelBuffers {
             scratches,
             runs,
@@ -1052,7 +1074,15 @@ impl Backend for Panel {
         }
         scratches.clear();
         self.look_up(buffers);
-        self.add(&mut buffers.found)
+    }
+
+    /// The counts of the k-mers of `sequence`, one for each that the panel
+    /// has, in no order.
+    fn slots<'b>(&self, sequence: &[u8], buffers: &'b mut PanelBuffers) -> &'b [u32] {
+        buffers.found.clear();
+        self.cut(sequence, buffers);
+        self.cut_last(buffers);
+        &buffers.found
     }
 }
 
@@ -1076,6 +1106,8 @@ impl Backend for Panel {
 pub struct PanelCounter {
     workers: Workers<Panel>,
     strand: StrandMode,
+    /// The sequences that the panel is the k-mers of, if it was made of them.
+    sequences: Option<Block>,
 }
 
 impl PanelCounter {
@@ -1088,7 +1120,49 @@ impl PanelCounter {
         let panel = Panel::read(file, threads)?;
         let (k, strand) = (panel.k, panel.strand);
         let workers = Workers::start(k, threads, panel)?;
-        Ok(Self { workers, strand })
+        Ok(Self {
+            workers,
+            strand,
+            sequences: None,
+        })
+    }
+
+    /// Read the sequences of a FASTA or FASTQ file, optionally gzip-compressed,
+    /// whose k-mers of `k` bases are the panel, and start `threads` workers.
+    /// [`Self::write_per_sequence`] writes a row for each sequence.
+    pub fn of_sequences(
+        path: impl AsRef<Path>,
+        k: usize,
+        strand: StrandMode,
+        threads: usize,
+    ) -> io::Result<Self> {
+        if threads == 0 {
+            return Err(io::Error::other(Error::InvalidThreads));
+        }
+        let mut sequences = Block::default();
+        let mut reader = Reader::open(path.as_ref(), threads)?;
+        while !reader.is_done() {
+            reader.fill(&mut sequences, 64 << 20, None)?;
+        }
+        // The panel is read from a database of their k-mers.
+        let counter = ParallelCounter::new(k, strand, threads)?;
+        let mut input = counter.input();
+        for record in &sequences.records {
+            input.add_record(sequences.sequence(record))?;
+        }
+        input.finish()?;
+        let file = TemporaryFile::create(&std::env::temp_dir())?;
+        let mut writer = BufWriter::new(&*file);
+        counter.finish()?.write_binary(&mut writer)?;
+        writer.flush()?;
+        drop(writer);
+        let panel = Panel::read(&file, threads)?;
+        let workers = Workers::start(k, threads, panel)?;
+        Ok(Self {
+            workers,
+            strand,
+            sequences: Some(sequences),
+        })
     }
 
     /// The length of the k-mers of the panel.
@@ -1121,6 +1195,85 @@ impl PanelCounter {
         self.finished(true)
     }
 
+    /// Wait for all submitted input to be counted, and write a TSV row for
+    /// every sequence of the panel ([`Self::of_sequences`]), in their order,
+    /// after a header: its name; how many k-mers it has, one for each place;
+    /// how many of those were found in the reads; and the least, median and
+    /// mean of their counts. Then the same of its unique k-mers, those that
+    /// are in one place of all the sequences. Of a sequence without k-mers,
+    /// the least, median and mean are `NA`. The summary is of the k-mers of
+    /// the panel that were seen.
+    pub fn write_per_sequence(self, mut writer: impl Write) -> io::Result<Summary> {
+        let Some(sequences) = self.sequences else {
+            return Err(io::Error::other("rows per sequence need a panel made of sequences"));
+        };
+        let threads = self.workers.threads;
+        let mut panel = self.workers.join()?;
+        let wrapped = panel.wrapped.get_mut().map_err(|_| Error::WorkerFailed)?;
+        let wrapped = std::mem::take(wrapped);
+        let (panel, records) = (&panel, &sequences.records);
+        // Of every count, 1 if one place of the sequences has its k-mer, and
+        // 3 if more do.
+        let places: Buckets<AtomicU8> = Buckets::zeroed(panel.counts.len())?;
+        let shares = by_bases(&sequences, threads);
+        let placed = on_threads(threads, shares.clone(), |_, share| {
+            let mut buffers = panel.buffers()?;
+            for record in &records[share] {
+                for &at in panel.slots(sequences.sequence(record), &mut buffers) {
+                    let place = &places[at as usize];
+                    if place.fetch_or(1, Ordering::Relaxed) != 0 {
+                        place.fetch_or(2, Ordering::Relaxed);
+                    }
+                }
+            }
+            Ok(())
+        });
+        placed.into_iter().collect::<Result<(), Error>>()?;
+        let rows = on_threads(threads, shares, |_, share| -> io::Result<Vec<u8>> {
+            let mut buffers = panel.buffers()?;
+            let (mut all, mut unique, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+            for record in &records[share] {
+                all.clear();
+                unique.clear();
+                for &at in panel.slots(sequences.sequence(record), &mut buffers) {
+                    let count = seen(&panel.counts, &wrapped, at as usize);
+                    all.push(count);
+                    if places[at as usize].load(Ordering::Relaxed) == 1 {
+                        unique.push(count);
+                    }
+                }
+                rows.extend_from_slice(sequences.name(record));
+                push_counts(&mut rows, &mut all)?;
+                push_counts(&mut rows, &mut unique)?;
+                rows.push(b'\n');
+            }
+            Ok(rows)
+        });
+        writer.write_all(
+            b"sequence\tkmers\tfound\tmin\tmedian\tmean\
+              \tunique\tunique_found\tunique_min\tunique_median\tunique_mean\n",
+        )?;
+        for rows in rows {
+            writer.write_all(&rows?)?;
+        }
+        // The histogram of the k-mers that were seen.
+        let slots = panel.counts.len();
+        let each = slots.div_ceil(threads).max(1 << 16);
+        let tallies = on_threads(threads, (0..slots).step_by(each).collect(), |_, start| {
+            let mut tally = Tally::default();
+            for at in start..(start + each).min(slots) {
+                match seen(&panel.counts, &wrapped, at) {
+                    0 => {}
+                    count => tally.add(count, 1),
+                }
+            }
+            tally
+        });
+        let mut tally = Tally::default();
+        tallies.into_iter().for_each(|each| tally.merge(each));
+        Ok(Summary::of(tally.finish(), CountFilter::default()))
+    }
+
     fn finished(self, unseen: bool) -> io::Result<PanelCounts> {
         let (k, strand, threads) = (self.workers.k, self.strand, self.workers.threads);
         let panel = self.workers.join()?;
@@ -1138,6 +1291,42 @@ impl PanelCounter {
             unseen,
         })
     }
+}
+
+/// The records of `block` in up to `parts` runs of about as many bases.
+fn by_bases(block: &Block, parts: usize) -> Vec<Range<usize>> {
+    let bases: usize = block.records.iter().map(|record| record.sequence.len()).sum();
+    let each = bases.div_ceil(parts.max(1)).max(1);
+    let (mut runs, mut start, mut taken) = (Vec::new(), 0, 0);
+    for (index, record) in block.records.iter().enumerate() {
+        taken += record.sequence.len();
+        if taken >= each {
+            runs.push(start..index + 1);
+            (start, taken) = (index + 1, 0);
+        }
+    }
+    if start < block.records.len() {
+        runs.push(start..block.records.len());
+    }
+    runs
+}
+
+/// Add to a row how many `counts` there are, how many are not zero, and
+/// their least, median and mean, each after a tab.
+fn push_counts(row: &mut Vec<u8>, counts: &mut [u64]) -> io::Result<()> {
+    let found = counts.iter().filter(|&&count| count > 0).count();
+    write!(row, "\t{}\t{found}", counts.len())?;
+    let Some(&least) = counts.iter().min() else {
+        row.extend_from_slice(b"\tNA\tNA\tNA");
+        return Ok(());
+    };
+    let (length, sum) = (counts.len(), counts.iter().map(|&count| u128::from(count)).sum::<u128>());
+    let (below, &mut middle, _) = counts.select_nth_unstable(length / 2);
+    let median = match below.iter().max() {
+        Some(&lower) if length % 2 == 0 => (lower as f64 + middle as f64) / 2.0,
+        _ => middle as f64,
+    };
+    write!(row, "\t{least}\t{median}\t{:.2}", sum as f64 / length as f64)
 }
 
 /// The k-mers of a panel that were seen in reads, with their counts, and
@@ -1214,7 +1403,8 @@ impl PanelCounts {
 mod tests {
     use super::*;
     use crate::testing::{
-        Table, counted, database_of, file_of, kept, reverse_complement, rows, table, written,
+        Table, TempDir, counted, database_of, file_of, kept, reverse_complement, rows, table,
+        written,
     };
 
     fn random(state: &mut u64) -> usize {
@@ -1351,6 +1541,53 @@ mod tests {
             counter.add_reader(fasta(&reads)).unwrap();
             assert_eq!(table(&counter.finish().unwrap()), seen);
         }
+    }
+
+    #[test]
+    fn writes_a_row_for_every_sequence_of_a_panel() {
+        let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
+        let cases: [(usize, _); 5] =
+            [(9, canonical), (21, forward), (31, canonical), (33, canonical), (129, forward)];
+        let directory = TempDir::new();
+        for (case, (k, strand)) in cases.into_iter().enumerate() {
+            let (mut panel, reads) = panel_and_reads(40 + case as u64, k.div_ceil(32));
+            panel.push(b"ACGTACGT".to_vec());
+            let of_panel = table(&counted(&panel, k, strand));
+            let of_reads = table(&counted(&reads, k, strand));
+            // Each k-mer of a sequence as many times as it has it, and the
+            // unique ones, of which no other place has the k-mer.
+            let mut expected = b"sequence\tkmers\tfound\tmin\tmedian\tmean\tunique\t\
+                unique_found\tunique_min\tunique_median\tunique_mean\n"
+                .to_vec();
+            for sequence in &panel {
+                let (mut all, mut unique) = (Vec::new(), Vec::new());
+                for (kmer, &times) in &table(&counted([sequence], k, strand)) {
+                    let count = of_reads.get(kmer).copied().unwrap_or(0);
+                    all.extend(std::iter::repeat_n(count, times as usize));
+                    if of_panel[kmer] == 1 {
+                        unique.push(count);
+                    }
+                }
+                expected.push(b'r');
+                push_counts(&mut expected, &mut all).unwrap();
+                push_counts(&mut expected, &mut unique).unwrap();
+                expected.push(b'\n');
+            }
+            let path = directory.file(&format!("panel{case}.fa"), fasta(&panel).get_ref());
+            for threads in [1, 3] {
+                let counter = PanelCounter::of_sequences(&path, k, strand, threads).unwrap();
+                counter.add_reader(fasta(&reads)).unwrap();
+                let mut text = Vec::new();
+                let summary = counter.write_per_sequence(&mut text).unwrap();
+                assert!(text == expected, "k={k} {strand:?} threads={threads}");
+                let seen = of_reads.keys().filter(|kmer| of_panel.contains_key(*kmer)).count();
+                assert_eq!(summary.histogram.distinct(), seen as u64);
+            }
+        }
+        // The rows need the sequences.
+        let file = database(&[b"ACGTTGCA".to_vec()], 5, canonical);
+        let counter = PanelCounter::new(&file, 1).unwrap();
+        assert!(counter.write_per_sequence(io::sink()).is_err());
     }
 
     #[test]
