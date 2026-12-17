@@ -542,8 +542,15 @@ fn count_parts(
     Ok(None)
 }
 
+/// A parallel gzip decoder together with its optional cooperative worker guard.
+#[cfg(any(unix, windows))]
+type ParallelDecoded = (
+    Decoded<pargz::ParallelDecoder>,
+    Option<crate::parallel::HelperGuard>,
+);
+
 /// The decoded bytes of a large gzip file, decompressed on `decoders` threads
-/// (or cooperatively on counting workers when `hub` is provided), or else the
+/// (or cooperatively on counting workers when `coop` is provided), or else the
 /// file, at its start: also if it is BGZF, which is decompressed on as many
 /// threads without knowing that it is a file.
 #[cfg(any(unix, windows))]
@@ -552,9 +559,7 @@ fn decode_in_parallel(
     path: &Path,
     decoders: usize,
     coop: Option<(std::sync::Arc<crate::parallel::DecodeHub>, usize)>,
-) -> io::Result<
-    Result<(Decoded<pargz::ParallelDecoder>, Option<crate::parallel::HelperGuard>), File>,
-> {
+) -> io::Result<Result<ParallelDecoded, File>> {
     // Reads of a descriptor that is shared must move it along, which those of
     // the threads do not.
     if decoders > 1 && concurrent_file(path) {

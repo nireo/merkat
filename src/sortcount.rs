@@ -176,6 +176,15 @@ pub(crate) trait Keys: Copy + Send + Sync {
     ) -> Result<(), Error>;
 }
 
+/// Mutable scratch buffers used while sorting and summing one group.
+pub(crate) struct CountScratch<'a, U> {
+    sorted: &'a mut Vec<U>,
+    tile: &'a mut Vec<U>,
+    buckets: &'a mut Vec<u32>,
+    keys: &'a mut Vec<U>,
+    counts: &'a mut Vec<u64>,
+}
+
 /// A key without the bits that choose its group, at the top, and a weight in
 /// the lowest `weight_bits`: a word for k <= 32, and several for longer k.
 pub(crate) trait Update: Copy + Ord + Send {
@@ -192,30 +201,26 @@ pub(crate) trait Update: Copy + Ord + Send {
     fn low_bits(group_bits: u32, weight_bits: u32) -> u32;
     /// Sort `updates` into `sorted`, as long.
     fn sort(updates: &[Self], sorted: &mut [Self], buckets: &mut Vec<u32>);
-    /// Sort `updates` (of `group`) and sum equal keys into `keys`/`counts`.
+    /// Sort `updates` (of `group`) and sum equal keys into `scratch.keys`/`counts`.
     #[inline(always)]
     fn count_group<const KEYS: bool>(
         updates: &[Self],
-        sorted: &mut Vec<Self>,
-        _tile: &mut Vec<Self>,
-        buckets: &mut Vec<u32>,
-        keys: &mut Vec<Self>,
-        counts: &mut Vec<u64>,
+        scratch: &mut CountScratch<'_, Self>,
         group: u64,
         group_bits: u32,
         weight_bits: u32,
     ) -> usize {
         let length = updates.len();
-        grow(sorted, length + 1, Self::ZERO);
-        Self::sort(updates, &mut sorted[..length], buckets);
+        grow(scratch.sorted, length + 1, Self::ZERO);
+        Self::sort(updates, &mut scratch.sorted[..length], scratch.buckets);
         if KEYS {
-            grow(keys, length, Self::ZERO);
+            grow(scratch.keys, length, Self::ZERO);
         }
-        grow(counts, length, 0);
-        sorted[length] = sorted[length - 1].flipped();
+        grow(scratch.counts, length, 0);
+        scratch.sorted[length] = scratch.sorted[length - 1].flipped();
         let weight_mask = u64::MAX >> (64 - weight_bits);
-        let sorted = &sorted[..length + 1];
-        let (keys, counts) = (&mut keys[..], &mut counts[..length]);
+        let sorted = &scratch.sorted[..length + 1];
+        let (keys, counts) = (&mut scratch.keys[..], &mut scratch.counts[..length]);
         let (mut found, mut run) = (0_usize, 0_u64);
         let mut update = sorted[0];
         for &next in &sorted[1..] {
@@ -280,25 +285,12 @@ impl Update for u64 {
     #[inline(always)]
     fn count_group<const KEYS: bool>(
         updates: &[Self],
-        sorted: &mut Vec<Self>,
-        tile: &mut Vec<Self>,
-        buckets: &mut Vec<u32>,
-        keys: &mut Vec<Self>,
-        counts: &mut Vec<u64>,
+        scratch: &mut CountScratch<'_, Self>,
         group: u64,
         _group_bits: u32,
         weight_bits: u32,
     ) -> usize {
-        count_u64_group::<KEYS>(
-            updates,
-            sorted,
-            tile,
-            buckets,
-            keys,
-            counts,
-            group,
-            weight_bits,
-        )
+        count_u64_group::<KEYS>(updates, scratch, group, weight_bits)
     }
 
     #[inline(always)]
@@ -887,17 +879,14 @@ impl<U: Update> GroupScratch<U> {
         if updates.is_empty() {
             return 0;
         }
-        U::count_group::<KEYS>(
-            updates,
-            &mut self.sorted,
-            &mut self.tile,
-            &mut self.buckets,
-            &mut self.keys,
-            &mut self.counts,
-            group,
-            group_bits,
-            weight_bits,
-        )
+        let mut scratch = CountScratch {
+            sorted: &mut self.sorted,
+            tile: &mut self.tile,
+            buckets: &mut self.buckets,
+            keys: &mut self.keys,
+            counts: &mut self.counts,
+        };
+        U::count_group::<KEYS>(updates, &mut scratch, group, group_bits, weight_bits)
     }
 
     /// Keep only those of the first `found` keys whose counts match `filter`.
@@ -919,17 +908,19 @@ impl<U: Update> GroupScratch<U> {
 /// Sort a `u64` group and sum equal keys using L1d-resident tiling for large
 /// groups, O(n) 3-way repeat-bucket partitioning, and key-ordered fused `sort4`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn count_u64_group<const KEYS: bool>(
     updates: &[u64],
-    sorted: &mut Vec<u64>,
-    tile: &mut Vec<u64>,
-    buckets: &mut Vec<u32>,
-    keys: &mut Vec<u64>,
-    counts: &mut Vec<u64>,
+    scratch: &mut CountScratch<'_, u64>,
     group: u64,
     weight_bits: u32,
 ) -> usize {
+    let CountScratch {
+        sorted,
+        tile,
+        buckets,
+        keys,
+        counts,
+    } = scratch;
     let length = updates.len();
     if KEYS {
         grow(keys, length, 0);
