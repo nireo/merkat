@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
@@ -435,7 +436,9 @@ struct ConvertArgs {
     #[arg(short, long)]
     output: PathBuf,
     /// What to convert to [default: what the extension of the output says:
-    /// .merkat, .kmc_pre or .kmc_suf, .kff, or .ktab]
+    /// .merkat, .kmc_pre or .kmc_suf, .kff, or .ktab]. FastK tables hold counts
+    /// of up to 32767, and KMC databases of up to 4294967295; larger ones are
+    /// written as that
     #[arg(long, value_parser = PossibleValuesParser::new(["merkat", "kmc", "kff", "fastk"])
           .try_map(|name| OutputFormat::parse(&name)))]
     to: Option<OutputFormat>,
@@ -671,6 +674,34 @@ fn run(cli: Cli) -> io::Result<()> {
     }
 }
 
+fn warn(warning: &str) -> io::Result<()> {
+    writeln!(io::stderr().lock(), "merkat: warning: {warning}")
+}
+
+/// A thread that warns of BAM and other BGZF files that were probably cut
+/// short. It ends before this is dropped.
+struct Ends(Option<JoinHandle<()>>);
+
+/// Look at the ends of `inputs` while they are read, as there may be thousands.
+/// (What else is wrong with a file is said when it is read.)
+fn check_ends(inputs: &[PathBuf]) -> io::Result<Ends> {
+    let inputs = inputs.to_vec();
+    let check = move || {
+        for path in inputs.iter().filter(|path| files::lacks_end(path).unwrap_or(false)) {
+            let path = path.display();
+            let _ = warn(&format!("{path}: has no BGZF end marker, so it may have been cut short"));
+        }
+    };
+    let thread = std::thread::Builder::new().name("ends".into()).spawn(check)?;
+    Ok(Ends(Some(thread)))
+}
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let _ = self.0.take().map(JoinHandle::join);
+    }
+}
+
 fn is_stdio(path: &Path) -> bool {
     path.as_os_str() == "-"
 }
@@ -828,6 +859,7 @@ fn profile(args: ProfileArgs) -> io::Result<()> {
     let started = Instant::now();
     let (inputs, all) = read_inputs(&args.database, args.inputs)?;
     check_outputs(&all, &[&args.output])?;
+    let _ends = check_ends(&inputs)?;
     let database = open_to_look_up(&args.database)?;
     let profile = Profile::new(&database)
         .threads(args.lookup.threads)
@@ -851,6 +883,7 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
         files::check_pairs(&inputs, &args.output, second)?;
     }
     let found = limits(Some(args.min_count), args.max_count)?;
+    let _ends = check_ends(&inputs)?;
     let database = open_to_look_up(&args.database)?;
     let action = Action::of(args.trim, args.mask, args.min_kmers, args.max_kmers)?;
     let filter = Filter::new(&database)
@@ -1124,6 +1157,7 @@ fn matrix_of_sequences(args: &MatrixArgs, k: usize, format: MatrixFormat) -> io:
             return Err(about(path)(io::Error::other(message)));
         }
     }
+    let _ends = check_ends(&paths)?;
     let resources = &args.resources;
     let strand = StrandMode::of(!args.forward);
     let (threads, directory) = (resources.threads, resources.directory());
@@ -1195,9 +1229,9 @@ fn convert(args: ConvertArgs) -> io::Result<()> {
     let outputs = output_files(&args.output, to)?;
     let outputs: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
     check_outputs(&inputs, &outputs)?;
-    files::write_converted(&convert, to, &args.output, lazy_output)
-        .map(drop)
-        .map_err(about(&args.input))
+    let summary =
+        files::write_converted(&convert, to, &args.output, lazy_output).map_err(about(&args.input))?;
+    to.capped(&summary, true).map_or(Ok(()), |warning| warn(&warning))
 }
 
 fn hetmers(args: HetmersArgs) -> io::Result<()> {
@@ -1285,6 +1319,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     // Open outputs only after all input has been read and validated.
     let read: Vec<PathBuf> = args.inputs.iter().chain(&args.only).cloned().collect();
     check_outputs(&read, &outputs)?;
+    let _ends = check_ends(&read)?;
     let started = Instant::now();
     let counted = if let Some(panel) = &args.only {
         count_only(&args, panel)
@@ -1308,6 +1343,12 @@ fn count(mut args: CountArgs) -> io::Result<()> {
         write_to(path, |writer| summary::write(&args, &counted, elapsed, writer))?;
     }
     let InputStats { records, bases } = counted.input;
+    let converted = args.only.is_some() || args.k > DiskCounter::MAX_K;
+    if args.output.is_some()
+        && let Some(warning) = args.format.capped(&counted.summary, converted)
+    {
+        warn(&warning)?;
+    }
     let distinct = counted.summary.histogram.distinct();
     if distinct == 0 {
         let k = args.k;
@@ -1323,7 +1364,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
                  of only A, C, G and T"
             ),
         };
-        writeln!(io::stderr().lock(), "merkat: warning: {warning}")?;
+        warn(&warning)?;
     }
     if args.progress {
         writeln!(

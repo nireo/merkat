@@ -371,16 +371,16 @@ pub(crate) fn count_sample_files<'a, P: AsRef<Path> + Sync>(
     if readers == 0 {
         return Err(refused("reader count must be greater than zero"));
     }
-    // One that is missing should not be found only after those before it.
-    for path in paths.iter().map(AsRef::as_ref) {
-        std::fs::metadata(path).map_err(about(path))?;
-    }
     // Blocking devices/FIFOs (including stdin aliases) cannot be interrupted
     // when another file fails. Only regular files use concurrent readers.
     if readers <= 1
         || paths.len() <= 1
         || !paths.iter().all(|path| concurrent_file(path.as_ref()))
     {
+        // One that is missing should not be found only after those before it.
+        for path in paths.iter().map(AsRef::as_ref) {
+            std::fs::metadata(path).map_err(about(path))?;
+        }
         let mut stream = Stream { on_progress, ..Stream::parallel(input()) };
         for (index, path) in paths.iter().enumerate() {
             stream.set_sample(sample_of(index))?;

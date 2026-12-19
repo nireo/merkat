@@ -754,6 +754,58 @@ fn summaries_and_progress_say_what_was_counted() {
     assert!(stderr.contains("2 records, 15 bases, 4 distinct k-mers"), "{stderr}");
 }
 
+/// A block of BGZF, as BAM files are made of; they end with an empty one.
+fn bgzf_block(bytes: &[u8]) -> Vec<u8> {
+    let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), Compression::default());
+    deflated.write_all(bytes).unwrap();
+    let deflated = deflated.finish().unwrap();
+    let mut checksum = flate2::Crc::new();
+    checksum.update(bytes);
+    let mut block = b"\x1f\x8b\x08\x04\0\0\0\0\0\xff\x06\0BC\x02\0".to_vec();
+    block.extend((deflated.len() as u16 + 25).to_le_bytes());
+    block.extend(deflated);
+    block.extend(checksum.sum().to_le_bytes());
+    block.extend((bytes.len() as u32).to_le_bytes());
+    block
+}
+
+#[test]
+fn files_that_were_cut_short_and_counts_that_were_capped_are_warned_of() {
+    let temp = TempDir::new();
+    let warnings = |args: &[&str]| {
+        let output = run(args, b"");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        stderr
+    };
+    let cut = [bgzf_block(b">a\nACGTACGT\n"), bgzf_block(b">b\nACGTA\n")].concat();
+    let whole = temp.file("whole.fa.gz", &[&cut[..], &bgzf_block(b"")].concat());
+    let cut = temp.file("cut.fa.gz", &cut);
+    let (database, table) = (temp.path("c.merkat"), temp.path("c.tsv"));
+    let count = ["count", "-k", "5", "--format", "binary", "-o", &database];
+    assert_eq!(warnings(&[&count[..], &[&whole]].concat()), "");
+    let filter = ["filter", &database, "-o", &table];
+    for args in [&count[..], &["matrix", "-k", "5", "-o", &table], &["profile", &database, "-o", &table], &filter] {
+        let stderr = warnings(&[args, &[&whole, &cut]].concat());
+        assert_eq!(stderr.matches("merkat: warning:").count(), 1, "{args:?}: {stderr}");
+        assert!(stderr.contains("cut.fa.gz: has no BGZF end marker"), "{args:?}: {stderr}");
+    }
+    // 40,000 k-mers of As, and some others.
+    let input = temp.file("a.fa", format!(">a\n{}CGGATTACCA\n", "A".repeat(40_020)).as_bytes());
+    let (stub, capped) = (temp.path("c.ktab"), "FastK tables hold counts of up to 32767: 1 of 11 k-mers");
+    let stderr = warnings(&["count", "-k", "21", "--format", "fastk", "-o", &stub, &input]);
+    assert!(stderr.contains(capped), "{stderr}");
+    for (format, warned) in [("binary", false), ("kmc", false), ("kff", false), ("fastk", true)] {
+        let path = temp.path(&format!("counts-{format}"));
+        assert_eq!(warnings(&["count", "-k", "21", "--format", format, "-o", &path, &input]).contains(capped), warned);
+    }
+    ok(&["count", "-k", "21", "--format", "binary", "-o", &database, &input], b"");
+    let stderr = warnings(&["convert", &database, "-o", &stub]);
+    assert!(stderr.contains(capped), "{stderr}");
+    // Not if they are left out.
+    assert_eq!(warnings(&["convert", &database, "--max-count", "9", "-o", &stub]), "");
+}
+
 #[test]
 fn mistakes_are_reported_and_leave_files_alone() {
     let temp = TempDir::new();

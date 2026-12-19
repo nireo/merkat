@@ -5,6 +5,8 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::bgzf;
+use crate::pargz::read_full_at;
 use crate::{
     Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, StrandMode, Summary, fastk_paths,
     kmc_paths, refused,
@@ -112,6 +114,24 @@ impl OutputFormat {
     /// cannot hold them (see [`Format::check`]); text holds any.
     pub fn check(self, k: usize, strand: StrandMode) -> io::Result<()> {
         self.format().map_or(Ok(()), |format| format.check(k, strand))
+    }
+
+    /// What to say if some of the counts written were too large for this format
+    /// and were capped. KFF has room for all that are `converted`, whose
+    /// largest is known before any is written.
+    pub fn capped(self, summary: &Summary, converted: bool) -> Option<String> {
+        let (files, most) = match self {
+            Self::Kmc => ("KMC databases", u32::MAX.into()),
+            Self::Kff if !converted => ("KFF files", u32::MAX.into()),
+            Self::Fastk => ("FastK tables", 32_767),
+            Self::Tsv | Self::Binary | Self::Kff => return None,
+        };
+        let larger = summary.histogram.filtered(summary.filter);
+        let larger: u64 = larger.rows().iter().filter(|row| row.0 > most).map(|row| row.1).sum();
+        let all = summary.entries;
+        (larger > 0).then(|| {
+            format!("{files} hold counts of up to {most}: {larger} of {all} k-mers had larger ones, written as that")
+        })
     }
 
     /// Write the files of an output at `path`, each made by `create`, as
@@ -253,6 +273,25 @@ pub fn write_file<T>(
     Ok(written)
 }
 
+/// Whether the file at `path` is BGZF, as BAM files are, but does not end with
+/// the empty block that such files do. It was probably cut short then, which
+/// nothing else says if that was between two blocks. What is no regular file,
+/// such as a pipe, is not looked at, and where another reads is left as it is.
+pub fn lacks_end(path: &Path) -> io::Result<bool> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let file = File::open(path)?;
+    let mut start = [0; bgzf::HEADER];
+    if read_full_at(&file, &mut start, 0)? < start.len() || bgzf::member_length(&start).is_none() {
+        return Ok(false);
+    }
+    let mut end = [0; bgzf::EMPTY];
+    let at = file.metadata()?.len().saturating_sub(end.len() as u64);
+    read_full_at(&file, &mut end, at)?;
+    Ok(!bgzf::is_empty_member(&end))
+}
+
 /// Whether a file that is there has both names.
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
@@ -358,6 +397,28 @@ pub fn write_reads(
 mod tests {
     use super::*;
     use crate::testing::TempDir;
+
+    #[test]
+    fn bgzf_files_without_their_last_block_are_known() {
+        let directory = TempDir::new();
+        let whole = bgzf::tests::bgzip(b">a\nACGT\n>b\nACGT\n", 9, 6);
+        let gzip = crate::testing::gzip(b">a\nACGT\n", 6);
+        let cut = whole.len() - bgzf::EMPTY;
+        for (bytes, lacks) in [
+            (&whole[..], false),
+            (&whole[..cut], true),
+            (&whole[..cut - 1], true),
+            (&whole[..bgzf::HEADER], true),
+            (&whole[cut..], false),
+            (&gzip, false),
+            (b">a\nACGT\n", false),
+            (b"", false),
+        ] {
+            let path = directory.file("file", bytes);
+            assert_eq!(lacks_end(&path).unwrap(), lacks, "{bytes:?}");
+        }
+        assert!(!lacks_end(&directory.join("")).unwrap());
+    }
 
     #[test]
     fn outputs_are_made_once_something_is_written() {

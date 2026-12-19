@@ -35,6 +35,15 @@ const MEMBER: usize = 64 * 1024;
 /// Bytes of a member's header.
 pub(crate) const HEADER: usize = 18;
 
+/// Bytes of the empty member that a file ends with.
+pub(crate) const EMPTY: usize = 28;
+
+/// Whether `bytes` are such a member: an empty block, of a checksum and length
+/// of zero.
+pub(crate) fn is_empty_member(bytes: &[u8; EMPTY]) -> bool {
+    member_length(bytes) == Some(EMPTY) && bytes[HEADER..] == [3, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
 /// The length of the BGZF member that starts with `bytes`, of which there are at
 /// least [`HEADER`]: the extra field of its gzip header has it. `None` for any
 /// other bytes, also of gzip.
