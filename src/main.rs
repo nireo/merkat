@@ -15,7 +15,7 @@ use merkat::files::{self, OutputFormat, about, all_cores, gzip_level, parse_size
 use merkat::input::{self, InputStats, Progress};
 use merkat::{
     Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format, Histogram,
-    Limit, Matrix, MatrixCounter, MatrixLayout, MatrixSummary, PanelCounter, ParallelCounter,
+    Limit, Matrix, MatrixCounter, PanelCounter, ParallelCounter,
     ParallelInput, Profile, ReadsSummary, SetOperation, StrandMode,
 };
 use output::OutputFile;
@@ -79,11 +79,19 @@ struct FilterArgs {
 }
 
 impl FilterArgs {
-    fn filter(&self) -> CountFilter {
-        CountFilter {
-            min_count: self.min_count.unwrap_or(1),
-            max_count: self.max_count,
-        }
+    fn filter(&self) -> io::Result<CountFilter> {
+        limits(self.min_count, self.max_count)
+    }
+}
+
+/// Counts from `least`, or else one, to `most`.
+fn limits(least: Option<u64>, most: Option<u64>) -> io::Result<CountFilter> {
+    let min_count = least.unwrap_or(1);
+    match most {
+        Some(most) if most < min_count => Err(io::Error::other(format!(
+            "no count is at least {min_count} and at most {most}"
+        ))),
+        max_count => Ok(CountFilter { min_count, max_count }),
     }
 }
 
@@ -672,32 +680,10 @@ fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
     if outputs.iter().filter(|path| is_stdio(path)).count() > 1 {
         return Err(io::Error::other("stdout ('-') may only be written to once"));
     }
-    // Files that exist by what they are; those that do not are created only
-    // if they are named, so their names tell them apart. Devices may repeat.
-    let mut files = Vec::new();
-    for &output in outputs.iter().filter(|path| !is_stdio(path)) {
-        let path = match std::fs::canonicalize(output) {
-            Ok(path) => path,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => output.to_owned(),
-            Err(error) => return Err(about(output)(error)),
-        };
-        if path.is_file() || !path.exists() {
-            if files.contains(&path) {
-                return Err(io::Error::other("outputs must not be the same file"));
-            }
-            files.push(path);
-        }
-    }
-    if !files.iter().any(|path| path.exists()) {
-        return Ok(());
-    }
-    for path in inputs.iter().filter(|path| !is_stdio(path)) {
-        let input = std::fs::canonicalize(path).map_err(about(path))?;
-        if files.contains(&input) {
-            return Err(io::Error::other("output must not be an input file"));
-        }
-    }
-    Ok(())
+    let files = |path: &&Path| !is_stdio(path);
+    let inputs: Vec<PathBuf> = inputs.iter().filter(|path| files(&path.as_path())).cloned().collect();
+    let outputs: Vec<&Path> = outputs.iter().copied().filter(files).collect();
+    files::check_outputs(&inputs, &outputs)
 }
 
 /// The files that an output at `path` is, which are not stdout if it is two.
@@ -719,7 +705,7 @@ fn write_to<T>(
     path: &Path,
     write: impl FnOnce(&mut LazyOutput) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut writer = LazyOutput::new(path)?;
+    let mut writer = lazy_output(path)?;
     let written = write(&mut writer)?;
     writer.flush()?;
     Ok(written)
@@ -765,6 +751,7 @@ fn open_to_look_up(path: &Path) -> io::Result<Database> {
 }
 
 fn open_databases(paths: &[PathBuf]) -> io::Result<Vec<Database>> {
+    allow_open_files(paths.len());
     let why = "databases are read in any order, so must be files";
     paths.iter().map(|path| open_database(path, why)).collect()
 }
@@ -781,7 +768,7 @@ fn database_info(path: &Path) -> io::Result<DatabaseInfo> {
 fn dump(args: DumpArgs) -> io::Result<()> {
     check_outputs(std::slice::from_ref(&args.input), &[&args.output])?;
     let dump = Dump::new(args.resources.threads)
-        .filter(args.filter.filter())
+        .filter(args.filter.filter()?)
         .prefix(args.prefix.as_deref().unwrap_or_default().as_bytes())
         .sorted(args.sorted)
         .memory(args.resources.memory())
@@ -802,7 +789,7 @@ fn query(args: QueryArgs) -> io::Result<()> {
     }
     check_outputs(&inputs, &[&args.output])?;
     let database = open_to_look_up(&args.database)?.with_threads(args.threads.threads);
-    let mut writer = LazyOutput::new(&args.output)?;
+    let mut writer = lazy_output(&args.output)?;
     if args.kmers.is_empty() {
         let kmers: Box<dyn Read + Send> = match open(&args.file)? {
             Source::File(file) => Box::new(file),
@@ -863,16 +850,14 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
     if let Some(second) = &args.paired_output {
         files::check_pairs(&inputs, &args.output, second)?;
     }
+    let found = limits(Some(args.min_count), args.max_count)?;
     let database = open_to_look_up(&args.database)?;
     let action = Action::of(args.trim, args.mask, args.min_kmers, args.max_kmers)?;
     let filter = Filter::new(&database)
         .threads(args.lookup.threads)
         .memory(args.lookup.memory)
         .gzip(gzip_level(&args.output))
-        .found(CountFilter {
-            min_count: args.min_count,
-            max_count: args.max_count,
-        })
+        .found(found)
         .action(action);
     let summary = write_to(&args.output, |first| match &args.paired_output {
         None => filter.write(&inputs, first),
@@ -884,11 +869,11 @@ fn filter_reads(args: ReadFilterArgs) -> io::Result<()> {
     args.lookup.report(&summary, started, true)
 }
 
-/// An output that is opened when something is written to it: errors found
-/// before that leave what is there untouched.
-struct LazyOutput {
-    path: PathBuf,
-    writer: Option<Box<dyn Destination>>,
+/// An output that is opened when something is written to it.
+type LazyOutput = files::Lazy<Box<dyn Destination>>;
+
+fn lazy_output(path: &Path) -> io::Result<LazyOutput> {
+    Ok(files::Lazy::new(path, output_writer))
 }
 
 /// What an output is written to: a file, or stdout, in which there is no
@@ -912,39 +897,6 @@ impl Write for Stdout {
 impl Seek for Stdout {
     fn seek(&mut self, _: SeekFrom) -> io::Result<u64> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "stdout cannot be written out of order"))
-    }
-}
-
-impl LazyOutput {
-    fn new(path: &Path) -> io::Result<Self> {
-        Ok(Self { path: path.to_owned(), writer: None })
-    }
-
-    fn open(&mut self) -> io::Result<&mut Box<dyn Destination>> {
-        if self.writer.is_none() {
-            self.writer = Some(output_writer(&self.path)?);
-        }
-        Ok(self.writer.as_mut().expect("it has just been opened"))
-    }
-}
-
-impl Seek for LazyOutput {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.open()?.seek(position)
-    }
-}
-
-impl Write for LazyOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.open()?.write(bytes)
-    }
-
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.open()?.write_all(bytes)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.open()?.flush()
     }
 }
 
@@ -1028,16 +980,13 @@ fn ops(args: OpsArgs) -> io::Result<()> {
     check_outputs(&paths, &outputs)?;
     let mut operation = SetOperation::parse(&args.expression)?
         .threads(args.threads.threads)
-        .filter(args.filter.filter())
+        .filter(args.filter.filter()?)
         .cap(args.count_cap);
     let names: Vec<&str> = named.iter().map(|&(name, _)| name).collect();
     let least = input_limits(&args.input_min_count, &names, "--input-min-count")?;
     let most = input_limits(&args.input_max_count, &names, "--input-max-count")?;
     for ((name, least), most) in names.iter().zip(least).zip(most) {
-        let filter = CountFilter {
-            min_count: least.unwrap_or(1),
-            max_count: most,
-        };
+        let filter = limits(least, most)?;
         if operation.names().iter().any(|known| known == name) {
             operation = operation.input_filter(name, filter)?;
         }
@@ -1133,7 +1082,6 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
     let samples = sample_files(&args.inputs, false);
     let paths: Vec<PathBuf> = samples.iter().map(|sample| sample.path.clone()).collect();
     check_outputs(&paths, &[&args.output])?;
-    allow_open_files(samples.len());
     let databases = open_databases(&paths)?;
     let mut matrix = Matrix::new()
         .threads(args.resources.threads)
@@ -1146,9 +1094,10 @@ fn matrix(args: MatrixArgs) -> io::Result<()> {
         matrix = matrix.sample(&sample.name, database)?;
     }
     match format {
-        MatrixFormat::Tsv => write_to(&args.output, |writer| matrix.write_tsv(writer)).map(drop),
-        MatrixFormat::Npy => write_npy(&args.output, matrix.layout()?, |writer| matrix.write_rows(writer)),
+        MatrixFormat::Tsv => write_to(&args.output, |writer| matrix.write_tsv(writer)),
+        MatrixFormat::Npy => write_to(&args.output, |writer| matrix.write_npy(writer)),
     }
+    .map(drop)
 }
 
 /// The matrix of samples that are counted together.
@@ -1206,26 +1155,10 @@ fn matrix_of_sequences(args: &MatrixArgs, k: usize, format: MatrixFormat) -> io:
         .packed(args.packed)
         .count_bytes(args.count_bytes.unwrap_or(4))?;
     match format {
-        MatrixFormat::Tsv => write_to(&args.output, |writer| counts.write_tsv(writer)).map(drop),
-        MatrixFormat::Npy => write_npy(&args.output, counts.layout(), |writer| counts.write_rows(writer)),
+        MatrixFormat::Tsv => write_to(&args.output, |writer| counts.write_tsv(writer)),
+        MatrixFormat::Npy => write_to(&args.output, |writer| counts.write_npy(writer)),
     }
-}
-
-/// Write a `.npy` file of `rows` from start to end, and then the header again,
-/// which has the number of rows.
-fn write_npy(
-    output: &Path,
-    layout: MatrixLayout,
-    rows: impl FnOnce(&mut dyn Destination) -> io::Result<MatrixSummary>,
-) -> io::Result<()> {
-    let mut writer = output_writer(output)?;
-    writer.write_all(&layout.npy_header(0))?;
-    let summary = rows(&mut *writer)?;
-    writer.flush()?;
-    drop(writer);
-    let file = std::fs::OpenOptions::new().write(true).open(output);
-    let mut file = file.map_err(about(output))?;
-    file.write_all(&layout.npy_header(summary.rows)).map_err(about(output))
+    .map(drop)
 }
 
 /// Let this process have a file open for each of `databases`, and some more,
@@ -1257,12 +1190,12 @@ fn convert(args: ConvertArgs) -> io::Result<()> {
         return Err(io::Error::other("only a file can be converted, not '-'"));
     }
     let (convert, to) = files::open_conversion(&args.input, &args.output, args.to, "--to")?;
-    let convert = args.resources.convert(convert).filter(args.filter.filter());
+    let convert = args.resources.convert(convert).filter(args.filter.filter()?);
     let inputs = OutputFormat::from(convert.format()).files(&args.input);
     let outputs = output_files(&args.output, to)?;
     let outputs: Vec<&Path> = outputs.iter().map(PathBuf::as_path).collect();
     check_outputs(&inputs, &outputs)?;
-    files::write_converted(&convert, to, &args.output, LazyOutput::new)
+    files::write_converted(&convert, to, &args.output, lazy_output)
         .map(drop)
         .map_err(about(&args.input))
 }
@@ -1279,7 +1212,7 @@ fn hetmers(args: HetmersArgs) -> io::Result<()> {
         .convert(convert)
         .filter(CountFilter::at_least(args.min_count));
     let hetmers = convert.hetmers().map_err(about(&args.input))?;
-    let mut output = LazyOutput::new(&args.output)?;
+    let mut output = lazy_output(&args.output)?;
     hetmers.write_smu(&mut output)?;
     output.flush()
 }
@@ -1346,6 +1279,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
         args.output = Some(PathBuf::from("-"));
     }
     args.format.check(args.k, args.strand())?;
+    args.filter.filter()?;
     let written = match &args.output {
         Some(output) => output_files(output, args.format)?,
         None => Vec::new(),
@@ -1357,12 +1291,19 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     check_outputs(&read, &outputs)?;
     let started = Instant::now();
     let counted = if let Some(panel) = &args.only {
-        count_only(&args, panel)?
+        count_only(&args, panel)
     } else if args.k <= DiskCounter::MAX_K {
-        count_by_sorting(&args)?
+        count_by_sorting(&args)
     } else {
-        count_in_tables(&args)?
+        count_in_tables(&args)
     };
+    let counted = counted.map_err(|error| match error.kind() {
+        // That is no failure in itself, but what else was wanted is not known.
+        io::ErrorKind::BrokenPipe if args.histogram.is_some() || args.summary.is_some() => {
+            io::Error::other("stdout was closed early, so there is no histogram or summary")
+        }
+        _ => error,
+    })?;
     if let Some(path) = &args.histogram {
         write_histogram(&counted.summary.histogram, None, path)?;
     }
@@ -1437,7 +1378,8 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
         args.resources.memory(),
         &args.resources.directory(),
     )?;
-    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)
+        .map_err(|error| counter.why(error))?;
     // The reader threads are done; give their cores to counting, unless there
     // should be just one thread.
     let idle = if threads > 1 {
@@ -1445,7 +1387,7 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     } else {
         0
     };
-    let filter = args.filter.filter();
+    let filter = args.filter.filter()?;
     let bins = counter
         .finish()?
         .with_threads(threads + idle)
@@ -1457,7 +1399,7 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
     let temporary_bytes = bins.temporary_bytes();
     let summary = match &args.output {
         None => Summary::of(bins.histogram()?, filter),
-        Some(output) => files::write_counts(bins, args.format, output, LazyOutput::new)?,
+        Some(output) => files::write_counts(bins, args.format, output, lazy_output)?,
     };
     let counting = started.elapsed() - splitting;
     Ok(Counted {
@@ -1511,7 +1453,10 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
             PanelCounter::new(&file, threads).map_err(about(panel))?
         }
         Ok(_) => return refuse("a panel is a merkat database or sequences: convert it first"),
-        Err(_) => PanelCounter::of_sequences(panel, args.k, args.strand(), threads)?,
+        Err(_) => {
+            let directory = args.resources.directory();
+            PanelCounter::of_sequences_in(panel, args.k, args.strand(), threads, &directory)?
+        }
     };
     if counter.k() != args.k || counter.strand() != args.strand() {
         let strand = |strand| match strand {
@@ -1578,13 +1523,13 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
 
 /// Write the k-mers of a counter as the arguments say.
 fn write_counter(args: &CountArgs, counter: Counter) -> io::Result<Summary> {
-    let filter = args.filter.filter();
+    let filter = args.filter.filter()?;
     let Some(output) = &args.output else {
         return Ok(counter.summary(filter));
     };
     if matches!(args.format, OutputFormat::Kmc | OutputFormat::Kff | OutputFormat::Fastk) {
         let convert = args.resources.convert(Convert::from(counter)).filter(filter);
-        return files::write_converted(&convert, args.format, output, LazyOutput::new);
+        return files::write_converted(&convert, args.format, output, lazy_output);
     }
     write_to(output, |writer| match (args.format, args.sorted) {
         (OutputFormat::Binary, _) => counter.write_binary_filtered(filter, writer),

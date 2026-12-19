@@ -2,7 +2,7 @@
 //! they read and write, and the resources they work with. Not a public API.
 
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -197,16 +197,60 @@ pub fn open_conversion(
     Ok((convert, to))
 }
 
-/// Create the file at `path`.
-pub fn create(path: &Path) -> io::Result<BufWriter<File>> {
-    let file = File::create(path).map_err(about(path))?;
-    Ok(BufWriter::with_capacity(BUFFER_SIZE, file))
+/// An output that is created when something is written to it, or all of it has
+/// been: errors found before that leave what is there untouched.
+pub struct Lazy<W> {
+    path: PathBuf,
+    create: fn(&Path) -> io::Result<W>,
+    writer: Option<W>,
+}
+
+impl<W> Lazy<W> {
+    /// An output at `path` that `create` makes.
+    pub fn new(path: &Path, create: fn(&Path) -> io::Result<W>) -> Self {
+        Self { path: path.to_owned(), create, writer: None }
+    }
+
+    fn open(&mut self) -> io::Result<&mut W> {
+        if self.writer.is_none() {
+            self.writer = Some((self.create)(&self.path)?);
+        }
+        Ok(self.writer.as_mut().expect("it has just been opened"))
+    }
+}
+
+impl<W: Write> Write for Lazy<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.open()?.write(bytes)
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.open()?.write_all(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.open()?.flush()
+    }
+}
+
+impl<W: Seek> Seek for Lazy<W> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.open()?.seek(position)
+    }
+}
+
+/// The file at `path`, to be written.
+pub fn create(path: &Path) -> io::Result<Lazy<BufWriter<File>>> {
+    Ok(Lazy::new(path, |path| {
+        let file = File::create(path).map_err(about(path))?;
+        Ok(BufWriter::with_capacity(BUFFER_SIZE, file))
+    }))
 }
 
 /// Write the file at `path` as `write` does.
 pub fn write_file<T>(
     path: &Path,
-    write: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>,
+    write: impl FnOnce(&mut Lazy<BufWriter<File>>) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut writer = create(path)?;
     let written = write(&mut writer)?;
@@ -214,21 +258,59 @@ pub fn write_file<T>(
     Ok(written)
 }
 
-/// Refuse to write to any of the inputs, or where there is no directory.
-pub fn check_output(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
-    if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
-        std::fs::metadata(parent).map_err(about(parent))?;
-    }
-    let output = match std::fs::canonicalize(output) {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(about(output)(error)),
+/// Whether a file that is there has both names.
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    let of = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).map(|file| (file.dev(), file.ino()))
     };
-    let same = |input: &PathBuf| std::fs::canonicalize(input).is_ok_and(|input| input == output);
-    match inputs.iter().any(same) {
-        true => Err(refused("output must not be an input file")),
-        false => Ok(()),
+    #[cfg(not(unix))]
+    let of = |path: &Path| std::fs::canonicalize(path);
+    of(a).is_ok_and(|file| of(b).is_ok_and(|other| other == file))
+}
+
+/// [`check_outputs`] of one.
+pub fn check_output(inputs: &[PathBuf], output: &Path) -> io::Result<()> {
+    check_outputs(inputs, &[output])
+}
+
+/// Refuse to write to any of the inputs, to one file twice, or where there is
+/// no directory.
+pub fn check_outputs(inputs: &[PathBuf], outputs: &[&Path]) -> io::Result<()> {
+    let twice = || Err(refused("outputs must not be the same file"));
+    let mut names = Vec::new();
+    for (index, output) in outputs.iter().enumerate() {
+        match std::fs::metadata(output) {
+            Ok(file) if file.is_dir() => {
+                return Err(about(output)(io::ErrorKind::IsADirectory.into()));
+            }
+            // A device, which may repeat.
+            Ok(file) if !file.is_file() => {}
+            Ok(_) => {
+                if outputs[..index].iter().any(|other| same_file(other, output)) {
+                    return twice();
+                }
+                if inputs.iter().any(|input| same_file(input, output)) {
+                    return Err(refused("output must not be an input file"));
+                }
+            }
+            // It is created only if it is named, so that its name in its
+            // directory tells it from others.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let parent = output.parent().filter(|path| !path.as_os_str().is_empty());
+                let parent = parent.unwrap_or(Path::new("."));
+                let directory = std::fs::canonicalize(parent).map_err(about(parent))?;
+                let name = directory.join(output.file_name().unwrap_or_default());
+                if names.contains(&name) {
+                    return twice();
+                }
+                names.push(name);
+            }
+            Err(error) => return Err(about(output)(error)),
+        }
     }
+    Ok(())
 }
 
 /// Write the k-mers of `database`, which is at `input`, to `output` as text.
@@ -275,4 +357,23 @@ pub fn write_reads(
     write_file(first, |first| {
         write_file(second, |second| filter.write_pairs(&pairs, first, second))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn outputs_are_made_once_something_is_written() {
+        let directory = TempDir::new();
+        let path = directory.file("output", b"keep me");
+        let failed = write_file(&path, |_| Err::<(), _>(io::Error::other("no such k-mer")));
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        write_file(&path, |file| file.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        write_file(&path, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
 }

@@ -81,8 +81,11 @@ jobs:
           - name: Linux x86-64, built for AVX2
             os: ubuntu-latest
             cpu: x86-64-v3
-          - name: Linux Arm
+          # As fast as any build, but arithmetic that overflows is found, as
+          # are debug assertions that do not hold.
+          - name: Linux Arm, checked
             os: ubuntu-24.04-arm
+            checked: true
           - name: macOS Arm
             os: macos-latest
     steps:
@@ -97,6 +100,8 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.cpu && format('-C target-cpu={0}', matrix.cpu) || '' }}
           MERKAT_NO_AVX2: ${{ matrix.no_avx2 }}
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: ${{ matrix.checked || false }}
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: ${{ matrix.checked || false }}
         run: cargo test --locked --release
 
   asan:

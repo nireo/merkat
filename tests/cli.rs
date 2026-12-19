@@ -892,6 +892,10 @@ fn mistakes_are_reported_and_leave_files_alone() {
     let corrupt = corrupt_gzip();
     let (a, b) = (format!("a={database}"), format!("b={other}"));
     let second = temp.path("second.fq");
+    let corrupt_input = temp.file("corrupt.fa.gz", &corrupt);
+    // Other names of a file that is yet to be made, and of one that is there.
+    let (new, dotted, linked) = (temp.path("new.tsv"), temp.path("./new.tsv"), temp.path("linked.fa"));
+    fs::hard_link(&input, &linked).unwrap();
     for (args, stdin, message) in [
         (&["count", "-k", "0"][..], &b""[..], "greater than zero"),
         (&["count", "-k", "3", "-t", "0"], b"", "invalid value"),
@@ -901,6 +905,13 @@ fn mistakes_are_reported_and_leave_files_alone() {
         (&["count", "-k", "3", "-o", &keep], &corrupt, "gzip"),
         (&["count", "-k", "3", "-o", &input, &input], b"", "output must not be an input"),
         (&["count", "-k", "3", "--histogram", &keep, "-o", &keep, &input], b"", "must not be the same file"),
+        (&["count", "-k", "3", "--histogram", &new, "-o", &dotted, &input], b"", "must not be the same file"),
+        (&["count", "-k", "3", "-o", &linked, &input], b"", "output must not be an input"),
+        (&["count", "-k", "3", "-o", &temp.path("none/x"), &corrupt_input], b"", "none: No such file"),
+        (&["count", "-k", "3", "-o", &temp.path(""), &corrupt_input], b"", "is a directory"),
+        (&["count", "-k", "3", "--min-count", "5", "--max-count", "3", &input], b"", "at least 5 and at most 3"),
+        (&["ops", "a", &a, "--input-max-count", "a=2", "--input-min-count", "3", "-o", &keep], b"", "at most 2"),
+        (&["filter", &database, &input, "--min-count", "5", "--max-count", "3"], b"", "at most 3"),
         (&["count", "-k", "300", "-m", "64M", &input], b"", "k from 1 to 256"),
         (&["count", "-k", "5", "-m", "1M", &input], b"", "at least 64M"),
         (&["count", "-k", "6", "--only", &database, &input], b"", "count both the same way"),
@@ -947,6 +958,15 @@ fn mistakes_are_reported_and_leave_files_alone() {
     }
     assert_eq!(fs::read(&keep).unwrap(), b"keep me\n");
     assert_eq!(fs::read(&database).unwrap(), bytes);
+    // What is left of a matrix is not taken for one that is complete.
+    let (large, cut) = (temp.path("large.merkat"), temp.path("cut.npy"));
+    ok(&["count", "-k", "21", "--format", "binary", "-o", &large], &reads(3_000, 150));
+    let mut half = fs::read(&large).unwrap();
+    let middle = half.len() / 2;
+    half[middle] ^= 1;
+    let half = temp.file("half.merkat", &half);
+    fails(&["matrix", "-t", "1", &large, &half, "-o", &cut], b"");
+    assert!(fs::read(&cut).is_ok_and(|written| !written.starts_with(b"\x93NUMPY")));
     // Damaged KMC and KFF files.
     let suffixes = format!("{kmc}.kmc_suf");
     let length = fs::metadata(&suffixes).unwrap().len();

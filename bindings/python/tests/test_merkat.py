@@ -682,8 +682,11 @@ def test_ops_combine_databases(tmp_path: Path, k: int) -> None:
 
     with pytest.raises(ValueError, match="expected a name"):
         merkat.ops("a +", {"a": paths[0]})
+    # What is wrong is found before the output is written over.
+    out.write_bytes(b"keep me")
     with pytest.raises(ValueError, match="no database for 'b'"):
-        merkat.ops("a + b", {"a": paths[0]})
+        merkat.ops("a + b", {"a": paths[0]}, out)
+    assert out.read_bytes() == b"keep me"
     with pytest.raises(ValueError, match="the expression has no 'c'"):
         merkat.ops("a", {"a": paths[0], "c": paths[1]})
     with pytest.raises(ValueError, match="must not be an input"):

@@ -3,6 +3,8 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use merkat::DiskCounter;
+
 use crate::{CountArgs, Counted, OutputFormat};
 
 /// `text` as a JSON string.
@@ -100,7 +102,7 @@ pub(crate) fn write(
         max_count = or_null(args.filter.max_count, |count| count.to_string()),
         histogram_path = or_null(args.histogram.as_deref(), path),
         threads = args.resources.threads,
-        memory = if args.k <= 32 {
+        memory = if args.k <= DiskCounter::MAX_K && args.only.is_none() {
             args.resources.memory().to_string()
         } else {
             "null".to_owned()
