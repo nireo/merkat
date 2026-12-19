@@ -169,7 +169,7 @@ impl Spill {
             bypass_cache(file);
         }
         #[cfg(unix)]
-        std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)?;
+        std::os::unix::fs::FileExt::write_all_at(file, bytes, offset).map_err(about(&self.directory))?;
         #[cfg(not(unix))]
         {
             let _held = lock(&self.position);
@@ -976,7 +976,7 @@ impl DiskCounter {
         self.workers.input()
     }
 
-    add_files!();
+    add_files!(why);
 
     /// Wait for all submitted input to be split into bins.
     pub fn finish(self) -> io::Result<DiskCounts> {
@@ -985,6 +985,13 @@ impl DiskCounter {
             Ok(bins) => Ok(bins.into_counts(self.strand, threads)),
             Err(error) => Err(lock(&self.failure).take().unwrap_or(error.into())),
         }
+    }
+
+    /// Why reading input failed with `error`: if that is because the temporary
+    /// file could not be written, what is wrong with it, such as a full disk.
+    pub fn why(&self, error: io::Error) -> io::Error {
+        let failure = lock(&self.failure);
+        failure.as_ref().map_or(error, |why| io::Error::new(why.kind(), why.to_string()))
     }
 }
 
@@ -1068,7 +1075,7 @@ impl DiskCounts {
         while let Ok(spilled) =
             progress
                 .spilled
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |spilled| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |spilled| {
                     (spilled < progress.order.len()).then_some(spilled + 1)
                 })
         {

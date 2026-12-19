@@ -100,6 +100,7 @@ impl MatrixCounter {
         }
         let paths: Vec<&Path> = files.iter().map(|(_, path)| path.as_ref()).collect();
         count_sample_files(|| self.counter.input(), &paths, |index| files[index].0 as u32, readers, None)
+            .map_err(|error| self.counter.why(error))
     }
 
     /// Wait for all submitted input to be split into bins.

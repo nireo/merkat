@@ -918,7 +918,8 @@ fn count_to_disk(files: &[PathBuf], k: usize, canonical: bool, work: &Work) -> R
     work.reporting(|progress| {
         let memory = work.memory();
         let counter = DiskCounter::new(k, strand, work.threads, memory, &work.directory)?;
-        input::count_parallel_files(|| counter.input(), files, work.readers, progress)?;
+        input::count_parallel_files(|| counter.input(), files, work.readers, progress)
+            .map_err(|error| counter.why(error))?;
         // The threads that were reading are free by now.
         let threads = work.threads + work.readers.min(files.len());
         // Without a limit there is room to keep the output in order.

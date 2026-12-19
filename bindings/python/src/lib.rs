@@ -1280,7 +1280,8 @@ fn count_to_disk(
     let result = py.detach(|| {
         let cb = signal_progress_callback(&interrupted);
         let counter = DiskCounter::new(k, StrandMode::of(canonical), threads, memory, &directory)?;
-        input::count_parallel_files(|| counter.input(), paths, readers, Some(&cb))?;
+        input::count_parallel_files(|| counter.input(), paths, readers, Some(&cb))
+            .map_err(|error| counter.why(error))?;
         Ok(counter
             .finish()?
             .with_threads(threads + readers.min(paths.len())))

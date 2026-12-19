@@ -6,6 +6,7 @@
 
 use crossbeam_channel as channel;
 use std::hash::BuildHasher;
+use std::path::Path;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -52,11 +53,22 @@ impl Batch {
     }
 }
 
+/// What became of a chunk.
+#[cfg(any(unix, windows))]
+pub(crate) enum Parsed {
+    /// So many records of it were counted.
+    Records(u64),
+    /// It is not of records of four lines (wrapped or malformed FASTQ), and
+    /// nothing in this range of it was counted.
+    Rejected(Vec<u8>, std::ops::Range<usize>),
+}
+
 #[cfg(any(unix, windows))]
 #[derive(Default)]
 struct TrackerState {
     pending: usize,
-    rejected: Vec<(Vec<u8>, usize, usize)>,
+    /// Of every chunk, in the order of the file.
+    parsed: Vec<Parsed>,
 }
 
 /// Tracks decoded FASTQ chunks parsed and counted directly on worker threads.
@@ -81,8 +93,12 @@ impl ChunkTracker {
         })
     }
 
-    pub(crate) fn add_pending(&self) {
-        lock(&self.state).pending += 1;
+    /// Expect another chunk, and return its number.
+    fn add_pending(&self) -> usize {
+        let mut state = lock(&self.state);
+        state.pending += 1;
+        state.parsed.push(Parsed::Records(0));
+        state.parsed.len() - 1
     }
 
     /// Bound in-flight `FastqChunk` memory by waiting until fewer than `limit`
@@ -97,18 +113,16 @@ impl ChunkTracker {
         }
     }
 
-    fn complete(&self, rejected: Option<(Vec<u8>, usize, usize)>) {
+    fn complete(&self, number: usize, parsed: Parsed) {
         let mut state = lock(&self.state);
-        if let Some(chunk) = rejected {
-            state.rejected.push(chunk);
-        }
-        state.pending = state.pending.saturating_sub(1);
+        state.parsed[number] = parsed;
+        state.pending -= 1;
         self.done.notify_all();
     }
 
-    /// Wait until all submitted chunks have finished, returning any that
-    /// could not be parsed on the fast path (wrapped or malformed FASTQ).
-    pub(crate) fn wait_all(&self) -> Vec<(Vec<u8>, usize, usize)> {
+    /// Wait until all submitted chunks have finished, and return what became
+    /// of each.
+    pub(crate) fn wait_all(&self) -> Vec<Parsed> {
         let mut state = lock(&self.state);
         while state.pending > 0 {
             state = self
@@ -116,7 +130,7 @@ impl ChunkTracker {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        std::mem::take(&mut state.rejected)
+        std::mem::take(&mut state.parsed)
     }
 }
 
@@ -130,7 +144,9 @@ pub(crate) struct FastqChunk {
     sample: u32,
     recycler: pargz::Recycler,
     tracker: Arc<ChunkTracker>,
-    completed: bool,
+    /// Which chunk of the file it is.
+    number: usize,
+    parsed: Parsed,
 }
 
 #[cfg(any(unix, windows))]
@@ -143,42 +159,38 @@ impl FastqChunk {
         recycler: pargz::Recycler,
         tracker: Arc<ChunkTracker>,
     ) -> Self {
-        tracker.add_pending();
         Self {
             bytes,
             start,
             end,
             sample,
             recycler,
+            number: tracker.add_pending(),
             tracker,
-            completed: false,
+            parsed: Parsed::Records(0),
         }
     }
 
     fn reject(mut self) {
         self.tracker.aborted.store(true, Ordering::Relaxed);
-        let bytes = std::mem::take(&mut self.bytes);
-        self.completed = true;
-        self.tracker.complete(Some((bytes, self.start, self.end)));
+        self.parsed = Parsed::Rejected(std::mem::take(&mut self.bytes), self.start..self.end);
     }
 
     fn finish(mut self, records: u64, bases: u64) {
         self.tracker.records.fetch_add(records, Ordering::Relaxed);
         self.tracker.bases.fetch_add(bases, Ordering::Relaxed);
-        let bytes = std::mem::take(&mut self.bytes);
-        self.recycler.recycle(bytes);
-        self.completed = true;
-        self.tracker.complete(None);
+        self.recycler.recycle(std::mem::take(&mut self.bytes));
+        self.parsed = Parsed::Records(records);
     }
 }
 
+/// However it ends, also by a worker that fails, the reader is not to wait for
+/// it any longer.
 #[cfg(any(unix, windows))]
 impl Drop for FastqChunk {
     fn drop(&mut self) {
-        if !self.completed {
-            self.completed = true;
-            self.tracker.complete(None);
-        }
+        let parsed = std::mem::replace(&mut self.parsed, Parsed::Records(0));
+        self.tracker.complete(self.number, parsed);
     }
 }
 
@@ -402,6 +414,8 @@ pub(crate) struct DecodeHub {
     wakeup: Arc<pargz::Wakeup>,
     helpers: Mutex<Vec<pargz::Helper>>,
     active: AtomicUsize,
+    /// Whether a worker failed. Changed only with `helpers` locked.
+    closed: AtomicBool,
 }
 
 #[cfg(any(unix, windows))]
@@ -411,6 +425,7 @@ impl DecodeHub {
             wakeup: Arc::new(pargz::Wakeup::new()),
             helpers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -424,13 +439,26 @@ impl DecodeHub {
 
     pub(crate) fn register(self: &Arc<Self>, helper: pargz::Helper) -> HelperGuard {
         let id = helper.id();
-        lock(&self.helpers).push(helper);
+        let mut helpers = lock(&self.helpers);
+        if self.closed.load(Ordering::Relaxed) {
+            helper.close();
+        }
+        helpers.push(helper);
+        drop(helpers);
         self.active.fetch_add(1, Ordering::Release);
         self.wakeup.notify_all();
         HelperGuard {
             hub: Arc::clone(self),
             id,
         }
+    }
+
+    /// Fail the decoders that there are and will be: workers that are to decode
+    /// may all have stopped.
+    fn close(&self) {
+        let helpers = lock(&self.helpers);
+        self.closed.store(true, Ordering::Relaxed);
+        helpers.iter().for_each(pargz::Helper::close);
     }
 
     fn steal(&self, scratch: &mut pargz::DecodeScratch, cursor: &mut usize) -> bool {
@@ -518,8 +546,9 @@ impl<B: Backend> Workers<B> {
         for index in 0..threads {
             let (shared, failure) = (Arc::clone(&shared), Arc::clone(&workers.failure));
             let (receiver, recycle) = (receiver.clone(), recycle.clone());
+            let unfinished = receiver.clone();
             #[cfg(any(unix, windows))]
-            let hub = Arc::clone(&hub);
+            let (hub, failed_hub) = (Arc::clone(&hub), Arc::clone(&hub));
             let work = move || {
                 let mut buffers = shared.buffers()?;
                 let mut turn = index;
@@ -618,12 +647,16 @@ impl<B: Backend> Workers<B> {
             let worker = thread::Builder::new()
                 .name(format!("count-{index}"))
                 .spawn(move || {
-                    // Turn panics into a shared failure so other receivers stop and
-                    // a producer blocked on a full queue is eventually released.
+                    // Turn panics into a shared failure, so that others stop.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                         .unwrap_or(Err(Error::WorkerFailed));
                     if let Err(error) = result {
                         lock(&failure).get_or_insert(error);
+                        #[cfg(any(unix, windows))]
+                        failed_hub.close();
+                        // Producers may wait for room in the queue, or for
+                        // what is in it, which tells them when it is dropped.
+                        unfinished.iter().for_each(drop);
                     }
                     result
                 })
@@ -693,9 +726,10 @@ impl<B: Backend> Drop for Workers<B> {
     }
 }
 
-/// The methods of a counter with an `input` of producers that read files.
+/// The methods of a counter with an `input` of producers that read files, whose
+/// errors `why` may know more of.
 macro_rules! add_files {
-    () => {
+    ($($why:ident)?) => {
         /// Stream FASTA, FASTQ or BAM records from `reader`, auto-detecting gzip
         /// compression from content, and submit them to this counter's workers.
         pub fn add_reader(
@@ -703,8 +737,9 @@ macro_rules! add_files {
             reader: impl std::io::Read + Send + 'static,
         ) -> std::io::Result<crate::InputStats> {
             let mut stream = crate::input::Stream::parallel(self.input());
-            stream.add_reader(reader)?;
-            stream.finish()
+            let read = stream.add_reader(reader).and_then(|()| stream.finish());
+            $(let read = read.map_err(|error| self.$why(error));)?
+            read
         }
 
         /// Stream FASTA, FASTQ or BAM records from the file at `path`, detecting
@@ -714,9 +749,7 @@ macro_rules! add_files {
             &self,
             path: impl AsRef<std::path::Path>,
         ) -> std::io::Result<crate::InputStats> {
-            let mut stream = crate::input::Stream::parallel(self.input());
-            stream.add_file(path)?;
-            stream.finish()
+            self.add_files(&[path.as_ref()], 1)
         }
 
         /// Stream FASTA, FASTQ or BAM records from `paths` using up to `readers`
@@ -727,7 +760,9 @@ macro_rules! add_files {
             paths: &[P],
             readers: usize,
         ) -> std::io::Result<crate::InputStats> {
-            crate::input::count_parallel_files(|| self.input(), paths, readers, None)
+            let read = crate::input::count_parallel_files(|| self.input(), paths, readers, None);
+            $(let read = read.map_err(|error| self.$why(error));)?
+            read
         }
     };
 }
@@ -782,13 +817,24 @@ impl ParallelCounter {
         threads: usize,
         capacity: usize,
     ) -> Result<Self, Error> {
+        Self::start(k, strand, threads, capacity, &std::env::temp_dir())
+    }
+
+    /// The same, with any temporary file in `directory`.
+    pub(crate) fn start(
+        k: usize,
+        strand: StrandMode,
+        threads: usize,
+        capacity: usize,
+        directory: &Path,
+    ) -> Result<Self, Error> {
         if k == 0 {
             return Err(Error::InvalidK);
         }
         let started = Instant::now();
         let (own, workers) = if k <= MAX_WIDE_K {
             let memory = crate::total_memory() / 4 * 3;
-            let bins = Bins::new(k, strand, memory, &std::env::temp_dir(), false)
+            let bins = Bins::new(k, strand, memory, directory, false)
                 .map_err(|_| Error::TemporaryFile)?;
             let workers = bins.start(threads)?;
             (workers.producer(), Counting::Bins(workers))
@@ -935,11 +981,7 @@ impl ParallelInput<'_> {
     /// Have a worker read, parse and count a part of a file.
     #[cfg(any(unix, windows))]
     pub(crate) fn submit_part(&self, part: Part) -> Result<(), Error> {
-        self.sender
-            .send(Work::Part(part, self.sample))
-            .map_err(|_| self.failed())?;
-        self.hub.wakeup.notify_one();
-        Ok(())
+        self.send(Work::Part(part, self.sample))
     }
 
     /// Have a worker parse and count a decoded FASTQ chunk directly.
@@ -954,11 +996,7 @@ impl ParallelInput<'_> {
     ) -> Result<(), Error> {
         self.start_record();
         let chunk = FastqChunk::new(bytes, start, end, self.sample, recycler, tracker);
-        self.sender
-            .send(Work::FastqChunk(chunk))
-            .map_err(|_| self.failed())?;
-        self.hub.wakeup.notify_one();
-        Ok(())
+        self.send(Work::FastqChunk(chunk))
     }
 
     /// Whether workers have enough to do for now.
@@ -970,6 +1008,20 @@ impl ParallelInput<'_> {
     /// Why workers stopped.
     pub(crate) fn failed(&self) -> Error {
         lock(&self.failure).unwrap_or(Error::WorkerFailed)
+    }
+
+    /// Fail if a worker has.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        lock(&self.failure).map_or(Ok(()), Err)
+    }
+
+    /// Queue work, unless a worker has failed.
+    fn send(&self, work: Work) -> Result<(), Error> {
+        self.check()?;
+        self.sender.send(work).map_err(|_| self.failed())?;
+        #[cfg(any(unix, windows))]
+        self.hub.wakeup.notify_one();
+        Ok(())
     }
 
     /// Submit an independent complete record; never joins adjacent calls.
@@ -1034,9 +1086,7 @@ impl ParallelInput<'_> {
         let replacement = self.recycled.try_recv().unwrap_or_default();
         let mut batch = std::mem::replace(&mut self.batch, replacement);
         batch.sample = self.sample;
-        self.sender.send(Work::Batch(batch)).map_err(|_| self.failed())?;
-        #[cfg(any(unix, windows))]
-        self.hub.wakeup.notify_one();
+        self.send(Work::Batch(batch))?;
         // Fill the worker pool quickly on small inputs, then amortize routing
         // and synchronization with larger batches on sustained streams.
         if self.warm_batches > 0 {
@@ -1057,8 +1107,78 @@ impl Drop for ParallelInput<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{counted, random_of, table, table_of, written};
+    use crate::testing::{TempDir, counted, gzip, random_of, table, table_of, written};
     use std::collections::BTreeMap;
+
+    /// Fails, or panics, once it has been given so many batches.
+    struct Failing {
+        left: AtomicUsize,
+        panics: bool,
+    }
+
+    impl Backend for Failing {
+        type Buffers = ();
+
+        fn buffers(&self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn count<'r>(
+            &self,
+            records: impl Iterator<Item = &'r [u8]>,
+            _: u32,
+            _: &mut (),
+            _: usize,
+        ) -> Result<(), Error> {
+            records.for_each(drop);
+            // Long enough for the queue to fill.
+            std::thread::sleep(Duration::from_millis(3));
+            if self.left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                return Ok(());
+            }
+            assert!(!self.panics, "a worker that is to panic does");
+            Err(Error::TemporaryFile)
+        }
+    }
+
+    /// Readers wait for workers to take work, to decompress, and to parse parts
+    /// of a file. None does for ever once those have failed.
+    #[test]
+    fn reading_ends_when_workers_fail() {
+        let directory = TempDir::new();
+        let (mut text, mut state) = (Vec::new(), 7);
+        for number in 0..6_000 {
+            text.extend_from_slice(format!("@{number}\n").as_bytes());
+            text.extend_from_slice(&random_of(b"ACGT", 100, &mut state));
+            text.extend_from_slice(b"\n+\n");
+            text.extend_from_slice(&random_of(b"FFF:,#@+", 100, &mut state));
+            text.push(b'\n');
+        }
+        let files = [directory.file("reads.fq", &text), directory.file("reads.fq.gz", &gzip(&text, 6))];
+        let (done, waiting) = channel::bounded(0);
+        // With as many threads as cores, only workers decompress.
+        let all = crate::files::all_cores();
+        std::thread::spawn(move || {
+            for file in &files {
+                for (threads, readers) in [(1, 1), (3, 2), (all, 1), (all, 2)] {
+                    for (left, panics) in [(0, false), (1, false), (7, false), (30, false), (2, true)] {
+                        let failing = Failing { left: AtomicUsize::new(left), panics };
+                        let workers = Workers::start(31, threads, failing).unwrap();
+                        let paths = vec![file; 12];
+                        let read = crate::input::count_parallel_files(|| workers.input(), &paths, readers, None);
+                        let error = read.map_err(|error| error.to_string()).err();
+                        let error = error.or(workers.join().err().map(|error| error.to_string()));
+                        done.send((error, panics)).unwrap();
+                    }
+                }
+            }
+        });
+        for _ in 0..2 * 4 * 5 {
+            let (error, panics) = waiting.recv_timeout(Duration::from_secs(60)).expect("waited for ever");
+            let expected = if panics { Error::WorkerFailed } else { Error::TemporaryFile };
+            assert_eq!(error, Some(expected.to_string()));
+        }
+    }
 
     #[test]
     fn byte_keys_flush_mid_record_with_a_fixed_payload_budget() {

@@ -291,6 +291,11 @@ impl Helper {
         self.id
     }
 
+    /// Have the reader of the output fail instead of waiting for it.
+    pub(crate) fn close(&self) {
+        self.shared.close();
+    }
+
     /// Execute at most one available decode/resolve job. Returns `true` if a
     /// job was performed, `false` if none is currently ready.
     pub(crate) fn step(&self, scratch: &mut DecodeScratch) -> bool {

@@ -1137,6 +1137,18 @@ impl PanelCounter {
         strand: StrandMode,
         threads: usize,
     ) -> io::Result<Self> {
+        Self::of_sequences_in(path, k, strand, threads, &std::env::temp_dir())
+    }
+
+    /// [`Self::of_sequences`], with the temporary files that making the panel
+    /// takes in `directory`.
+    pub fn of_sequences_in(
+        path: impl AsRef<Path>,
+        k: usize,
+        strand: StrandMode,
+        threads: usize,
+        directory: &Path,
+    ) -> io::Result<Self> {
         if threads == 0 {
             return Err(io::Error::other(Error::InvalidThreads));
         }
@@ -1146,13 +1158,13 @@ impl PanelCounter {
             reader.fill(&mut sequences, 64 << 20, None)?;
         }
         // The panel is read from a database of their k-mers.
-        let counter = ParallelCounter::new(k, strand, threads)?;
+        let counter = ParallelCounter::start(k, strand, threads, 0, directory)?;
         let mut input = counter.input();
         for record in &sequences.records {
             input.add_record(sequences.sequence(record))?;
         }
         input.finish()?;
-        let file = TemporaryFile::create(&std::env::temp_dir())?;
+        let file = TemporaryFile::create(directory)?;
         let mut writer = BufWriter::new(&*file);
         counter.finish()?.write_binary(&mut writer)?;
         writer.flush()?;
