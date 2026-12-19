@@ -1,13 +1,10 @@
-#!/usr/bin/env python3
-"""Repeatable CLI benchmark for a local FASTA file (macOS and Linux)."""
+"""What the benchmarks here share: measuring a command, and summing up runs
+(macOS and Linux)."""
 
 import argparse
-from datetime import datetime, timezone
 import hashlib
-import json
 import os
 from pathlib import Path
-import platform
 import re
 import statistics
 import subprocess
@@ -17,10 +14,6 @@ import time
 
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_INPUT = (
-    ROOT / "data/ecoli/ncbi_dataset/data/GCF_000005845.2"
-    / "GCF_000005845.2_ASM584v2_genomic.fna"
-)
 
 
 def positive(value):
@@ -146,130 +139,3 @@ def summarize(runs, bases):
         if all(key in run for run in runs):
             result[f"median_{key}"] = statistics.median(run[key] for run in runs)
     return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT,
-                        help="uncompressed FASTA (default: downloaded E. coli)")
-    parser.add_argument("-k", type=positive, default=31)
-    parser.add_argument("--forward", action="store_true")
-    parser.add_argument("--format", choices=["tsv", "binary"], default="tsv",
-                        help="output encoding to benchmark (default: tsv)")
-    parser.add_argument("--threads", type=positive, nargs="+", default=[1],
-                        help="worker counts to sweep (default: 1)")
-    parser.add_argument("--compare-binary", type=Path,
-                        help="also measure a saved baseline executable")
-    parser.add_argument("--binary", type=Path,
-                        help="benchmark an existing binary instead of building")
-    parser.add_argument("--timings", action="store_true",
-                        help="collect the wall time of each phase; requires a current binary")
-    parser.add_argument("--runs", type=positive, default=10)
-    parser.add_argument("--warmup", type=positive, default=2)
-    args = parser.parse_args()
-    if sys.platform not in ("darwin", "linux"):
-        parser.error("peak memory measurement requires macOS or Linux")
-    path = args.input.expanduser().resolve()
-    if not path.is_file():
-        parser.error(f"FASTA not found: {path}")
-    metadata = fasta_metadata(path)
-
-    if args.binary:
-        binary = args.binary.expanduser().resolve()
-        if not binary.is_file():
-            parser.error(f"binary not found: {binary}")
-    else:
-        print("Building release binary (outside measured runs)...", flush=True)
-        subprocess.run(
-            ["cargo", "build", "--release", "--locked", "--bin", "merkat",
-             "--target-dir", str(ROOT / "target")],
-            cwd=ROOT, check=True,
-        )
-        binary = ROOT / "target/release/merkat"
-    executables = [(binary, "current")]
-    if args.compare_binary:
-        previous = args.compare_binary.expanduser().resolve()
-        if not previous.is_file():
-            parser.error(f"comparison binary not found: {previous}")
-        executables.append((previous, "baseline"))
-    cases = []
-    for executable, implementation in executables:
-        binary_hash = hashlib.sha256(executable.read_bytes()).hexdigest()
-        for threads in dict.fromkeys(args.threads):
-            command = [str(executable), "count", "-k", str(args.k)]
-            if args.forward:
-                command.append("--forward")
-            command.extend(["--format", args.format])
-            if threads != 1:
-                command.extend(["--threads", str(threads)])
-            if args.timings:
-                command.append("--timings")
-            command.append(str(path))
-            cases.append({"implementation": implementation, "threads": threads,
-                          "command": command, "binary_sha256": binary_hash, "runs": []})
-    cpu = platform.processor()
-    if sys.platform == "darwin":
-        cpu = capture("sysctl", "-n", "machdep.cpu.brand_string")
-    elif Path("/proc/cpuinfo").exists():
-        cpu = next((line.split(":", 1)[1].strip()
-                    for line in Path("/proc/cpuinfo").read_text().splitlines()
-                    if line.startswith("model name")), cpu)
-
-    report = {
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "git_commit": capture("git", "rev-parse", "HEAD"),
-        "git_status": capture("git", "status", "--porcelain"),
-        "rustc": capture("rustc", "-Vv"),
-        "platform": platform.platform(),
-        "machine": platform.machine(),
-        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-        "input": metadata,
-        "binary": str(binary),
-        "cpu": cpu,
-        "logical_cpus": os.cpu_count(),
-        "cases": cases,
-        "stdout": "discarded to /dev/null; output serialization and writes included",
-        "cache": "warm; input scanned and warmup runs completed before timing",
-        "warmup_runs": args.warmup,
-    }
-    print(f"Input: {path.name}; {metadata['bases']:,} bases", flush=True)
-    for case in cases:
-        for _ in range(args.warmup):
-            measure(case["command"])
-        print(f"Warmups complete: {case['implementation']}/{case['threads']}", flush=True)
-    # Rotate the order across rounds to reduce bias from gradual machine drift.
-    for index in range(args.runs):
-        offset = index % len(cases)
-        for case in cases[offset:] + cases[:offset]:
-            result = measure(case["command"])
-            case["runs"].append(result)
-            print(
-                f"{case['implementation']}/{case['threads']}, run {index + 1:2}/{args.runs}: "
-                f"{result['wall_seconds']:.4f} s, "
-                f"{result['peak_rss_bytes'] / 1024**2:.1f} MiB peak RSS",
-                flush=True,
-            )
-    serial = None
-    for case in cases:
-        case["summary"] = summarize(case["runs"], metadata["bases"])
-        if case["threads"] == 1 and case["implementation"] == "current":
-            serial = case["summary"]["median_seconds"]
-    for case in cases:
-        summary = case["summary"]
-        if serial is not None:
-            summary["speedup_vs_serial"] = serial / summary["median_seconds"]
-        print(f"{case['implementation']}/{case['threads']}: median {summary['median_seconds']:.4f} s; "
-              f"{summary['median_million_bases_per_second']:.2f} Mbases/s")
-    directory = ROOT / "target/dataset-benchmarks"
-    directory.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    output = directory / f"{stamp}.json"
-    output.write_text(json.dumps(report, indent=2) + "\n")
-    print(f"Results: {output}")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        sys.exit(f"benchmark: {error}")
