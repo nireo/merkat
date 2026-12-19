@@ -27,6 +27,7 @@ use std::sync::{Condvar, Mutex};
 use crate::database::Summary;
 use crate::disk::Spill;
 use crate::histogram::{Tallies, Tally};
+use crate::routes::on_workers;
 use crate::sink::{Output, push_row, push_rows, push_word_rows, write_ordered};
 use crate::table::{self, Buckets, CompactTable, PackedCounts};
 use crate::table_wide::{self, CompactTableWide, HighKey, PackedCountsWide};
@@ -722,11 +723,7 @@ fn take_apart<T: Send, B: Default>(
             }
         })
     };
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
-        let mut workers = workers.into_iter();
-        workers.try_for_each(|worker| worker.join().map_err(poisoned)?)
-    })
+    on_workers(workers, work).map(drop)
 }
 
 /// Hand every entry of `counts`, of k-mers of 33 to 256 bases, to `sorter`, as

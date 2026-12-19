@@ -404,7 +404,7 @@ impl Counter {
     /// Look up many k-mers at once, returning a `Vec<u64>` with one count per
     /// queried k-mer (in input order).
     ///
-    /// For `k <= 128`, queries are routed in batches and software-prefetched
+    /// For `k <= 256`, queries are routed in batches and software-prefetched
     /// ahead of probing to hide memory latency on large tables.
     pub fn get_many<'a>(&self, kmers: impl IntoIterator<Item = &'a [u8]>) -> Vec<u64> {
         let (k, strand) = (self.k, self.strand);

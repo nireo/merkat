@@ -81,14 +81,9 @@ impl From<Format> for OutputFormat {
 
 impl OutputFormat {
     pub fn parse(name: &str) -> io::Result<Self> {
-        match name {
-            "binary" | "merkat" => Ok(Self::Binary),
-            "tsv" => Ok(Self::Tsv),
-            "kmc" => Ok(Self::Kmc),
-            "kff" => Ok(Self::Kff),
-            "fastk" => Ok(Self::Fastk),
-            _ => Err(refused("format must be 'binary', 'tsv', 'kmc', 'kff' or 'fastk'")),
-        }
+        let name = if name == "merkat" { "binary" } else { name };
+        clap::ValueEnum::from_str(name, false)
+            .map_err(|_| refused("format must be 'binary', 'tsv', 'kmc', 'kff' or 'fastk'"))
     }
 
     /// The files that an output at `path` is: two for a KMC database, named

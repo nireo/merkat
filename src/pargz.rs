@@ -36,11 +36,11 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use crate::invalid;
-use crate::lock;
+use crate::{lock, wait};
 use crate::gzip::{self, GzDecoder, Member, SLACK, Step, Unit, WINDOW};
 
 /// Compressed bytes per chunk.
@@ -113,6 +113,7 @@ struct Check {
     trailer: Option<(u32, u32)>,
 }
 
+#[derive(Default)]
 struct State {
     /// The next chunk to decode ahead, and those being decoded.
     next: usize,
@@ -142,6 +143,7 @@ struct State {
 
 /// Event notification shared with counting workers that cooperatively steal
 /// `pargz` decoding jobs whenever their counting queue is empty.
+#[derive(Default)]
 pub(crate) struct Wakeup {
     generation: AtomicU64,
     waiters: AtomicUsize,
@@ -150,15 +152,6 @@ pub(crate) struct Wakeup {
 }
 
 impl Wakeup {
-    pub(crate) fn new() -> Self {
-        Self {
-            generation: AtomicU64::new(0),
-            waiters: AtomicUsize::new(0),
-            mutex: Mutex::new(()),
-            changed: Condvar::new(),
-        }
-    }
-
     pub(crate) fn snapshot(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
@@ -184,11 +177,7 @@ impl Wakeup {
         if self.generation.load(Ordering::SeqCst) == seen {
             let guard = lock(&self.mutex);
             if self.generation.load(Ordering::SeqCst) == seen {
-                drop(
-                    self.changed
-                        .wait(guard)
-                        .unwrap_or_else(PoisonError::into_inner),
-                );
+                drop(wait(&self.changed, guard));
             }
         }
         self.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -310,12 +299,6 @@ impl Helper {
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         lock(&self.state)
-    }
-
-    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.changed
-            .wait(state)
-            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn notify(&self) {
@@ -461,7 +444,7 @@ impl Shared {
             if state.closed || (state.window.is_some() && state.position.is_none()) {
                 return None;
             }
-            state = self.wait(state);
+            state = wait(&self.changed, state);
         }
     }
 
@@ -487,6 +470,14 @@ impl Shared {
     fn spare(&self, state: &mut State, units: Vec<u16>) {
         if state.spare_units.len() < 2 && units.capacity() <= 2 * UNITS {
             state.spare_units.push(units);
+        }
+    }
+
+    /// The same for output that has been read.
+    fn recycle(&self, bytes: Vec<u8>) {
+        let mut state = self.lock();
+        if !bytes.is_empty() && state.spare_bytes.len() < 2 && bytes.capacity() <= 2 * UNITS {
+            state.spare_bytes.push(bytes);
         }
     }
 
@@ -836,13 +827,7 @@ pub(crate) struct Recycler {
 
 impl Recycler {
     pub(crate) fn recycle(&self, bytes: Vec<u8>) {
-        let mut state = self.shared.lock();
-        if !bytes.is_empty()
-            && state.spare_bytes.len() < 2
-            && bytes.capacity() <= 2 * UNITS
-        {
-            state.spare_bytes.push(bytes);
-        }
+        self.shared.recycle(bytes);
     }
 }
 
@@ -872,20 +857,9 @@ impl ParallelDecoder {
             ahead: ahead.max(4),
             threads: threads.max(1),
             state: Mutex::new(State {
-                next: 0,
-                active: HashSet::new(),
-                decoded: HashMap::new(),
-                head: 0,
                 position: Some(0),
                 window: Some(Window::empty()),
-                misses: 0,
-                parts: VecDeque::new(),
-                taken: 0,
-                read: 0,
-                advised: 0,
-                closed: false,
-                spare_units: Vec::new(),
-                spare_bytes: Vec::new(),
+                ..State::default()
             }),
             changed: Condvar::new(),
             wakeup,
@@ -895,13 +869,18 @@ impl ParallelDecoder {
     /// Decode `file`, a regular file of `size` bytes, on `threads` threads.
     pub(crate) fn new(file: File, size: u64, threads: usize) -> io::Result<Self> {
         let shared = Self::new_shared(file, size, threads, 2 * threads + 2, None)?;
+        Self::start(shared, threads.max(1))
+    }
+
+    /// Decode on `threads` threads of its own.
+    fn start(shared: Arc<Shared>, threads: usize) -> io::Result<Self> {
         let mut decoder = Self {
             shared,
             threads: Vec::new(),
             checksum: crc32fast::Hasher::new(),
             length: 0,
         };
-        for index in 0..threads.max(1) {
+        for index in 0..threads {
             let shared = Arc::clone(&decoder.shared);
             let thread = std::thread::Builder::new()
                 .name(format!("decoder-{index}"))
@@ -933,25 +912,7 @@ impl ParallelDecoder {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             shared: Arc::clone(&shared),
         };
-        let mut decoder = Self {
-            shared,
-            threads: Vec::new(),
-            checksum: crc32fast::Hasher::new(),
-            length: 0,
-        };
-        for index in 0..extra_threads {
-            let shared = Arc::clone(&decoder.shared);
-            let thread = std::thread::Builder::new()
-                .name(format!("decoder-{index}"))
-                .spawn(move || {
-                    let work = std::panic::AssertUnwindSafe(|| shared.work());
-                    if std::panic::catch_unwind(work).is_err() {
-                        shared.close();
-                    }
-                })?;
-            decoder.threads.push(thread);
-        }
-        Ok((decoder, helper))
+        Ok((Self::start(shared, extra_threads)?, helper))
     }
 
     /// The next bytes of the output: some range of a buffer, which is empty at
@@ -969,7 +930,7 @@ impl ParallelDecoder {
                 if state.closed {
                     return Err(io::Error::other("gzip decoder failed"));
                 }
-                state = self.shared.wait(state);
+                state = wait(&self.shared.changed, state);
             };
             state.taken += 1;
             let part = part?;
@@ -1002,13 +963,7 @@ impl ParallelDecoder {
 
     /// Return the allocation of a part that has been read.
     pub(crate) fn recycle(&mut self, bytes: Vec<u8>) {
-        let mut state = self.shared.lock();
-        if !bytes.is_empty()
-            && state.spare_bytes.len() < 2
-            && bytes.capacity() <= 2 * UNITS
-        {
-            state.spare_bytes.push(bytes);
-        }
+        self.shared.recycle(bytes);
     }
 }
 

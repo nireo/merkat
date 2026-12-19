@@ -871,15 +871,10 @@ impl<R: Read, T: Unit> GzDecoder<R, T> {
     /// member some way in, so that its checksum cannot be verified: the caller
     /// is to look at [`Self::members`]. Keeps the allocations of earlier use.
     pub(crate) fn restart(&mut self, reader: R, bit: u64) -> io::Result<()> {
-        self.reader = reader;
+        self.reset(reader);
         self.base = bit / 8;
-        (self.position, self.filled, self.ended) = (0, 0, false);
-        (self.bits, self.count) = (0, 0);
-        (self.floor, self.checked, self.history) = (0, 0, 0);
-        self.stop = u64::MAX;
+        (self.floor, self.checked) = (0, 0);
         self.noting = true;
-        self.members.clear();
-        self.state = State::Member;
         if bit > 0 {
             self.fill()?;
             self.refill();

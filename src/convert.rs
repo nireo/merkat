@@ -41,7 +41,8 @@ use crate::database::{
 };
 use crate::histogram::{Pool, Tallies, Tally};
 use crate::sink::{Output, write_ordered};
-use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter, poisoned};
+use crate::routes::on_workers;
+use crate::sorted::{Batch, LongBatch, LongSorter, Sorted, Sorter};
 use crate::{CountFilter, Database, StrandMode, refused, invalid};
 use words::words_of;
 
@@ -138,8 +139,8 @@ pub fn kmc_paths(path: impl AsRef<Path>) -> (PathBuf, PathBuf) {
     (named(".kmc_pre"), named(".kmc_suf"))
 }
 
-/// Converts a merkat database, KMC database or KFF file into another of
-/// those, on several threads, with k-mers whose counts match a filter.
+/// Converts a merkat database, KMC database, KFF file or FastK table into
+/// another of those, on several threads, with k-mers whose counts match a filter.
 ///
 /// ```no_run
 /// # fn main() -> std::io::Result<()> {
@@ -393,7 +394,6 @@ impl Convert {
             ..header
         };
         let mut database = DatabaseWriter::new(writer, header)?;
-        let bin_bits = header.bin_bits();
         let mix = |key| mixer.mix(key);
         let summary = self.sort_packed(sorter, mix, &mut database, |kept, output| {
             let (mut sections, mut part) = (None, Records::default());
@@ -407,8 +407,7 @@ impl Convert {
                     break;
                 };
                 let sections = sections.get_or_insert_with(|| {
-                    let bin = first.checked_shr(bin_bits).unwrap_or(0) as u32;
-                    SectionWriter::new(Group::of_bin(&header, bin), None)
+                    SectionWriter::new(Group::of_bin(&header, header.bin_of(first)), None)
                 });
                 sections.add(&part.values, &part.counts, &[], output)?;
             }
@@ -589,32 +588,21 @@ fn each_chunk<T: Send>(
 ) -> io::Result<Vec<T>> {
     let chunks = source.chunks();
     let next = AtomicUsize::new(0);
-    let (state, visit, next) = (&state, &visit, &next);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads.min(chunks).max(1))
-            .map(|_| {
-                scope.spawn(move || -> io::Result<T> {
-                    let (mut own, mut chunk) = (state(), Chunk::default());
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= chunks {
-                            return Ok(own);
-                        }
-                        chunk.clear();
-                        let read = source.read(index, &mut chunk);
-                        if let Err(error) = read.and_then(|()| visit(&mut own, &chunk)) {
-                            // Others stop at their next chunk.
-                            next.store(chunks, Ordering::Relaxed);
-                            return Err(error);
-                        }
-                    }
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|worker| worker.join().map_err(poisoned)?)
-            .collect()
+    on_workers(threads.min(chunks), || {
+        let (mut own, mut chunk) = (state(), Chunk::default());
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= chunks {
+                return Ok(own);
+            }
+            chunk.clear();
+            let read = source.read(index, &mut chunk);
+            if let Err(error) = read.and_then(|()| visit(&mut own, &chunk)) {
+                // Others stop at their next chunk.
+                next.store(chunks, Ordering::Relaxed);
+                return Err(error);
+            }
+        }
     })
 }
 

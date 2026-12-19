@@ -287,7 +287,7 @@ pub(crate) fn push_row_bytes(key: &[u8], count: u64, buffer: &mut Vec<u8>) {
     }
 }
 
-/// Append the row of a packed key of `k` bases, from 33 to 128.
+/// Append the row of a packed key of `k` bases, from 33 to 256.
 #[inline(always)]
 pub(crate) fn push_wide_row<H: HighKey>(
     hi: H,

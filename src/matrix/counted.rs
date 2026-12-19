@@ -171,15 +171,7 @@ impl MatrixCounts {
 
     /// How rows are stored in binary.
     pub fn layout(&self) -> MatrixLayout {
-        let k = self.counts.k;
-        let packed = self.choices.packed && k <= 32;
-        MatrixLayout {
-            k,
-            samples: self.names.len(),
-            packed,
-            kmer_bytes: if packed { 8 } else { k },
-            count_bytes: if self.choices.presence { 0 } else { self.count_bytes },
-        }
+        self.choices.layout(self.counts.k, self.names.len(), self.count_bytes)
     }
 
     /// Write the matrix as TSV, as [`Matrix::write_tsv`](super::Matrix::write_tsv)

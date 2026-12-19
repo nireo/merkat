@@ -29,6 +29,7 @@ pub(crate) enum Copies<'a> {
 
 /// The records of a bin: first added block by block, then finished, after which
 /// those of each number, from 0 on, can be asked for.
+#[derive(Default)]
 pub(crate) struct SampleRecords<const R: usize> {
     distinct: Vec<Entry<R>>,
     /// The number of a record, plus one, by its hash.
@@ -52,21 +53,6 @@ pub(crate) struct SampleRecords<const R: usize> {
 
 impl<const R: usize> SampleRecords<R> {
     const LEAST_TABLE: usize = if cfg!(test) { 4 } else { 1 << 12 };
-
-    pub(crate) fn new() -> Self {
-        Self {
-            distinct: Vec::new(),
-            table: Vec::new(),
-            kmers: 0,
-            numbers: Vec::new(),
-            stretches: Vec::new(),
-            starts: Vec::new(),
-            counts: Vec::new(),
-            dense: 0,
-            rows: Vec::new(),
-            last: Vec::new(),
-        }
-    }
 
     /// Bytes that `records` records take, of which `distinct` are distinct.
     pub(crate) fn needed(records: u64, distinct: u64) -> u64 {

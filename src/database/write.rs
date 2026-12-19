@@ -770,7 +770,7 @@ impl<H: HighKey> WideScratch<H> {
     }
 }
 
-/// The keys of k > 128 whose counts match `filter`, by value and packed.
+/// The keys of k > 256 whose counts match `filter`, by value and packed.
 fn hashed_keys(
     counts: &ByteCounts,
     filter: CountFilter,
@@ -821,14 +821,7 @@ fn write_whole(
     output: &mut Output<'_>,
 ) -> io::Result<()> {
     debug_assert_eq!(header.keys(), Keys::Whole);
-    let bits = header.bin_bits();
-    let number = |value: u64| {
-        if bits == 64 {
-            0
-        } else {
-            (value >> bits) as usize
-        }
-    };
+    let number = |value: u64| header.bin_of(value) as usize;
     let start = keys.partition_point(|key| number(key.0) < bin.bin);
     let length = keys[start..].partition_point(|key| number(key.0) == bin.bin);
     let keys = &keys[start..start + length];

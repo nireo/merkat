@@ -151,7 +151,7 @@ impl Convert {
         for mut batch in batches {
             sorter.flush(&mut batch)?;
         }
-        let (edges, pool) = (Edges::new(), Pool::<Entries<u64>>::default());
+        let (edges, pool) = (Edges::default(), Pool::<Entries<u64>>::default());
         sorter.write(self.threads, &mut io::sink(), |entries, _| {
             pool.with(|kept| edges.add(kept.find(k, filter, entries)))
         })?;
@@ -186,7 +186,7 @@ impl Convert {
         for mut batch in batches {
             sorter.flush(&mut batch)?;
         }
-        let (edges, pool) = (Edges::new(), Pool::<Entries<u128>>::default());
+        let (edges, pool) = (Edges::default(), Pool::<Entries<u128>>::default());
         sorter.write(self.threads, &mut io::sink(), |_, records, _| {
             let records = records.as_chunks::<3>().0.iter();
             let entries = records.map(|r| (u128::from(r[0]) << 64 | u128::from(r[1]), r[2]));
@@ -478,19 +478,13 @@ impl<K: Kmer> Pairs<K> {
 }
 
 /// Edges found by all buckets, numbered in the order they come in.
+#[derive(Default)]
 struct Edges<K> {
     next: AtomicU64,
     found: Mutex<Vec<(u64, Found<K>)>>,
 }
 
 impl<K: Kmer> Edges<K> {
-    fn new() -> Self {
-        Self {
-            next: AtomicU64::new(0),
-            found: Mutex::new(Vec::new()),
-        }
-    }
-
     /// Number the edges of `found`, and keep them.
     fn add(&self, mut found: Found<K>) -> io::Result<()> {
         if found.edges.is_empty() {

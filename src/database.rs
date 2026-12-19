@@ -173,8 +173,9 @@ fn checksum(header: &[u8; 24], contents: &[u8]) -> u64 {
 }
 
 /// What a part of a database holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Kind {
+    #[default]
     Section,
     Directory,
     Index,
@@ -182,7 +183,7 @@ pub(crate) enum Kind {
 }
 
 /// The header of a part.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PartHeader {
     pub(crate) bytes: u32,
     pub(crate) records: u32,
@@ -198,17 +199,7 @@ pub(crate) struct PartHeader {
 impl PartHeader {
     /// The header of a part of this kind, and nothing more to say of it.
     fn of(kind: Kind) -> Self {
-        Self {
-            bytes: 0,
-            records: 0,
-            bin: 0,
-            pass: 0,
-            passes: 0,
-            number: 0,
-            kind,
-            shift: 0,
-            checksum: 0,
-        }
+        Self { kind, ..Self::default() }
     }
 
     fn first_bytes(&self) -> [u8; 24] {
@@ -410,6 +401,12 @@ impl DatabaseHeader {
             Binning::Value if self.bins == 1 => 0,
             Binning::Value => u64::from(bin) << self.bin_bits(),
         }
+    }
+
+    /// The bin of a value, where bins are by values.
+    #[inline(always)]
+    pub(crate) fn bin_of(&self, value: u64) -> u32 {
+        value.checked_shr(self.bin_bits()).unwrap_or(0) as u32
     }
 
     /// The permutation that makes the values of keys of k <= 32.

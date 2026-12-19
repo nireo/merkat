@@ -108,25 +108,6 @@ impl Reader {
     }
 }
 
-/// Reads bytes that have been read, failing where they end too soon.
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn take(&mut self, length: usize) -> io::Result<&'a [u8]> {
-        let end = self.at.checked_add(length).filter(|&end| end <= self.bytes.len());
-        let taken = &self.bytes[self.at..end.ok_or_else(damaged)?];
-        self.at += length;
-        Ok(taken)
-    }
-
-    fn number(&mut self, length: usize) -> io::Result<u64> {
-        self.take(length).map(number)
-    }
-}
-
 /// Blocks of a section that one chunk has.
 #[derive(Clone)]
 struct Run {
@@ -371,10 +352,10 @@ impl Source for Kff {
 
 impl Kff {
     /// Make `chunk` the k-mers of the blocks of a run, which are `bytes`.
-    fn decode(&self, run: &Run, bytes: &[u8], chunk: &mut Chunk) -> io::Result<()> {
+    fn decode(&self, run: &Run, mut bytes: &[u8], chunk: &mut Chunk) -> io::Result<()> {
         let k = self.k;
         let (n_words, mask) = (words_of(k), words::first_mask(k));
-        let mut cursor = Cursor { bytes, at: 0 };
+        let mut take = |length: usize| bytes.split_off(..length).ok_or_else(damaged);
         // The bases of a block, 0 to 3 each, and a k-mer along them.
         let (mut bases, mut kmer) = (Vec::new(), vec![0; n_words]);
         let mut translated = Vec::new();
@@ -383,14 +364,14 @@ impl Kff {
             None => byte,
         };
         for _ in 0..run.blocks {
-            let n = if run.numbers == 0 { 1 } else { cursor.number(run.numbers)? as usize };
+            let n = if run.numbers == 0 { 1 } else { number(take(run.numbers)?) as usize };
             let mut length = n.checked_add(k - 1).ok_or_else(damaged)?;
             let mut inserted = None;
             if let Some((minimizer, m, index)) = &run.minimizer {
-                inserted = Some((minimizer, *m, cursor.number(*index)? as usize));
+                inserted = Some((minimizer, *m, number(take(*index)?) as usize));
                 length = length.checked_sub(*m).ok_or_else(damaged)?;
             }
-            let sequence = cursor.take(packed(length))?;
+            let sequence = take(packed(length))?;
             if n == 1 && inserted.is_none() {
                 // A k-mer alone is a number.
                 let at = chunk.keys.len();
@@ -429,7 +410,7 @@ impl Kff {
                     }
                 }
             }
-            let counts = cursor.take(n * run.data)?;
+            let counts = take(n * run.data)?;
             if run.data == 0 {
                 chunk.counts.extend(std::iter::repeat_n(1, n));
             } else {

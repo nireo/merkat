@@ -51,7 +51,7 @@ use std::io::{self, Write};
 use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::database::{DatabaseHeader, Group};
 use crate::files::about;
@@ -63,7 +63,7 @@ use crate::superkmer::{
     record_bytes, record_room, write_mark,
 };
 use crate::table::Buckets;
-use crate::{CountFilter, Error, StrandMode, lock};
+use crate::{CountFilter, Error, StrandMode, lock, wait};
 
 /// Largest block of one bin's records, the unit kept in memory or written.
 const MAX_BLOCK: usize = 256 * 1024;
@@ -848,10 +848,7 @@ impl<K: Keys, const R: usize> Budget<K, R> {
                 state = lock(&self.state);
                 continue;
             }
-            state = self
-                .released
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            state = wait(&self.released, state);
         };
         drop(state);
         let updates = match reused {
@@ -1436,10 +1433,7 @@ impl Progress {
             && (position > turn.saturating_add(ahead)
                 || self.waiting.load(Ordering::Relaxed) > self.most_waiting)
         {
-            turn = self
-                .turned
-                .wait(turn)
-                .unwrap_or_else(PoisonError::into_inner);
+            turn = wait(&self.turned, turn);
         }
     }
 

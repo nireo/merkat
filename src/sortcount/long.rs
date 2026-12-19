@@ -33,12 +33,6 @@ use crate::superkmer::MAX_RUN;
 use crate::table::{C1, C2, Mixer, SEED, key_bits};
 use crate::table_wide::{M3, mix_folded, unmix_folded};
 
-/// Words of a k-mer of `k` bases.
-#[inline(always)]
-pub(crate) const fn words_of(k: usize) -> usize {
-    k.div_ceil(32)
-}
-
 /// How k-mers of `N` words are made sort keys of `W` words, and back. With a
 /// word for labels, `N` may be 1.
 ///
@@ -151,7 +145,7 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
         const {
             assert!(Self::LABELLED || N >= 2 && W == if Self::WIDE { N } else { N + 1 });
         }
-        assert!(words_of(k) == N, "k = {k} has other words");
+        assert!(k.div_ceil(32) == N, "k = {k} has other words");
         let top = first_bits(k);
         let (free, extra) = match Self::WIDE {
             true => (64 - top, (2 * k).saturating_sub(64).div_ceil(8)),

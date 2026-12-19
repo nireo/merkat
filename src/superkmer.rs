@@ -424,9 +424,7 @@ impl Run<'_> {
             store(2, (third << shift) | last);
         }
     }
-}
 
-impl Run<'_> {
     /// Store the record of k-mers of `k` bases, more than 32, given room for
     /// [`record_room`] bytes.
     ///

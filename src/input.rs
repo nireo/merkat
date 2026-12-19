@@ -17,14 +17,11 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, windows))]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(any(unix, windows))]
 use crate::parallel::Parsed;
-#[cfg(any(unix, windows))]
 use crate::{pargz, plain};
 use crate::files::about;
 use crate::{Counter, ParallelInput, bam, bgzf, gzip, invalid, refused};
@@ -249,12 +246,11 @@ impl<'a, 'p> Stream<'a, 'p> {
     }
 
     /// [`Self::add_file`] in parts, however small the file is.
-    #[cfg(all(test, any(unix, windows)))]
+    #[cfg(test)]
     pub(crate) fn add_parts(&mut self, path: &Path) -> io::Result<()> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
-        let left = count_parts(file, length, path, self)
-            .map_err(about(path))?;
+        let left = count_parts(file, length, path, self).map_err(about(path))?;
         assert!(left.is_none(), "the file was not read in parts");
         Ok(())
     }
@@ -385,10 +381,7 @@ pub(crate) fn count_sample_files<'a, P: AsRef<Path> + Sync>(
         || paths.len() <= 1
         || !paths.iter().all(|path| concurrent_file(path.as_ref()))
     {
-        let mut stream = Stream::parallel(input());
-        if let Some(report) = on_progress {
-            stream = stream.with_progress(report);
-        }
+        let mut stream = Stream { on_progress, ..Stream::parallel(input()) };
         for (index, path) in paths.iter().enumerate() {
             stream.set_sample(sample_of(index))?;
             stream.add_file(path)?;
@@ -400,10 +393,8 @@ pub(crate) fn count_sample_files<'a, P: AsRef<Path> + Sync>(
     let read = || {
         // All files of a thread share its batches, which are then full however
         // small the files are.
-        let mut stream = Stream::parallel(input()).with_readers(readers);
-        if let Some(report) = on_progress {
-            stream = stream.with_progress(report);
-        }
+        let stream = Stream::parallel(input()).with_readers(readers);
+        let mut stream = Stream { on_progress, ..stream };
         // (Others go no further than the file that they are at.)
         while !failed.load(Ordering::Relaxed)
             && let index = next.fetch_add(1, Ordering::Relaxed)
@@ -443,7 +434,6 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
     if metadata.is_file() && metadata.len() < SMALL_FILE {
         return count_small_file(&mut file, counting);
     }
-    #[cfg(any(unix, windows))]
     let file = {
         let coop = match &counting.counter {
             CountSink::Parallel(input) => {
@@ -459,28 +449,22 @@ fn count_file(mut file: File, path: &Path, counting: &mut Stream<'_, '_>) -> io:
             Err(file) => file,
         }
     };
-    #[cfg(any(unix, windows))]
     let file = match count_parts(file, metadata.len(), path, counting)? {
         None => return Ok(()),
         Some(file) => file,
     };
-    #[cfg(not(any(unix, windows)))]
-    let _ = path;
     count_reader(file, counting)
 }
 
 /// Plain files smaller than this are read by one thread.
-#[cfg(any(unix, windows))]
 const SMALLEST_IN_PARTS: u64 = if cfg!(test) { 1 } else { 2 << 20 };
 /// So are all if fewer threads than this count: it keeps up with them, and is
 /// one more than they are.
-#[cfg(any(unix, windows))]
 const FEWEST_THREADS: usize = if cfg!(test) { 1 } else { 3 };
 
 /// Have the threads that count read a large FASTA or FASTQ file that is not
 /// compressed, each some parts of it (see [`crate::plain`]). Returns any other
 /// file, at its start.
-#[cfg(any(unix, windows))]
 fn count_parts(
     mut file: File,
     length: u64,
@@ -559,7 +543,6 @@ fn count_parts(
 }
 
 /// A parallel gzip decoder together with its optional cooperative worker guard.
-#[cfg(any(unix, windows))]
 type ParallelDecoded = (
     Decoded<pargz::ParallelDecoder>,
     Option<crate::parallel::HelperGuard>,
@@ -569,7 +552,6 @@ type ParallelDecoded = (
 /// (or cooperatively on counting workers when `coop` is provided), or else the
 /// file, at its start: also if it is BGZF, which is decompressed on as many
 /// threads without knowing that it is a file.
-#[cfg(any(unix, windows))]
 fn decode_in_parallel(
     file: File,
     path: &Path,
@@ -778,7 +760,6 @@ fn decompressed(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Se
         return decompressed_stream(io::stdin(), decoders);
     }
     let file = File::open(path)?;
-    #[cfg(any(unix, windows))]
     let file = match decode_in_parallel(file, path, decoders, None)? {
         Ok((decoded, _)) => return Ok(Box::new(decoded)),
         Err(file) => file,
@@ -844,7 +825,6 @@ impl DecodedSource for DecodingThread {
     }
 }
 
-#[cfg(any(unix, windows))]
 impl DecodedSource for pargz::ParallelDecoder {
     fn next(&mut self, used: Vec<u8>) -> io::Result<(Vec<u8>, Range<usize>)> {
         self.recycle(used);
@@ -913,6 +893,11 @@ impl<S: DecodedSource> BufRead for Decoded<S> {
     }
 }
 
+/// An error about a line.
+fn on_line(line: u64) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("line {line}: {error}"))
+}
+
 struct Lines<R> {
     reader: R,
     number: u64,
@@ -925,8 +910,7 @@ impl<R: BufRead> Lines<R> {
 
     fn line(&mut self, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
         self.number += 1;
-        self.line_inner(&mut visit)
-            .map_err(|error| io::Error::new(error.kind(), format!("line {}: {error}", self.number)))
+        self.line_inner(&mut visit).map_err(on_line(self.number))
     }
 
     fn line_inner(&mut self, visit: &mut impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<u64> {
@@ -965,33 +949,16 @@ impl<R: BufRead> Lines<R> {
         }
     }
 
+    /// Read a header, whose '>' or '@' has been peeked at.
     fn header(&mut self) -> io::Result<()> {
-        let mut first = true;
-        let mut has_name = false;
-        self.line(|bytes| {
-            let bytes = if first {
-                first = false;
-                &bytes[1..]
-            } else {
-                bytes
-            };
-            has_name |= bytes.iter().any(|byte| !byte.is_ascii_whitespace());
-            Ok(())
-        })?;
-        if !has_name {
-            return Err(invalid(format!(
-                "line {}: missing record name",
-                self.number
-            )));
-        }
-        Ok(())
+        self.reader.consume(1);
+        self.rest_of_header(false)
     }
 
     /// Read on in a header that has had a name already if it is `named`.
-    #[cfg(any(unix, windows))]
     fn rest_of_header(&mut self, mut named: bool) -> io::Result<()> {
         self.line(|bytes| {
-            named |= plain::has_name(bytes);
+            named |= has_name(bytes);
             Ok(())
         })?;
         match named {
@@ -1028,12 +995,7 @@ impl<R: BufRead> Lines<R> {
         while let Some(record) = parse_simple_fastq_record(buffer, consumed, &mut expected_len) {
             counting.start_record()?;
             if let Err(error) = counting.sequence(record.sequence) {
-                // Prefix the sequence line's number, as `Lines::line` does.
-                let line = self.number + 4 * records + 2;
-                result = Err(io::Error::new(
-                    error.kind(),
-                    format!("line {line}: {error}"),
-                ));
+                result = Err(on_line(self.number + 4 * records + 2)(error));
                 break;
             }
             consumed = record.end;
@@ -1056,18 +1018,14 @@ impl<R: BufRead> Lines<R> {
         while let Some(end) = newlines.next() {
             let line = without_cr(&buffer[consumed..end]);
             if let Some((b'>', name)) = line.split_first() {
-                if name.iter().all(u8::is_ascii_whitespace) {
+                if !has_name(name) {
                     break;
                 }
                 counting.start_record()?;
             } else if !valid_sequence(line) {
                 break;
             } else if let Err(error) = counting.sequence(line) {
-                let line = self.number + lines + 1;
-                result = Err(io::Error::new(
-                    error.kind(),
-                    format!("line {line}: {error}"),
-                ));
+                result = Err(on_line(self.number + lines + 1)(error));
                 break;
             }
             consumed = end + 1;
@@ -1257,6 +1215,12 @@ pub(crate) fn valid_quality(bytes: &[u8]) -> bool {
     })
 }
 
+/// Whether a header line, after its '>' or '@', names a record.
+#[inline]
+pub(crate) fn has_name(header: &[u8]) -> bool {
+    header.iter().any(|byte| !byte.is_ascii_whitespace())
+}
+
 /// Remove one line-ending CR, matching `Lines::line`.
 #[inline]
 pub(crate) fn without_cr(line: &[u8]) -> &[u8] {
@@ -1387,7 +1351,7 @@ pub(crate) fn split_fastq_record<'a>(
     // `valid_sequence` rejects a leading '+', which the general parser would
     // read as the separator of an empty record.
     let accepted = sequence.len() == quality.len()
-        && header.iter().any(|byte| !byte.is_ascii_whitespace())
+        && has_name(header)
         && valid_sequence(sequence)
         && valid_quality(quality);
     accepted.then_some(FastqRecord {
@@ -1484,7 +1448,6 @@ fn parse_simple_fastq_record<'a>(
 /// Parse an entire record-aligned slice of simple FASTQ records into `(start, end)`
 /// byte offsets relative to `base`, returning `(records, bases)` iff every byte
 /// of `slice` was consumed as valid single-line FASTQ records.
-#[cfg(any(unix, windows))]
 pub(crate) fn parse_fastq_spans(
     slice: &[u8],
     base: usize,
@@ -1510,7 +1473,6 @@ pub(crate) fn parse_fastq_spans(
 
 /// Find a verified FASTQ record boundary near the end of `bytes[start..end]`
 /// by scanning backwards at most 4 KiB. Returns `cut` in `(start, end]`.
-#[cfg(any(unix, windows))]
 fn find_fastq_cut(bytes: &[u8], start: usize, end: usize, expected_len: &mut usize) -> Option<usize> {
     let search_start = end.saturating_sub(4096).max(start);
     let mut pos = end;
@@ -1533,51 +1495,45 @@ fn find_fastq_cut(bytes: &[u8], start: usize, end: usize, expected_len: &mut usi
 }
 
 /// Minimum decoded chunk size worth dispatching to a worker thread.
-#[cfg(any(unix, windows))]
 const MIN_WORKER_FASTQ_CHUNK: usize = if cfg!(test) { 4 * 1024 } else { 64 * 1024 };
 
 /// Count a `pargz`-decoded file. When the input is single-line FASTQ and
 /// counting is parallel, hand decoded chunks straight to counting workers so
 /// parsing, validation, and super-k-mer cutting run in parallel with zero copy.
-#[cfg(any(unix, windows))]
 fn count_decoded_pargz(
     mut decoded: Decoded<pargz::ParallelDecoder>,
     counting: &mut Stream<'_, '_>,
 ) -> io::Result<()> {
-    let is_parallel = matches!(counting.counter, CountSink::Parallel(_));
     let mut expected_len = 0usize;
     // Where records are of more lines than four, a chunk could be cut within
     // one that has what looks like another.
     let first = decoded.fill_buf()?;
-    if !is_parallel
+    if matches!(counting.counter, CountSink::Serial(_))
         || first.first() != Some(&b'@')
         || parse_simple_fastq_record(first, 0, &mut expected_len).is_none()
     {
         return count(decoded, counting);
     }
     let recycler = decoded.source.recycler();
-    let tracker = crate::parallel::ChunkTracker::new();
-    let base_records = counting.records;
-    let base_bases = counting.bases;
+    let tracker = Arc::<crate::parallel::ChunkTracker>::default();
+    // Those that this thread has read, and those that workers have besides.
+    let (mut records, mut bases) = (counting.records, counting.bases);
+    let update = |counting: &mut Stream<'_, '_>, records, bases| {
+        counting.records = records + tracker.records.load(Ordering::Relaxed);
+        counting.bases = bases + tracker.bases.load(Ordering::Relaxed);
+    };
+    // How many records this thread had read before the file, and each chunk.
+    let mut own = vec![records];
     let mut carry: Vec<u8> = Vec::new();
-    let mut reader_records = 0u64;
-    let mut reader_bases = 0u64;
-    // How many of those come before each chunk.
-    let mut own_before: Vec<u64> = Vec::new();
 
     loop {
         if tracker.aborted.load(Ordering::Relaxed) {
             break;
         }
-        // Take the current decoded chunk directly without copying.
-        if decoded.unread.is_empty() {
-            let used = std::mem::take(&mut decoded.chunk);
-            decoded.unread = 0..0;
-            (decoded.chunk, decoded.unread) = decoded.source.next(used)?;
-            if decoded.unread.is_empty() {
-                break;
-            }
+        if decoded.fill_buf()?.is_empty() {
+            break;
         }
+        // Take the current decoded chunk directly without copying.
         let chunk = std::mem::take(&mut decoded.chunk);
         let range = std::mem::replace(&mut decoded.unread, 0..0);
         let mut start = range.start;
@@ -1598,8 +1554,8 @@ fn count_decoded_pargz(
                 if let CountSink::Parallel(input) = &mut counting.counter {
                     input.add_record(rec.sequence)?;
                 }
-                reader_records += 1;
-                reader_bases += rec.sequence.len() as u64;
+                records += 1;
+                bases += rec.sequence.len() as u64;
                 pos = rec.end;
             }
             if !ok {
@@ -1619,7 +1575,7 @@ fn count_decoded_pargz(
             && let Some(cut) = find_fastq_cut(&chunk, start, end, &mut expected_len)
         {
             carry.extend_from_slice(&chunk[cut..end]);
-            own_before.push(reader_records);
+            own.push(records);
             tracker.wait_room((counting.decoders + 1).max(2));
             let submitted = if let CountSink::Parallel(input) = &mut counting.counter {
                 input.submit_fastq_chunk(chunk, start, cut, recycler.clone(), Arc::clone(&tracker))
@@ -1630,8 +1586,7 @@ fn count_decoded_pargz(
                 tracker.wait_all();
                 return Err(error.into());
             }
-            counting.records = base_records + reader_records + tracker.records.load(Ordering::Relaxed);
-            counting.bases = base_bases + reader_bases + tracker.bases.load(Ordering::Relaxed);
+            update(counting, records, bases);
             counting.report()?;
             continue;
         }
@@ -1643,15 +1598,13 @@ fn count_decoded_pargz(
     }
 
     let parsed = tracker.wait_all();
-    counting.records = base_records + reader_records + tracker.records.load(Ordering::Relaxed);
-    counting.bases = base_bases + reader_bases + tracker.bases.load(Ordering::Relaxed);
+    update(counting, records, bases);
 
     // The lines before what is parsed here, for errors to say where they are:
     // four of every record that this thread or a worker has counted.
-    let (mut number, mut own) = (0, 0);
-    for (parsed, before) in parsed.into_iter().zip(own_before) {
-        number += 4 * (before - own);
-        own = before;
+    let mut number = 0;
+    for (parsed, own) in parsed.into_iter().zip(own.windows(2)) {
+        number += 4 * (own[1] - own[0]);
         match parsed {
             Parsed::Records(records) => number += 4 * records,
             Parsed::Rejected(bytes, range) => {
@@ -1663,7 +1616,7 @@ fn count_decoded_pargz(
             }
         }
     }
-    number += 4 * (reader_records - own);
+    number += 4 * (records - own[own.len() - 1]);
 
     // Parse any remaining carried bytes + unread decoded stream with the exact
     // general FASTQ parser.
@@ -1953,7 +1906,6 @@ mod tests {
 
     /// Workers count chunks of a large gzip file of FASTQ. A read that goes far
     /// past the end of one, and all after it, is left to the parser of streams.
-    #[cfg(any(unix, windows))]
     #[test]
     fn gzipped_fastq_is_read_in_chunks_as_by_one_thread() {
         let directory = TempDir::new();

@@ -8,10 +8,10 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex};
 
 use super::{BINS, DiskCounts, Turns};
-use crate::lock;
+use crate::{lock, wait};
 use crate::matrix::{Limits, MatrixSummary};
 use crate::sink::Output;
 use crate::sortcount::{Copies, Keys, SampleCount, SampleRecords, Shape, Updates, label};
@@ -47,7 +47,7 @@ impl Share {
         let bytes = bytes.min(self.most);
         let mut left = lock(&self.left);
         while *left < bytes {
-            left = self.released.wait(left).unwrap_or_else(PoisonError::into_inner);
+            left = wait(&self.released, left);
         }
         *left -= bytes;
         Taken(self, bytes)
@@ -196,7 +196,7 @@ impl DiskCounts {
         made: &mut MatrixSummary,
     ) -> io::Result<()> {
         let (budget, canonical) = (turns.budget, self.strand.is_canonical());
-        let mut records = SampleRecords::<R>::new();
+        let mut records = SampleRecords::<R>::default();
         // Distinct records of the last bin, in 256ths of all.
         let mut distinct = 256;
         let mut block = Buckets::new();

@@ -226,15 +226,7 @@ impl<'a> Profile<'a> {
         inputs: &[impl AsRef<Path>],
         output: impl Write + Send,
     ) -> io::Result<ReadsSummary> {
-        let inputs = inputs.iter().map(|path| (path.as_ref().to_owned(), None));
-        let mut outputs: [Box<dyn Write + Send + '_>; 1] = [Box::new(output)];
-        run(
-            self.database,
-            self.options,
-            inputs.collect(),
-            &ProfileJob,
-            &mut outputs,
-        )
+        run_one(self.database, self.options, inputs, &ProfileJob, output)
     }
 }
 
@@ -298,15 +290,7 @@ impl<'a> Filter<'a> {
         inputs: &[impl AsRef<Path>],
         output: impl Write + Send,
     ) -> io::Result<ReadsSummary> {
-        let inputs = inputs.iter().map(|path| (path.as_ref().to_owned(), None));
-        let mut outputs: [Box<dyn Write + Send + '_>; 1] = [Box::new(output)];
-        run(
-            self.database,
-            self.options,
-            inputs.collect(),
-            &self.job(),
-            &mut outputs,
-        )
+        run_one(self.database, self.options, inputs, &self.job(), output)
     }
 
     /// Write read pairs as [`Self::write`] writes reads, the first reads of
@@ -567,6 +551,18 @@ fn push_record(block: &Block, record: &Record, sequence: &[u8], output: &mut Vec
         output.extend_from_slice(&block.get(quality)[..sequence.len()]);
         output.push(b'\n');
     }
+}
+
+/// [`run`] of files that are not in pairs.
+fn run_one(
+    database: &Database,
+    options: Options,
+    inputs: &[impl AsRef<Path>],
+    job: &impl Job,
+    output: impl Write + Send,
+) -> io::Result<ReadsSummary> {
+    let inputs = inputs.iter().map(|path| (path.as_ref().to_owned(), None));
+    run(database, options, inputs.collect(), job, &mut [Box::new(output)])
 }
 
 /// Read every file of `inputs`, or pair of them, look the k-mers of every read

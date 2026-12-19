@@ -592,7 +592,7 @@ impl<H: HighKey> CompactTableWide<H> {
     ) -> Result<(), Error> {
         let marker = self.layout.count_marker();
         let (b, at) = (index / SLOTS, index % SLOTS);
-        // SAFETY: `index` came from `find` or `add_entries`.
+        // SAFETY: `index` came from `find`.
         let l = unsafe { self.buckets.get_unchecked(b).l[at] };
         if found && l & marker == marker {
             let count = self.overflow.get_mut(&(l_rem, h)).expect("marked count");
@@ -850,11 +850,7 @@ impl<H: HighKey> PackedCountsWide<H> {
             table.try_reserve(share)?;
             tables.push(table);
         }
-        Ok(Self {
-            layout,
-            tables,
-            scratch: Vec::new(),
-        })
+        Ok(Self::from_tables(layout, tables))
     }
 
     pub(crate) fn from_tables(layout: LayoutWide, tables: Vec<CompactTableWide<H>>) -> Self {

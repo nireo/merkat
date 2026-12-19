@@ -226,22 +226,8 @@ impl<T> Buckets<T> {
                 });
             }
             let _ = huge;
-            // SAFETY: an anonymous private mapping of nonzero size; the result
-            // is checked. Mappings are page aligned, which satisfies `T`.
-            let pointer = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    layout.size(),
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-            if pointer == libc::MAP_FAILED {
-                return Err(Error::ReserveFailed);
-            }
-            let pointer = std::ptr::NonNull::new(pointer.cast()).ok_or(Error::ReserveFailed)?;
+            // Mappings are page aligned, which satisfies `T`.
+            let pointer = map(layout.size())?.cast();
             return Ok(Self { pointer, len });
         }
         let _ = huge;
@@ -251,6 +237,19 @@ impl<T> Buckets<T> {
         let pointer = std::ptr::NonNull::new(pointer).ok_or(Error::ReserveFailed)?;
         Ok(Self { pointer, len })
     }
+}
+
+/// Map `size` zeroed bytes, more than none.
+#[cfg(unix)]
+fn map(size: usize) -> Result<std::ptr::NonNull<u8>, Error> {
+    let access = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: an anonymous private mapping of nonzero size; the result is checked.
+    let start = unsafe { libc::mmap(std::ptr::null_mut(), size, access, flags, -1, 0) };
+    if start == libc::MAP_FAILED {
+        return Err(Error::ReserveFailed);
+    }
+    std::ptr::NonNull::new(start.cast()).ok_or(Error::ReserveFailed)
 }
 
 /// Size of an x86-64 transparent huge page (also the usual one on aarch64
@@ -286,20 +285,7 @@ fn map_huge(size: usize) -> Result<std::ptr::NonNull<u8>, Error> {
         .checked_next_multiple_of(page)
         .ok_or(Error::ReserveFailed)?;
     let span = size.checked_add(HUGE_PAGE).ok_or(Error::ReserveFailed)?;
-    // SAFETY: an anonymous private mapping of nonzero size; the result is checked.
-    let start = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            span,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
-    };
-    if start == libc::MAP_FAILED {
-        return Err(Error::ReserveFailed);
-    }
+    let start = map(span)?.as_ptr();
     let head = (start as usize).next_multiple_of(HUGE_PAGE) - start as usize;
     let tail = span - head - size;
     // SAFETY: `start` is page aligned and so is `HUGE_PAGE`, so `head` and
@@ -308,9 +294,9 @@ fn map_huge(size: usize) -> Result<std::ptr::NonNull<u8>, Error> {
     // `size >= HUGE_PAGE` bytes and store the zero already there.
     let aligned = unsafe {
         if head > 0 {
-            libc::munmap(start, head);
+            libc::munmap(start.cast(), head);
         }
-        let aligned = start.cast::<u8>().add(head);
+        let aligned = start.add(head);
         if tail > 0 {
             libc::munmap(aligned.add(size).cast(), tail);
         }
@@ -1266,12 +1252,7 @@ impl PackedCounts {
             table.try_reserve(share)?;
             tables.push(table);
         }
-        Ok(Self {
-            mixer,
-            layout,
-            tables,
-            scratch: Vec::new(),
-        })
+        Ok(Self::from_tables(mixer, layout, tables))
     }
 
     pub(crate) fn from_tables(mixer: Mixer, layout: Layout, tables: Vec<CompactTable>) -> Self {

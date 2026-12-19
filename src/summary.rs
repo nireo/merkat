@@ -3,9 +3,10 @@
 use std::io::{self, Write};
 use std::path::Path;
 
+use clap::ValueEnum;
 use merkat::DiskCounter;
 
-use crate::{CountArgs, Counted, OutputFormat};
+use crate::{CountArgs, Counted};
 
 /// `text` as a JSON string.
 fn string(text: &str) -> String {
@@ -46,13 +47,8 @@ pub(crate) fn write(
     for (phase, seconds) in &counted.phases {
         phases += &format!("{}: {seconds:.6}, ", string(phase));
     }
-    let format = match args.format {
-        OutputFormat::Tsv => "tsv",
-        OutputFormat::Binary => "binary",
-        OutputFormat::Kmc => "kmc",
-        OutputFormat::Kff => "kff",
-        OutputFormat::Fastk => "fastk",
-    };
+    let format = args.format.to_possible_value().expect("none is skipped");
+    let format = format.get_name();
     let output = or_null(args.output.as_deref(), |output| {
         format!(
             "{{\"path\": {}, \"format\": \"{format}\", \"sorted\": {}}}",

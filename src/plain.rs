@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::input::{Newlines, split_fastq_record, valid_sequence, without_cr};
-use crate::lock;
+use crate::input::{Newlines, has_name, split_fastq_record, valid_sequence, without_cr};
+use crate::{lock, wait};
 use crate::pargz::read_full_at;
 
 /// Bytes of the file in a part: about as many bases in FASTA and FASTQ as a
@@ -154,10 +154,7 @@ impl Plain {
     fn turn(&self, index: usize) -> Option<MutexGuard<'_, Turns>> {
         let mut turns = lock(&self.turns);
         while !turns.ended && turns.next != index {
-            turns = self
-                .changed
-                .wait(turns)
-                .unwrap_or_else(PoisonError::into_inner);
+            turns = wait(&self.changed, turns);
         }
         (!turns.ended).then_some(turns)
     }
@@ -540,10 +537,6 @@ impl Parser {
             last: false,
         }
     }
-}
-
-pub(crate) fn has_name(header: &[u8]) -> bool {
-    header.iter().any(|byte| !byte.is_ascii_whitespace())
 }
 
 /// Whether a record of FASTQ could end in `bytes`.

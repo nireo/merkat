@@ -1212,9 +1212,7 @@ fn hetmers(args: HetmersArgs) -> io::Result<()> {
         .convert(convert)
         .filter(CountFilter::at_least(args.min_count));
     let hetmers = convert.hetmers().map_err(about(&args.input))?;
-    let mut output = lazy_output(&args.output)?;
-    hetmers.write_smu(&mut output)?;
-    output.flush()
+    write_to(&args.output, |output| hetmers.write_smu(output)).map(drop)
 }
 
 fn write_histogram(
@@ -1222,12 +1220,10 @@ fn write_histogram(
     full: Option<CountFilter>,
     output: &Path,
 ) -> io::Result<()> {
-    let mut writer = output_writer(output)?;
-    match full {
-        Some(rows) => histogram.write_full_tsv(rows, &mut writer)?,
-        None => histogram.write_tsv(&mut writer)?,
-    }
-    writer.flush()
+    write_to(output, |writer| match full {
+        Some(rows) => histogram.write_full_tsv(rows, writer),
+        None => histogram.write_tsv(writer),
+    })
 }
 
 /// The inputs, with those of the lists among them; stdin may be one of them
@@ -1309,9 +1305,7 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     }
     let elapsed = started.elapsed().as_secs_f64();
     if let Some(path) = &args.summary {
-        let mut writer = output_writer(path)?;
-        summary::write(&args, &counted, elapsed, &mut writer)?;
-        writer.flush()?;
+        write_to(path, |writer| summary::write(&args, &counted, elapsed, writer))?;
     }
     let InputStats { records, bases } = counted.input;
     let distinct = counted.summary.histogram.distinct();

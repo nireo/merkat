@@ -10,8 +10,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use crate::invalid;
+use crate::plain::Format;
 use crate::files::about;
-use crate::input::{NO_HEADER, Newlines, valid_quality, valid_sequence, without_cr};
+use crate::input::{NO_HEADER, Newlines, has_name, valid_quality, valid_sequence, without_cr};
 
 /// Bytes read at a time, at least.
 const READ: usize = 64 << 10;
@@ -99,12 +100,6 @@ impl Block {
         let end = memchr::memchr2(b' ', b'\t', header).unwrap_or(header.len());
         &header[..end]
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Format {
-    Fasta,
-    Fastq,
 }
 
 /// The records of a file, read into blocks.
@@ -240,11 +235,6 @@ fn line(bytes: &[u8], at: usize, ended: bool) -> Option<(Range<usize>, usize)> {
     Some((at..at + length, next))
 }
 
-/// Whether a header line, after its '>' or '@', names a record.
-fn named(header: &[u8]) -> bool {
-    header.iter().any(|byte| !byte.is_ascii_whitespace())
-}
-
 /// The span of some lines: where the only one is, or where they were joined.
 fn joined(bytes: &[u8], lines: &[Range<usize>], joined: &mut Vec<u8>) -> Span {
     if let [line] = lines {
@@ -325,7 +315,7 @@ fn simple_fastq(
     // `valid_sequence` rejects a leading '+', which the general parser would
     // read as the separator of an empty record.
     let accepted = sequence.len() == quality.len()
-        && named(header)
+        && has_name(header)
         && valid_sequence(sequence)
         && valid_quality(quality);
     if !accepted {
@@ -358,7 +348,7 @@ fn any_fastq(
     if bytes[at] != b'@' {
         return Err(on_line(*lines, 1, "expected a FASTQ '@' header"));
     }
-    if !named(&bytes[at + 1..header.end]) {
+    if !has_name(&bytes[at + 1..header.end]) {
         return Err(on_line(*lines, 1, "missing record name"));
     }
     let mut read = 1;
@@ -445,7 +435,7 @@ fn fasta(
         // (Only the first line of a file can be another, and that is found
         // when its format is.)
         debug_assert_eq!(bytes[at], b'>');
-        if !named(&bytes[at + 1..header.end]) {
+        if !has_name(&bytes[at + 1..header.end]) {
             return Err(on_line(*lines, 1, "missing record name"));
         }
         let mut read = 1;

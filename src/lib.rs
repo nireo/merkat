@@ -3,7 +3,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 mod bam;
 mod bgzf;
@@ -22,9 +22,7 @@ mod matrix;
 mod memory;
 mod panel;
 mod parallel;
-#[cfg(any(unix, windows))]
 mod pargz;
-#[cfg(any(unix, windows))]
 mod plain;
 mod query;
 mod reads;
@@ -117,6 +115,11 @@ pub(crate) fn refused(message: impl Into<String>) -> io::Error {
 /// reported when that thread is joined.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What is guarded once `changed` is notified, as [`lock`] has it.
+fn wait<'a, T>(changed: &Condvar, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    changed.wait(guard).unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,14 +247,9 @@ pub(crate) use wide_of;
 pub(crate) const MAX_WIDE_K: usize = 256;
 
 impl WideCounts {
-    fn with_capacity(
-        k: usize,
-        partition_bits: u32,
-        capacity: usize,
-        load: table::Load,
-    ) -> Result<Self, Error> {
-        let tables = wide_of!(k, PackedCountsWide::with_capacity(partition_bits, capacity, load)?);
-        Ok(tables)
+    fn with_capacity(k: usize, capacity: usize) -> Result<Self, Error> {
+        let (bits, load) = (PACKED_PARTITION_BITS, table::Load::Sparse);
+        Ok(wide_of!(k, PackedCountsWide::with_capacity(bits, capacity, load)?))
     }
 
     pub(crate) fn table_count(&self) -> usize {
@@ -465,12 +463,7 @@ impl Counter {
                 capacity,
             )?)
         } else if k <= MAX_WIDE_K {
-            Counts::Wide(WideCounts::with_capacity(
-                k,
-                PACKED_PARTITION_BITS,
-                capacity,
-                table::Load::Sparse,
-            )?)
+            Counts::Wide(WideCounts::with_capacity(k, capacity)?)
         } else {
             Counts::Bytes(ByteCounts::with_capacity(capacity)?)
         };

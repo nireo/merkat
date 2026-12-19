@@ -14,7 +14,7 @@
 //!   number of occurrences to add below it, is appended to one of the groups
 //!   its top bits choose, so that a group of some thousand updates fits in
 //!   the cache too.
-//! * A group is sorted by [`sort_updates`], equal keys are summed, and what is
+//! * A group is sorted by [`sort_u64_for_count`], equal keys are summed, and what is
 //!   visited then are arrays of keys and of their counts, in ascending order,
 //!   the order in which the output wants them.
 

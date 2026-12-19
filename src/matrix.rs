@@ -44,6 +44,20 @@ impl Default for Choices {
     }
 }
 
+impl Choices {
+    /// How rows of `samples` counts of so many bytes are stored.
+    fn layout(&self, k: usize, samples: usize, count_bytes: usize) -> MatrixLayout {
+        let packed = self.packed && k <= 32;
+        MatrixLayout {
+            k,
+            samples,
+            packed,
+            kmer_bytes: if packed { 8 } else { k },
+            count_bytes: if self.presence { 0 } else { count_bytes },
+        }
+    }
+}
+
 /// The methods of a matrix that make its [`Choices`].
 macro_rules! choices {
     () => {
@@ -196,7 +210,19 @@ impl MatrixLayout {
     /// of rows, which is known at the end, can be written over one written
     /// first.
     pub fn npy_header(&self, rows: u64) -> Vec<u8> {
-        npy_header(&self.numpy_descr(), rows)
+        let (descr, shape) = (self.numpy_descr(), format!("({rows},)"));
+        let mut dict = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': {shape:<24}, }}");
+        // The data starts at a multiple of 64 bytes, after a line break.
+        let length = (10 + dict.len() + 1).next_multiple_of(64) - 10;
+        while dict.len() + 1 < length {
+            dict.push(' ');
+        }
+        dict.push('\n');
+        let length = u16::try_from(length).expect("the description of a row is short");
+        let mut header = NPY_MAGIC.to_vec();
+        header.extend_from_slice(&length.to_le_bytes());
+        header.extend_from_slice(dict.as_bytes());
+        header
     }
 }
 
@@ -278,7 +304,6 @@ impl<'a> Matrix<'a> {
     }
 
     fn layout_of(&self, plan: &Plan<'_>) -> MatrixLayout {
-        let k = plan.header.k;
         let most = (self.inputs.iter())
             .map(|input| {
                 let summary = input.summary();
@@ -287,20 +312,12 @@ impl<'a> Matrix<'a> {
             .max()
             .unwrap_or(0);
         let count_bytes = match most {
-            _ if self.choices.presence => 0,
             0..=0xff => 1,
             0x100..=0xffff => 2,
             0x1_0000..=0xffff_ffff => 4,
             _ => 8,
         };
-        let packed = self.choices.packed && k <= 32;
-        MatrixLayout {
-            k,
-            samples: self.inputs.len(),
-            packed,
-            kmer_bytes: if packed { 8 } else { k },
-            count_bytes,
-        }
+        self.choices.layout(plan.header.k, self.inputs.len(), count_bytes)
     }
 
     /// Make every row, as TSV or in binary as `layout` says, and write it.
@@ -1030,25 +1047,6 @@ fn put_counts<const BYTES: usize>(bytes: &mut [u8], cells: &[u64], capped: bool)
 
 /// How `.npy` files of format version 1.0 start.
 const NPY_MAGIC: &[u8; 8] = b"\x93NUMPY\x01\x00";
-
-/// The header of a `.npy` file (format version 1.0) of `rows` rows of
-/// `descr`. It has the room of the most rows there may be, so that one
-/// written again at the end has the same length.
-fn npy_header(descr: &str, rows: u64) -> Vec<u8> {
-    let shape = format!("({rows},)");
-    let mut dict = format!("{{'descr': {descr}, 'fortran_order': False, 'shape': {shape:<24}, }}");
-    // The data starts at a multiple of 64 bytes, after a line break.
-    let length = (10 + dict.len() + 1).next_multiple_of(64) - 10;
-    while dict.len() + 1 < length {
-        dict.push(' ');
-    }
-    dict.push('\n');
-    let length = u16::try_from(length).expect("the description of a row is short");
-    let mut header = NPY_MAGIC.to_vec();
-    header.extend_from_slice(&length.to_le_bytes());
-    header.extend_from_slice(dict.as_bytes());
-    header
-}
 
 #[cfg(test)]
 mod tests;

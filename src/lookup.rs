@@ -704,13 +704,7 @@ impl Database {
     /// What is sought by a value that says its bin.
     #[inline(always)]
     fn sought(&self, value: u64) -> Sought {
-        let bits = self.header.bin_bits();
-        let bin = if bits == 64 {
-            0
-        } else {
-            (value >> bits) as u32
-        };
-        Sought { value, bin }
+        Sought { value, bin: self.header.bin_of(value) }
     }
 
     /// Where the directory has what is sought.
