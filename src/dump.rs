@@ -26,7 +26,7 @@ use crate::table_wide::{HighKey, unmix_lo};
 use crate::{CountFilter, Error, OUTPUT_CHUNK, refused, invalid};
 
 /// Bytes of sections that a thread reads at a time.
-const READ: usize = 256 * 1024;
+const READ: usize = if cfg!(test) { 4 * 1024 } else { 256 * 1024 };
 /// Records a database is taken to have if that is not known: as many as fit
 /// the largest file that is likely.
 const UNKNOWN: u64 = 1 << 36;
@@ -103,9 +103,10 @@ struct FileSections<'a> {
 
 impl Source for FileSections<'_> {
     fn find(&mut self, run: &mut Run) -> io::Result<()> {
-        // Directories are passed over, between sections or before them.
+        // Directories are passed over, between sections or before them, however
+        // long they are: without any section, this is the end.
         let mut start = self.at;
-        while self.at < self.end && ((self.at - start) as usize) < READ {
+        while self.at < self.end && (run.sections.is_empty() || ((self.at - start) as usize) < READ) {
             let mut header = [0; PART_HEADER];
             Positioned::read_exact_at(self.file, &mut header, self.at)?;
             let header = PartHeader::read(&header)?;

@@ -217,8 +217,11 @@ impl SectionWriter {
     /// Set the number of blocks for about that many records, and write those
     /// that have been waiting for it.
     fn choose_shift(&mut self, records: u64, output: &mut Output<'_>) -> io::Result<u32> {
-        // (Blocks of whole keys should not become too long to look for one.)
-        let target = (BLOCK_BYTES / (self.group.extra as u64 + 8)).clamp(1, TARGET_RECORDS);
+        // Blocks of whole keys should not become too long to look for one, nor
+        // sections of others longer than they may be, where there are some more
+        // records than it seems or their counts are large.
+        let room = BLOCK_BYTES.min((MAX_SECTION as u64 * 5 / 7) >> self.group.section_bits);
+        let target = (room / (self.group.extra as u64 + 8)).clamp(1, TARGET_RECORDS);
         let blocks = records.div_ceil(target).max(1).next_power_of_two();
         let shift = self.group.bits - blocks.trailing_zeros().min(self.group.bits);
         self.shift = Some(shift);

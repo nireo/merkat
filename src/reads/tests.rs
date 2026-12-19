@@ -357,6 +357,18 @@ fn filtered(
     (outputs, count)
 }
 
+#[test]
+fn shares_of_exactly_a_limit_are_within_it() {
+    for (percent, kmers) in (1..=100).flat_map(|percent| [100, 200, 700].map(|kmers| (percent, kmers))) {
+        let limit = Limit::Share(format!("{}", percent as f64 / 100.0).parse().unwrap());
+        let found = percent * kmers / 100;
+        assert!(limit.at_least(found, kmers) && limit.at_most(found, kmers), "{percent}% of {kmers}");
+        assert!(!limit.at_least(found - 1, kmers) && !limit.at_most(found + 1, kmers), "{percent}% of {kmers}");
+    }
+    assert!(Limit::Share(0.0).at_least(0, 0) && !Limit::Share(0.1).at_least(0, 0));
+    assert!(Limit::Share(0.0).at_most(0, 0));
+}
+
 const ACTIONS: [Action; 5] = [
     Action::Keep { min: Limit::Kmers(1), max: Limit::Share(1.0) },
     Action::Keep { min: Limit::Kmers(0), max: Limit::Kmers(0) },
@@ -392,6 +404,12 @@ fn reads_are_kept_trimmed_or_masked_as_their_kmers_say() {
         filter.write_pairs(&inputs, &mut outputs.0, &mut outputs.1).unwrap();
         assert!(gunzip(&outputs.0) == expected[0] && gunzip(&outputs.1) == expected[1], "{action:?}");
     }
+    // Nothing is written as gzip that holds nothing.
+    let none = Action::Keep { min: Limit::Kmers(u64::MAX), max: Limit::Share(1.0) };
+    let filter = Filter::new(&database).action(none).gzip(Some(4));
+    let mut outputs = (Vec::new(), Vec::new());
+    filter.write_pairs(&inputs, &mut outputs.0, &mut outputs.1).unwrap();
+    assert!(!outputs.0.is_empty() && gunzip(&outputs.0).is_empty() && gunzip(&outputs.1).is_empty());
     // Pairs of files must have as many reads as each other.
     let fewer = directory.file("fewer", &text(&second[..299], STYLES[0]));
     let more = directory.file("more", &text(&second[..301], STYLES[0]));

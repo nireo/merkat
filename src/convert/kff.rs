@@ -88,9 +88,11 @@ impl Reader {
     }
 
     fn skip(&mut self, length: u64) -> io::Result<()> {
-        let length = i64::try_from(length).map_err(|_| damaged())?;
-        self.file.seek_relative(length)?;
-        self.at += length as u64;
+        if length > self.length.saturating_sub(self.at) {
+            return Err(damaged());
+        }
+        self.file.seek_relative(i64::try_from(length).map_err(|_| damaged())?)?;
+        self.at += length;
         Ok(())
     }
 
@@ -197,7 +199,7 @@ impl Kff {
             }))
         });
         let mut values: HashMap<Vec<u8>, u64> = HashMap::new();
-        let (mut k, mut kmers, mut most) = (None, 0, 0);
+        let (mut k, mut named, mut kmers, mut most) = (None, None, 0, 0);
         let mut runs = Vec::new();
         while reader.at + 3 < length {
             let kind = reader.take(1)?[0];
@@ -208,6 +210,8 @@ impl Kff {
                         let name = reader.name()?;
                         values.insert(name, reader.number(8)?);
                     }
+                    let k = values.get(b"k".as_slice()).and_then(|&k| usize::try_from(k).ok());
+                    named = named.or(k.filter(|&k| k > 0));
                 }
                 b'i' => {
                     let sections = reader.number(8)?;
@@ -261,7 +265,8 @@ impl Kff {
         if reader.at + 3 != length {
             return Err(damaged());
         }
-        let k = k.ok_or_else(|| invalid("KFF file without k-mers"))?;
+        // Without any k-mers there is still the k of those that there are not.
+        let k = k.or(named).ok_or_else(|| invalid("KFF file without a k"))?;
         Ok(Self {
             file,
             k,
@@ -284,6 +289,9 @@ impl Kff {
         runs: &mut Vec<Run>,
     ) -> io::Result<u64> {
         let (blocks, data) = (section.blocks, section.data);
+        if blocks > reader.length.saturating_sub(reader.at) {
+            return Err(damaged());
+        }
         let run = |at, bytes, blocks| Run {
             at,
             bytes,

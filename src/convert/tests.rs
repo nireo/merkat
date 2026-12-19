@@ -437,6 +437,29 @@ impl Kff {
 }
 
 #[test]
+fn kff_files_without_kmers_have_a_k_and_those_of_too_many_are_refused() {
+    let temp = TempDir::new();
+    let (source, path) = (temp.join("none.merkat"), temp.join("none.kff"));
+    database(&source, &[], 21, StrandMode::Canonical, None);
+    Convert::open(&source).unwrap().write_kff(fs::File::create(&path).unwrap()).unwrap();
+    assert_eq!(Convert::open(&path).unwrap().k(), 21);
+    assert!(contents_of(&path, &temp).is_empty());
+    // Sections of more blocks than there are bytes: of k-mers of 5 bases, and
+    // of nothing at all.
+    for (k, m, data) in [(5, None, 1), (5, Some(2), 0), (1, Some(1), 0)] {
+        for blocks in [1 << 20, 1 << 42, 1 << 62, u64::MAX] {
+            let mut file = Kff::new([0, 1, 3, 2], true, true);
+            file.values(&[("k", k), ("m", 1), ("max", 1), ("data_size", data)]);
+            file.bytes.extend_from_slice(if m.is_some() { b"m\0" } else { b"r" });
+            file.bytes.extend_from_slice(&u64::to_be_bytes(blocks));
+            file.bytes.extend_from_slice(&[0; 50]);
+            file.write(&path);
+            assert!(Convert::open(&path).is_err(), "k={k}, blocks={blocks}");
+        }
+    }
+}
+
+#[test]
 fn kff_files_of_every_kind_of_section_are_read() {
     let temp = TempDir::new();
     let path = temp.join("file.kff");

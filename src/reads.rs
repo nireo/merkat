@@ -52,7 +52,7 @@ impl Limit {
     fn at_most(self, found: u64, kmers: u64) -> bool {
         match self {
             Self::Kmers(most) => most >= found,
-            Self::Share(share) => share * kmers as f64 >= found as f64,
+            Self::Share(most) => most >= share(found, kmers),
         }
     }
 
@@ -61,10 +61,15 @@ impl Limit {
     fn at_least(self, found: u64, kmers: u64) -> bool {
         match self {
             Self::Kmers(least) => found >= least,
-            Self::Share(share) if kmers == 0 => share <= 0.0,
-            Self::Share(share) => found as f64 >= share * kmers as f64,
+            Self::Share(least) => share(found, kmers) >= least,
         }
     }
+}
+
+/// The share that `found` is of `kmers`: 55 of 100 are exactly the number that
+/// is written 0.55, which 0.55 times 100 is not.
+fn share(found: u64, kmers: u64) -> f64 {
+    if kmers == 0 { 0.0 } else { found as f64 / kmers as f64 }
 }
 
 /// What a [`Filter`] does with every read, by which of its k-mers are found in
@@ -592,7 +597,7 @@ fn run(
             let spare = spare.clone();
             std::thread::Builder::new()
                 .name("writer".into())
-                .spawn_scoped(scope, move || write(outputs, &pieces, &spare))?
+                .spawn_scoped(scope, move || write(outputs, &pieces, &spare, options.gzip))?
         };
         let mut along = Along::default();
         let looked = (|| {
@@ -653,7 +658,7 @@ fn look_up(
         }
         job.write(&looked, range, &mut piece);
         if let Some(level) = options.gzip {
-            for output in &mut piece.outputs {
+            for output in piece.outputs.iter_mut().filter(|output| !output.is_empty()) {
                 let compressed = gzip(output, level, pool.try_recv().unwrap_or_default())?;
                 let mut raw = std::mem::replace(output, compressed);
                 raw.clear();
@@ -665,12 +670,9 @@ fn look_up(
     pieces.into_iter().collect()
 }
 
-/// `bytes` as a gzip member, at that level, in `target`, unless there are none.
+/// `bytes` as a gzip member, at that level, in `target`.
 fn gzip(bytes: &[u8], level: u32, mut target: Vec<u8>) -> io::Result<Vec<u8>> {
     target.clear();
-    if bytes.is_empty() {
-        return Ok(target);
-    }
     let level = flate2::Compression::new(level);
     let mut encoder = flate2::write::GzEncoder::new(target, level);
     encoder.write_all(bytes)?;
@@ -747,20 +749,30 @@ fn read(
 }
 
 /// Write the pieces in order, the first output of each to the first of
-/// `outputs` and the second to the second, and give back their memory.
+/// `outputs` and the second to the second, and give back their memory. If they
+/// are compressed, an output of nothing is so too: an empty file is not gzip.
 fn write(
     outputs: &mut [Box<dyn Write + Send + '_>],
     pieces: &Receiver<Vec<Piece>>,
     spare: &Spare<Vec<u8>>,
+    compressed: Option<u32>,
 ) -> io::Result<()> {
+    let mut empty = [true; 2];
     for pieces in pieces {
         for piece in pieces {
-            for (output, mut bytes) in outputs.iter_mut().zip(piece.outputs) {
+            for ((output, mut bytes), empty) in outputs.iter_mut().zip(piece.outputs).zip(&mut empty) {
+                *empty &= bytes.is_empty();
                 output.write_all(&bytes)?;
                 bytes.clear();
                 let _ = spare.send(bytes);
             }
         }
     }
-    outputs.iter_mut().try_for_each(|output| output.flush())
+    for (output, empty) in outputs.iter_mut().zip(empty) {
+        if let Some(level) = compressed.filter(|_| empty) {
+            output.write_all(&gzip(&[], level, Vec::new())?)?;
+        }
+        output.flush()?;
+    }
+    Ok(())
 }

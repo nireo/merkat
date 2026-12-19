@@ -454,4 +454,23 @@ fn damaged_inputs_are_found() {
         let error = operation.write_binary(io::sink()).err().unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{offset}: {error}");
     }
+    // Also if it is read in pieces, for bins of which there are more than of
+    // its own: every byte of the sections and of the header of each counts.
+    let small = database_of(sample(1, 2_000), 21, StrandMode::Canonical, None);
+    let large = database_of([random_sequence(400_000, 5)], 21, StrandMode::Canonical, None);
+    let (small, large) = ((opened(&small).unwrap(), small), opened(&large).unwrap());
+    assert!(small.0.header().bins < large.header().bins);
+    let sections = (0..small.0.header().bins).filter_map(|bin| small.0.group(bin, 0));
+    let sections = sections.map(|group| small.0.section(group.first_section));
+    for (at, length) in sections.filter(|&(_, length)| length > 0).step_by(3) {
+        let start = at as usize - PART_HEADER;
+        for place in (start..at as usize + length as usize).step_by(61) {
+            let mut damaged = small.1.clone();
+            damaged[place] ^= 0x10;
+            let damaged = opened(&damaged).unwrap();
+            let operation = SetOperation::parse("a + b").unwrap().input("a", &large).unwrap();
+            let operation = operation.input("b", &damaged).unwrap();
+            assert!(operation.write_binary(io::sink()).is_err(), "{place}");
+        }
+    }
 }

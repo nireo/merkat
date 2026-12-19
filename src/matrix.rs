@@ -417,14 +417,17 @@ fn tsv_header(names: &[String]) -> Vec<u8> {
 }
 
 /// Write a `.npy` file of the rows that `rows` writes, and then its header
-/// again, with their number.
+/// again, with their number. Until then it does not start as such files do, so
+/// that one that is not complete is not taken for one without rows.
 fn write_npy_with<W: Write + Seek>(
     writer: &mut W,
     layout: MatrixLayout,
     rows: impl FnOnce(&mut W) -> io::Result<MatrixSummary>,
 ) -> io::Result<MatrixSummary> {
     let start = writer.stream_position()?;
-    writer.write_all(&layout.npy_header(0))?;
+    let mut header = layout.npy_header(0);
+    header[..NPY_MAGIC.len()].fill(0);
+    writer.write_all(&header)?;
     let summary = rows(writer)?;
     let end = writer.stream_position()?;
     writer.seek(SeekFrom::Start(start))?;
@@ -1025,6 +1028,9 @@ fn put_counts<const BYTES: usize>(bytes: &mut [u8], cells: &[u64], capped: bool)
     Ok(())
 }
 
+/// How `.npy` files of format version 1.0 start.
+const NPY_MAGIC: &[u8; 8] = b"\x93NUMPY\x01\x00";
+
 /// The header of a `.npy` file (format version 1.0) of `rows` rows of
 /// `descr`. It has the room of the most rows there may be, so that one
 /// written again at the end has the same length.
@@ -1038,7 +1044,7 @@ fn npy_header(descr: &str, rows: u64) -> Vec<u8> {
     }
     dict.push('\n');
     let length = u16::try_from(length).expect("the description of a row is short");
-    let mut header = b"\x93NUMPY\x01\x00".to_vec();
+    let mut header = NPY_MAGIC.to_vec();
     header.extend_from_slice(&length.to_le_bytes());
     header.extend_from_slice(dict.as_bytes());
     header

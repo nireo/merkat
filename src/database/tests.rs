@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Cursor, Write};
 
 use super::*;
-use crate::testing::{counted, random_sequence, written};
+use crate::testing::{counted, file_of, random_sequence, written};
 use crate::histogram::Tally;
 use crate::sink::Output;
 use crate::superkmer::BINS;
@@ -425,6 +425,41 @@ fn values_that_are_not_spread_evenly_are_refused_or_written_right() {
         writer.finish(&Summary::of(histogram, CountFilter::default())).unwrap();
         assert_eq!(read(&bytes).unwrap().len(), 20_000);
     }
+}
+
+#[test]
+fn sections_have_room_for_more_records_than_the_first_ones_say() {
+    // The first of 32 parts of the values has a fifth fewer than the others.
+    let part = 1_u64 << 59;
+    let first = (0..440).map(|index| index * (part / 440));
+    let values: Vec<u64> =
+        first.chain((0..17_000).map(|index| part + index * ((u64::MAX - part) / 17_000))).collect();
+    for k in [33, 64, 100, 120, 124, 128] {
+        let header = one_bin(k, false);
+        let extra = vec![0; values.len() * Group::of_bin(&header, 0).extra];
+        let bytes = of_values(header, &values, &extra);
+        assert_eq!(read(&bytes).unwrap().len(), values.len(), "k={k}");
+    }
+}
+
+#[test]
+fn directories_longer_than_what_is_read_at_once_are_passed_over() {
+    let header = header(32, false, Binning::Value, 2);
+    let values: Vec<u64> = (0..600_000).map(|index| index * (u64::MAX / 600_000)).collect();
+    let halves = values.split_at(values.partition_point(|value| value >> 63 == 0));
+    let counts = vec![1; values.len()];
+    let bytes = database(header, &counts, |output| {
+        for (bin, values) in [halves.0, halves.1].into_iter().enumerate() {
+            let mut sections = SectionWriter::new(Group::of_bin(&header, bin as u32), None);
+            sections.add(values, &counts[..values.len()], &[], output)?;
+            sections.finish(output)?;
+        }
+        Ok(())
+    });
+    let file = file_of(&bytes).unwrap();
+    let mut rows = Vec::new();
+    crate::Dump::new(2).write_file_tsv(&file, &mut rows).unwrap();
+    assert_eq!(rows.iter().filter(|&&byte| byte == b'\n').count(), values.len());
 }
 
 #[test]

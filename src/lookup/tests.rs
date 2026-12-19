@@ -199,7 +199,7 @@ fn counts_along_many_sequences_are_those_along_each() {
         at += 997;
     }
     let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
-    for (k, strand) in [(21, forward), (33, canonical), (130, forward)] {
+    for (k, strand) in [(21, forward), (33, canonical), (130, forward), (300, canonical)] {
         let mut counter = Counter::new(k, strand).unwrap();
         counter.add_record(&genome).unwrap();
         counter.add_record(&genome[2_000..6_000]).unwrap();

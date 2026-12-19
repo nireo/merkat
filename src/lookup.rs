@@ -524,14 +524,15 @@ impl Database {
         let parts = parts.zip(counts.chunks_mut(each)).enumerate();
         on_each(parts, |(index, ((sought, extra), counts))| {
             let mut scratch = Scratch::new();
-            let cutter = Cutter::new(k, false);
+            let minimizer = self.header.binning == Binning::Minimizer;
+            let cutter = minimizer.then(|| Cutter::new(k, false));
             let mut long = LongScratch::default();
             let mut at = 0;
             for bases in segments(sequences, ends, k, index * each, sought.len()) {
                 let end = at + bases.len() + 1 - k;
                 let extra = &mut extra[at * self.extra..end * self.extra];
                 let sought = &mut sought[at..end];
-                self.fill_long(bases, sought, extra, &cutter, &mut scratch, &mut long);
+                self.fill_long(bases, sought, extra, cutter.as_ref(), &mut scratch, &mut long);
                 at = end;
             }
             debug_assert_eq!(at, sought.len());
@@ -640,13 +641,12 @@ impl Database {
         bases: &[u8],
         sought: &mut [MaybeUninit<Option<Sought>>],
         extra: &mut [MaybeUninit<u8>],
-        cutter: &Cutter,
+        cutter: Option<&Cutter>,
         scratch: &mut Scratch,
         long: &mut LongScratch,
     ) {
         let (k, size) = (self.header.k, self.extra);
         debug_assert!(sought.len() == bases.len() + 1 - k && extra.len() == sought.len() * size);
-        let minimizer = self.header.binning == Binning::Minimizer;
         let windows = bases.windows(k).zip(sought.iter_mut());
         for (index, (kmer, sought)) in windows.enumerate() {
             long.extra.clear();
@@ -656,14 +656,12 @@ impl Database {
             beside
                 .zip(&long.extra)
                 .for_each(|(at, &byte)| _ = at.write(byte));
-            sought.write(value.map(|value| match minimizer {
-                true => Sought { value, bin: 0 },
-                false => self.sought(value),
+            sought.write(value.map(|value| match cutter {
+                Some(_) => Sought { value, bin: 0 },
+                None => self.sought(value),
             }));
         }
-        if !minimizer {
-            return;
-        }
+        let Some(cutter) = cutter else { return };
         // SAFETY: what is sought of every k-mer has just been written.
         let sought = unsafe { sought.assume_init_mut() };
         let mut at = 0;

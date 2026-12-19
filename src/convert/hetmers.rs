@@ -80,7 +80,7 @@ impl Hetmers {
         (0..=MOST_SUM).flat_map(move |sum| {
             (0..MOST_LESS).filter_map(move |less| {
                 let pairs = self.plot[sum * (MOST_SUM / 2 + 1) + less];
-                (pairs > 0).then_some((less as u64, (sum - less) as u64, pairs))
+                (pairs > 0).then(|| (less as u64, (sum - less) as u64, pairs))
             })
         })
     }

@@ -583,10 +583,12 @@ impl<'a> Span<'a> {
                 self.next = until + 1;
                 continue;
             }
-            // A whole section is read with its header, and checked.
-            let whole = from == 0 && to == bytes;
+            // A section is read whole, with its header, and checked by the one
+            // that starts with it, also if others go on with its other blocks.
+            let whole = from == 0;
             let header = if whole { PART_HEADER } else { 0 };
-            let length = header + (to - from) as usize;
+            let end = header + (to - from) as usize;
+            let length = if whole { header + bytes as usize } else { end };
             let start = (at + u64::from(from))
                 .checked_sub(header as u64)
                 .ok_or_else(damaged)?;
@@ -612,7 +614,13 @@ impl<'a> Span<'a> {
                 }
                 part.check(&self.bytes[PART_HEADER..length])?;
             }
-            (self.at, self.end, self.first, self.until) = (header, length, first, until);
+            if length > end {
+                // A range may have a span of every bin of an input: what others
+                // read of their sections is not to fill the memory.
+                self.bytes.truncate(end + SLACK);
+                self.bytes.shrink_to_fit();
+            }
+            (self.at, self.end, self.first, self.until) = (header, end, first, until);
             return Ok(true);
         }
         Ok(false)
