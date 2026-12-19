@@ -10,5 +10,5 @@ Description: Fast exact DNA k-mer counting backed by the merkat Rust library.
     binary count databases.
 License: MIT + file LICENSE
 Encoding: UTF-8
-SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.85)
+SystemRequirements: Cargo (Rust's package manager), rustc (>= 1.95)
 NeedsCompilation: yes
