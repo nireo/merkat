@@ -3,9 +3,10 @@ use std::fs;
 
 use super::words::{self, LongKeys, words_of};
 use super::*;
-use crate::testing::{Random, Table, TempDir, database_of, random_sequence, reverse_complement};
+use crate::testing::{
+    Random, Table, TempDir, counted, database_of, histogram_of, random_sequence, reverse_complement, table,
+};
 use crate::histogram::Tally;
-use crate::Histogram;
 
 fn canonical(kmer: &[u8], strand: StrandMode) -> Vec<u8> {
     let reverse = reverse_complement(kmer);
@@ -17,13 +18,7 @@ fn canonical(kmer: &[u8], strand: StrandMode) -> Vec<u8> {
 
 /// The counts of the k-mers of `reads`.
 fn model(reads: &[Vec<u8>], k: usize, strand: StrandMode) -> Table {
-    let mut model = Table::new();
-    for read in reads {
-        for kmer in read.windows(k) {
-            *model.entry(canonical(kmer, strand)).or_default() += 1;
-        }
-    }
-    model
+    table(&counted(reads, k, strand))
 }
 
 /// Reads of a genome, with some repeated more than others.
@@ -80,12 +75,6 @@ fn contents_of(path: &Path, temp: &TempDir) -> Table {
     let database = temp.join("contents.merkat");
     convert(path, Format::Merkat, &database, |convert| convert);
     contents(&database)
-}
-
-fn histogram(model: &Table) -> Histogram {
-    let mut rows = BTreeMap::new();
-    model.values().for_each(|&count| *rows.entry(count).or_default() += 1);
-    Histogram::from_rows(rows)
 }
 
 #[test]
@@ -205,7 +194,7 @@ fn conversions_keep_every_kmer() {
         let with = |convert: Convert| convert.threads(threads).memory(memory).directory(std::env::temp_dir());
         let (kff, kmc, back) = (temp.join("c.kff"), temp.join("c"), temp.join("back.merkat"));
         let summary = convert(&source, Format::Kff, &kff, with);
-        assert_eq!((summary.entries, summary.histogram), (expected.len() as u64, histogram(&expected)));
+        assert_eq!((summary.entries, summary.histogram), (expected.len() as u64, histogram_of(&expected)));
         let opened = Convert::open(&kff).unwrap();
         assert_eq!((opened.format(), opened.k(), opened.strand()), (Format::Kff, k, strand));
         // KFF to KMC to merkat, or for longer k-mers KFF to merkat.
@@ -216,16 +205,23 @@ fn conversions_keep_every_kmer() {
             kff
         };
         let summary = convert(&last, Format::Merkat, &back, with);
-        assert_eq!(summary.histogram, histogram(&expected), "k={k}");
+        assert_eq!(summary.histogram, histogram_of(&expected), "k={k}");
         assert_eq!(contents(&back), expected, "k={k}");
         // And through a FastK table, which holds canonical k-mers.
         if strand == StrandMode::Canonical && k >= fastk::MIN_K {
             let table = temp.join("c.ktab");
             let summary = convert(&source, Format::Fastk, &table, with);
-            assert_eq!(summary.histogram, histogram(&expected), "k={k}");
+            assert_eq!(summary.histogram, histogram_of(&expected), "k={k}");
             assert_eq!(contents_of(&table, &temp), expected, "k={k} FastK");
         }
     }
+}
+
+/// What is at `path` is refused as damaged.
+fn refused(path: &Path, what: &str) {
+    let opened = Convert::open(path).and_then(|convert| convert.write_merkat(io::sink()));
+    let error = opened.expect_err(what);
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
 }
 
 /// Bases of a k-mer, as KMC and KFF pack them: two bits each, in whole bytes,
@@ -342,14 +338,7 @@ fn damaged_kmc_databases_are_refused() {
     let model = model(&[random_sequence(500, 4)], 21, StrandMode::Canonical);
     let kmers: Vec<(Vec<u8>, u64)> = model.into_iter().collect();
     let (prefixes, suffixes) = kmc_paths(&path);
-    let error = |what: &str| {
-        let opened = Convert::open(&path).and_then(|convert| {
-            convert.write_merkat(io::sink())?;
-            Ok(())
-        });
-        let error = opened.expect_err(what);
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
-    };
+    let error = |what: &str| refused(&path, what);
     kmc_files(&path, 21, true, 5, 4, &kmers, None);
     let suffix = fs::read(&suffixes).unwrap();
     fs::write(&suffixes, &suffix[..suffix.len() - 5]).unwrap();
@@ -596,10 +585,7 @@ fn damaged_kff_files_are_refused() {
     let sequence = random_sequence(40, 1);
     let refused = |file: Kff, what: &str| {
         file.write(&path);
-        let error = Convert::open(&path)
-            .and_then(|convert| convert.write_merkat(io::sink()).map(drop))
-            .expect_err(what);
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
+        refused(&path, what);
     };
     let mut file = Kff::new([0, 1, 2, 3], true, true);
     file.values(&[("k", 21), ("max", 1)]);
@@ -822,14 +808,7 @@ fn damaged_fastk_tables_are_refused() {
     let kmers = model(&[random_sequence(500, 4)], 21, StrandMode::Canonical);
     let kmers: Vec<(Vec<u8>, u64)> = kmers.into_iter().collect();
     let (stub, part) = fastk_paths(&path, 1);
-    let error = |what: &str| {
-        let opened = Convert::open(&stub).and_then(|convert| {
-            convert.write_merkat(io::sink())?;
-            Ok(())
-        });
-        let error = opened.expect_err(what);
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{what}: {error}");
-    };
+    let error = |what: &str| refused(&stub, what);
     fastk_files(&path, 21, 1, &[&kmers], 1);
     let records = fs::read(&part).unwrap();
     fs::write(&part, &records[..records.len() - 1]).unwrap();
@@ -939,6 +918,12 @@ fn hetmer_table(k: usize, seed: u64) -> Table {
     let (mirror, lone) = (mirror(random_sequence(k / 2, seed ^ 7)), mirror(random_sequence(k / 2, !seed)));
     let mut near = mirror.clone();
     near[0] = if near[0] == b'G' { b'T' } else { b'G' };
+    // Many that are alike in their second halves, which are compared in order.
+    for at in 0..k / 2 {
+        let mut other = lone.clone();
+        other[at] = if other[at] == b'C' { b'A' } else { b'C' };
+        sequences.push((other, 21));
+    }
     sequences.extend([(mirror, 15), (near, 17), (lone, 19)]);
     let mut table = Table::new();
     for (sequence, count) in sequences {

@@ -1804,26 +1804,7 @@ mod portable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sequence(length: usize, invalid: u64, mut state: u64) -> Vec<u8> {
-        let mut bases = Vec::with_capacity(length);
-        while bases.len() < length {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let value = state >> 33;
-            if invalid != 0 && value.is_multiple_of(invalid) {
-                bases.push(b'N');
-            } else if value.is_multiple_of(301) {
-                // A long run of one base.
-                bases.extend(std::iter::repeat_n(b'A', (value % 400) as usize));
-            } else {
-                bases.push(b"ACGTacgt"[(value % 8) as usize]);
-            }
-        }
-        bases.truncate(length);
-        bases
-    }
+    use crate::testing::{codes, sequence};
 
     /// Records as (bin, bases), and the k-mers they hold.
     fn cut(cutter: &Cutter, sequence: &[u8]) -> Vec<(usize, Vec<u8>)> {
@@ -1854,14 +1835,22 @@ mod tests {
         codes.iter().rev().map(|&code| code ^ 3).collect()
     }
 
-    /// The bin a k-mer belongs to, found the slow way.
-    fn bin_of(kmer: &[u8], m: usize) -> usize {
-        let value = |mmer: &[u8]| {
-            let bits = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u32::from(code));
-            mix(bits(mmer).min(bits(&reverse_complement(mmer))) ^ SEED)
+    fn number(codes: &[u8]) -> u64 {
+        codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code))
+    }
+
+    /// The hash of the minimizer of a k-mer, found the slow way.
+    fn least(kmer: &[u8], m: usize) -> u32 {
+        let hash = |mmer: &[u8]| {
+            let reverse = number(&reverse_complement(mmer));
+            mix(number(mmer).min(reverse) as u32 ^ SEED) >> 1
         };
-        let least = kmer.windows(m).map(value).min().unwrap();
-        (least >> 1) as usize & (BINS - 1)
+        kmer.windows(m).map(hash).min().unwrap()
+    }
+
+    /// The bin a k-mer belongs to.
+    fn bin_of(kmer: &[u8], m: usize) -> usize {
+        least(kmer, m) as usize & (BINS - 1)
     }
 
     #[test]
@@ -1869,10 +1858,7 @@ mod tests {
         for k in 1..=32 {
             let m = minimizer(k);
             for seed in 0..60 {
-                let codes: Vec<u8> = sequence(k, 0, 1000 * k as u64 + seed)
-                    .iter()
-                    .map(|&base| crate::DNA_BASES[usize::from(base)])
-                    .collect();
+                let codes = codes(&sequence(k, 0, 1000 * k as u64 + seed));
                 let kmer = codes
                     .iter()
                     .fold(0, |kmer, &code| kmer << 2 | u64::from(code));
@@ -1912,10 +1898,7 @@ mod tests {
                 let cutter = Cutter::new(k, canonical);
                 for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
                     let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
-                    let codes: Vec<u8> = sequence
-                        .iter()
-                        .map(|&base| crate::DNA_BASES[usize::from(base)])
-                        .collect();
+                    let codes = codes(&sequence);
                     let canonicalize = |kmer: &[u8]| {
                         let reverse = reverse_complement(kmer);
                         if canonical && reverse.as_slice() < kmer {
@@ -1993,25 +1976,16 @@ mod tests {
             let m = k.min(LOOKUP_MINIMIZER);
             let cutter = LookupCutter::new(k);
             let minimizers = Minimizers::of_lookups(k);
-            let number = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code));
             for (length, invalid) in [(k - 1, 0), (k, 0), (90, 0), (151, 41), (2000, 0), (3000, 97)] {
                 let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
-                let codes: Vec<u8> = sequence
-                    .iter()
-                    .map(|&base| crate::DNA_BASES[usize::from(base)])
-                    .collect();
+                let codes = codes(&sequence);
                 // Every k-mer, its reverse complement and the hash of its
                 // minimizer, found the slow way.
                 let expected: Vec<_> = codes
                     .windows(k)
                     .filter(|kmer| !kmer.contains(&u8::MAX))
                     .map(|kmer| {
-                        let hash = |mmer: &[u8]| {
-                            let reverse = number(&reverse_complement(mmer));
-                            mix((number(mmer).min(reverse)) as u32 ^ SEED) >> 1
-                        };
-                        let least = kmer.windows(m).map(hash).min().unwrap();
-                        (number(kmer), number(&reverse_complement(kmer)), least)
+                        (number(kmer), number(&reverse_complement(kmer)), least(kmer, m))
                     })
                     .collect();
                 let kmers = |lookups: Lookups<'_>| {
@@ -2059,7 +2033,6 @@ mod tests {
 
     #[test]
     fn lookups_of_long_kmers_are_their_words() {
-        let number = |codes: &[u8]| codes.iter().fold(0, |bits, &code| bits << 2 | u64::from(code));
         let words = |codes: &[u8]| -> Vec<u64> {
             let first = codes.len() - 32 * (codes.len().div_ceil(32) - 1);
             let (head, rest) = codes.split_at(first);
@@ -2069,19 +2042,12 @@ mod tests {
             let cutter = LookupCutter::new(k);
             for (length, invalid) in [(k, 0), (k + 37, 0), (2048, 0), (5000, 0), (6000, 1500)] {
                 let sequence = sequence(length, invalid, (k * 1000 + length) as u64);
-                let codes: Vec<u8> = sequence
-                    .iter()
-                    .map(|&base| crate::DNA_BASES[usize::from(base)])
-                    .collect();
+                let codes = codes(&sequence);
                 let expected: Vec<_> = codes
                     .windows(k)
                     .filter(|kmer| !kmer.contains(&u8::MAX))
                     .map(|kmer| {
-                        let hash = |mmer: &[u8]| {
-                            let reverse = number(&reverse_complement(mmer));
-                            mix((number(mmer).min(reverse)) as u32 ^ SEED) >> 1
-                        };
-                        let least = kmer.windows(LOOKUP_MINIMIZER).map(hash).min().unwrap();
+                        let least = least(kmer, LOOKUP_MINIMIZER);
                         (words(kmer), words(&reverse_complement(kmer)), least)
                     })
                     .collect();
@@ -2124,10 +2090,7 @@ mod tests {
     fn both_strands_make_the_same_records() {
         let cutter = Cutter::new(31, true);
         let bases = sequence(400, 0, 99);
-        let codes: Vec<u8> = bases
-            .iter()
-            .map(|&base| crate::DNA_BASES[usize::from(base)])
-            .collect();
+        let codes = codes(&bases);
         let backwards: Vec<u8> = reverse_complement(&codes)
             .into_iter()
             .map(|code| b"ACGT"[usize::from(code)])

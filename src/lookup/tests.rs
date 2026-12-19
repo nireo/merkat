@@ -1,8 +1,7 @@
-use std::collections::HashMap;
 use std::io::Write;
 
 use super::*;
-use crate::testing::{binned, counted, opened, random, random_sequence, reverse_complement, written};
+use crate::testing::{Fails, binned, counted, database_of, opened, random, random_sequence, reverse_complement, written};
 use crate::{CountFilter, Counter, DiskCounter, Dump, ParallelCounter};
 
 /// Sequence of which some is repeated, on either strand.
@@ -100,23 +99,16 @@ fn every_kmer_is_found_and_no_other() {
             assert_eq!((database.k(), database.len()), (k, counter.len() as u64));
             assert_eq!(database.header().strand, strand);
             check(&database, &queries);
-            check(&database.with_threads(3), &queries);
+            let kmers = queries.iter().map(|(kmer, _)| kmer.as_slice());
+            let counts = queries.iter().map(|(_, count)| *count);
+            assert!(database.with_threads(3).get_many(kmers).unwrap().into_iter().eq(counts));
             if k <= DiskCounter::MAX_K {
-                let filter = CountFilter::default();
-                let bytes = counted_in_bins(k, strand, 1 << 30, filter);
+                // Counted at once, or in several passes.
+                let memory = if strand.is_canonical() { 4096 } else { 1 << 30 };
+                let bytes = counted_in_bins(k, strand, memory, CountFilter::default());
                 check(&opened(&bytes).unwrap(), &queries);
             }
         }
-    }
-}
-
-#[test]
-fn bins_counted_in_several_passes_are_found() {
-    for k in [15, 33, 129, 256] {
-        let counter = count(k, StrandMode::Canonical);
-        let queries = queries(&counter);
-        let bytes = counted_in_bins(k, StrandMode::Canonical, 4096, CountFilter::default());
-        check(&opened(&bytes).unwrap(), &queries);
     }
 }
 
@@ -137,42 +129,6 @@ fn many_kmers_are_found_on_several_threads() {
         assert_eq!(along.len(), 200_000 - k + 1);
         let expected = sequence.windows(k).map(|kmer| counter.get(kmer));
         assert!(expected.eq(along));
-    }
-}
-
-#[test]
-fn counts_along_a_sequence_are_those_of_its_kmers() {
-    let mut mixed = random_sequence(900, 9);
-    mixed.extend_from_slice(&sequences()[0][300..1_500]);
-    for at in [0, 5, 40, 41, 300, 301, 302, 640, 1_100, 2_099] {
-        mixed[at] = b'N';
-    }
-    mixed[700..800].make_ascii_lowercase();
-    let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
-    for (k, strand) in [(1, forward), (21, canonical), (33, forward), (130, canonical)] {
-        let counter = count(k, strand);
-        let bytes = written(|out| counter.write_binary(out));
-        let mut databases = vec![opened(&bytes).unwrap()];
-        if k <= DiskCounter::MAX_K {
-            let filter = CountFilter::default();
-            let bytes = counted_in_bins(k, strand, 1 << 30, filter);
-            databases.push(opened(&bytes).unwrap());
-        }
-        for database in databases {
-            let sequences = [
-                &mixed[..],
-                &mixed[1..41],
-                &mixed[1..40],
-                &mixed[6..30],
-                &[],
-                b"NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN",
-            ];
-            for sequence in sequences {
-                let expected: Vec<_> =
-                    sequence.windows(k).map(|kmer| counter.get(kmer)).collect();
-                assert_eq!(database.counts_along(sequence).unwrap(), expected, "k={k}");
-            }
-        }
     }
 }
 
@@ -198,11 +154,15 @@ fn counts_along_many_sequences_are_those_along_each() {
         sequences.push(sequence);
         at += 997;
     }
+    for bad in [0, 5, 40, 41, 300, 301, 302, 640] {
+        sequences[7][bad] = b'N';
+    }
+    sequences.push(vec![b'N'; 42]);
     let (canonical, forward) = (StrandMode::Canonical, StrandMode::Forward);
-    for (k, strand) in [(21, forward), (33, canonical), (130, forward), (300, canonical)] {
-        let mut counter = Counter::new(k, strand).unwrap();
-        counter.add_record(&genome).unwrap();
-        counter.add_record(&genome[2_000..6_000]).unwrap();
+    let cases = [(1, forward), (21, canonical), (21, forward), (33, canonical), (130, forward), (300, canonical)];
+    for (k, strand) in cases {
+        let records = [&genome[..], &genome[2_000..6_000]];
+        let counter = counted(records, k, strand);
         let expected: Vec<Vec<u64>> = sequences
             .iter()
             .map(|sequence| sequence.windows(k).map(|kmer| counter.get(kmer)).collect())
@@ -210,13 +170,7 @@ fn counts_along_many_sequences_are_those_along_each() {
         let bytes = written(|out| counter.write_binary(out));
         let mut databases = vec![opened(&bytes).unwrap()];
         if k <= DiskCounter::MAX_K {
-            let disk = DiskCounter::new(k, strand, 2, 1 << 30, &std::env::temp_dir()).unwrap();
-            let mut input = disk.input();
-            input.add_record(&genome).unwrap();
-            input.add_record(&genome[2_000..6_000]).unwrap();
-            input.finish().unwrap();
-            let bytes = written(|out| disk.finish().unwrap().write_binary(out));
-            databases.push(opened(&bytes).unwrap());
+            databases.push(opened(&database_of(records, k, strand, Some(1 << 30))).unwrap());
         }
         for mut database in databases {
             for threads in [1, 8] {
@@ -446,20 +400,6 @@ fn lines_that_are_not_kmers_are_named() {
             assert_eq!(error.to_string(), format!("line {line}: expected a k-mer of length 5"));
         }
     }
-    struct Fails;
-    impl io::Read for Fails {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::other("injected read failure"))
-        }
-    }
-    impl Write for Fails {
-        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("injected write failure"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
     let error = database.write_counts(Fails, Vec::new(), 0).unwrap_err();
     assert!(error.to_string().contains("read failure"));
     let error = database.write_counts(lines.as_bytes(), Fails, 0).unwrap_err();
@@ -489,21 +429,4 @@ fn sorted_dumps_of_any_k_stay_within_memory() {
             assert!(kept == filtered, "k={k} memory={memory}");
         }
     }
-}
-
-#[test]
-fn a_database_is_shared_by_threads() {
-    let counter = count(31, StrandMode::Canonical);
-    let bytes = written(|out| counter.write_binary(out));
-    let database = opened(&bytes).unwrap();
-    let expected: HashMap<_, _> = counter.counts().collect();
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                for (kmer, &count) in &expected {
-                    assert_eq!(database.get(kmer).unwrap(), count);
-                }
-            });
-        }
-    });
 }

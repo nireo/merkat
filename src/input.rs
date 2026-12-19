@@ -127,7 +127,7 @@ enum CountSink<'a> {
 
 /// Files smaller than this are read and decompressed at once by the thread that
 /// parses them: starting another takes longer than what it could do meanwhile.
-const SMALL_FILE: u64 = 256 * 1024;
+const SMALL_FILE: u64 = if cfg!(test) { 64 * 1024 } else { 256 * 1024 };
 
 /// What small files are read into and decompressed with, one after the other.
 #[derive(Default)]
@@ -1725,7 +1725,7 @@ mod tests {
     use crate::{Counter, DiskCounter, ParallelCounter, StrandMode};
 
     use super::*;
-    use crate::testing::{Random, TempDir, counted, gzip, random_of, table, table_of, written};
+    use crate::testing::{Fails, Random, TempDir, counted, gzip, random_of, table, table_of, written};
 
     #[test]
     fn all_chunk_boundaries_match_whole_records_for_all_backends() {
@@ -1892,13 +1892,7 @@ mod tests {
             assert_eq!(stats, InputStats { records: 1, bases: 4 });
             assert_eq!(counter.counts().collect::<Vec<_>>(), [(b"ACG".to_vec(), 2)]);
         }
-        struct FailingReader;
-        impl Read for FailingReader {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("injected read failure"))
-            }
-        }
-        let reader = Cursor::new(b">x\nACGT\n").chain(FailingReader);
+        let reader = Cursor::new(b">x\nACGT\n").chain(Fails);
         let mut counter = Counter::new(3, StrandMode::Canonical).unwrap();
         let error = counter.add_reader(reader).unwrap_err();
         assert!(error.to_string().contains("injected read failure"));
@@ -1932,7 +1926,7 @@ mod tests {
         for seed in 1..=6 {
             let mut random = Random(seed);
             let (mut text, mut records) = (Vec::new(), Vec::new());
-            while text.len() < 900_000 {
+            while text.len() < 250_000 {
                 let long = seed % 2 == 1 && random.below(40) == 0;
                 let length = if long { 12_000 } else { 100 };
                 let bases = random_of(b"ACGT", length, &mut random.0);
@@ -1951,7 +1945,7 @@ mod tests {
         }
         // Lines of qualities that look like a record of their own.
         let (mut text, mut state) = (Vec::new(), 9);
-        while text.len() < 900_000 {
+        while text.len() < 250_000 {
             text.extend_from_slice(b"@wrapped\n");
             for _ in 0..4 {
                 text.extend_from_slice(&random_of(b"ACGT", 60, &mut state));

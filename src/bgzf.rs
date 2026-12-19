@@ -384,7 +384,7 @@ fn work<R: Read + Send + 'static>(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::testing::{Random, gzip, random_of};
+    use crate::testing::{Fails, Random, gzip, random_of};
 
     /// A BGZF member of these bytes.
     pub(crate) fn member(bytes: &[u8], level: u32) -> Vec<u8> {
@@ -521,13 +521,7 @@ pub(crate) mod tests {
         let error = decoded(io::Cursor::new(damaged), 2).unwrap_err();
         assert_eq!(error.to_string(), crate::gzip::BAD_CHECKSUM);
         // An error of the reader comes after what was read before it.
-        struct Failing;
-        impl Read for Failing {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("injected"))
-            }
-        }
-        let mut decoder = BgzfDecoder::new(io::Cursor::new(file).chain(Failing), 2).unwrap();
+        let mut decoder = BgzfDecoder::new(io::Cursor::new(file).chain(Fails), 2).unwrap();
         let mut length = 0;
         let error = loop {
             match decoder.next_part() {
@@ -539,7 +533,7 @@ pub(crate) mod tests {
                 Err(error) => break error,
             }
         };
-        assert_eq!(error.to_string(), "injected");
+        assert_eq!(error.to_string(), "injected read failure");
         assert!(length > data.len() / 2);
     }
 }

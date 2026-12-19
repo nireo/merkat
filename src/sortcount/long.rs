@@ -405,24 +405,19 @@ mod tests {
     use crate::sortcount::{Merger, RECORD_SLACK};
     use crate::superkmer::{Cutter, Scratch, record_bytes, record_room};
     use crate::table_wide::mix_lo;
-    use crate::CountFilter;
+    use crate::testing::{Random, codes, counted, random_sequence};
+    use crate::{CountFilter, StrandMode};
 
     fn reads(k: usize, seed: u64) -> Vec<Vec<u8>> {
-        let mut state = seed;
-        let mut next = || {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            state >> 33
-        };
-        let genome: Vec<u8> = (0..3000).map(|_| b"ACGT"[(next() % 4) as usize]).collect();
+        let mut random = Random(seed);
+        let genome = random_sequence(3000, seed);
         let mut reads = Vec::new();
         for index in 0..400 {
-            let length = k + (next() % 200) as usize;
-            let start = (next() as usize) % (genome.len() - length);
+            let length = k + random.below(200);
+            let start = random.below(genome.len() - length);
             let mut read = genome[start..start + length].to_vec();
             if index % 7 == 0 {
-                read[(next() as usize) % length] = b'N';
+                read[random.below(length)] = b'N';
             }
             if index % 5 == 0 {
                 // A low-complexity read, of which every k-mer is the same.
@@ -453,29 +448,9 @@ mod tests {
         block
     }
 
-    fn codes(kmer: &[u8]) -> Vec<u8> {
-        kmer.iter()
-            .map(|&base| crate::DNA_BASES[usize::from(base)])
-            .collect()
-    }
-
-    fn naive(k: usize, canonical: bool, reads: &[Vec<u8>]) -> BTreeMap<Vec<u8>, u64> {
-        let mut counts = BTreeMap::new();
-        for read in reads {
-            for kmer in read.windows(k).map(codes) {
-                if kmer.contains(&u8::MAX) {
-                    continue;
-                }
-                let reverse: Vec<u8> = kmer.iter().rev().map(|code| code ^ 3).collect();
-                let kmer = if canonical && reverse < kmer {
-                    reverse
-                } else {
-                    kmer
-                };
-                *counts.entry(kmer).or_insert(0) += 1;
-            }
-        }
-        counts
+    fn counts(k: usize, canonical: bool, reads: &[Vec<u8>]) -> BTreeMap<Vec<u8>, u64> {
+        let counts = counted(reads, k, StrandMode::of(canonical));
+        counts.counts().map(|(kmer, count)| (codes(&kmer), count)).collect()
     }
 
     fn words<const N: usize>(codes: &[u8]) -> [u64; N] {
@@ -523,7 +498,7 @@ mod tests {
         for canonical in [false, true] {
             let reads = reads(k, k as u64);
             let block = block(k, canonical, &reads);
-            let expected = naive(k, canonical, &reads);
+            let expected = counts(k, canonical, &reads);
             // Updates directly, with little room and with plenty, and through
             // the merger; in one pass and in three.
             for (room, merge, passes) in [
@@ -629,7 +604,7 @@ mod tests {
             .collect();
         let reads = vec![read; 3000];
         let block = block(k, true, &reads);
-        let expected = naive(k, true, &reads);
+        let expected = counts(k, true, &reads);
         let mut updates = Updates::<Shape<2, 2>, 4>::new(k, true);
         updates.reserve(100).unwrap();
         let mut merger = Merger::new(1 << 20);

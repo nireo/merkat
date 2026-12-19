@@ -925,7 +925,7 @@ mod tests {
     };
 
     /// Representative k values covering every backend width and boundary.
-    const TEST_KS: &[usize] = &[1, 4, 32, 33, 41, 64, 65, 129];
+    const TEST_KS: &[usize] = &[1, 4, 32, 33, 40, 41, 48, 64, 65, 96, 128, 129, 200, 256];
 
     fn assert_counts(counter: &Counter, expected: &[(&str, u64)]) {
         let expected = expected.iter().map(|&(key, count)| (key.into(), count));
@@ -944,26 +944,6 @@ mod tests {
                     .collect();
                 assert_eq!(&decode_packed32(key, k)[..k], expected, "k={k}");
             }
-        }
-    }
-
-    #[test]
-    fn full_width_keys_preserve_high_bits_and_leading_as() {
-        for k in [32, 40, 48, 64, 96, 128] {
-            let mut counter = Counter::new(k, StrandMode::Forward).unwrap();
-            counter.add_record(&vec![b'T'; k + 1]).unwrap();
-            counter.add_record(&vec![b'A'; k]).unwrap();
-            let leading_as = format!("{}C", "A".repeat(k - 1));
-            counter.add_record(leading_as.as_bytes()).unwrap();
-            assert_counts(
-                &counter,
-                &[(&"T".repeat(k), 2), (&"A".repeat(k), 1), (&leading_as, 1)],
-            );
-
-            let mut canonical = Counter::new(k, StrandMode::Canonical).unwrap();
-            canonical.add_record(&vec![b'T'; k + 1]).unwrap();
-            canonical.add_record(&vec![b'A'; k]).unwrap();
-            assert_counts(&canonical, &[(&"A".repeat(k), 3)]);
         }
     }
 
@@ -1070,7 +1050,7 @@ mod tests {
             .collect();
 
         // Exercise every backend, full-width keys, palindromes, and long valid runs.
-        records.push(b"ACGT".to_vec());
+        records.extend([b"ACGT".to_vec(), vec![b'T'; 130], [&[b'A'; 130][..], b"C"].concat()]);
         for len in [31, 32, 33, 64, 65, 96, 97, 128, 129, 1024] {
             let valid = random_of(b"ACGTacgt", len, &mut state);
             let mut ambiguous = valid.clone();

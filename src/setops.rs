@@ -38,7 +38,7 @@ use crate::superkmer::BINS;
 use crate::{CountFilter, Database, refused, invalid};
 
 /// Records of all inputs together that a range of values is made to have.
-const SLICE_RECORDS: u64 = 1 << 16;
+const SLICE_RECORDS: u64 = if cfg!(test) { 1 << 10 } else { 1 << 16 };
 /// Records that each span of an input should have in a range at least, where
 /// an input has many.
 const SPAN_RECORDS: u64 = 64;

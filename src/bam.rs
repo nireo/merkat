@@ -387,7 +387,7 @@ mod tests {
     use crate::bgzf::tests::bgzip;
     use crate::reads::{Action, Filter, Limit};
     use crate::testing::{
-        Random, TempDir, counted, database_of, gzip, opened, reverse_complement, table, table_of,
+        Random, Table, TempDir, counted, database_of, gzip, opened, reverse_complement, table, table_of,
         written,
     };
     use crate::{Counter, DiskCounter, ParallelCounter, StrandMode};
@@ -600,32 +600,31 @@ mod tests {
             }),
         ];
         let all = || kept().map(|read| &read.bases);
-        for strand in [StrandMode::Canonical, StrandMode::Forward] {
-            let k = 15;
-            let expected = table(&counted(all(), k, strand));
-            for path in &paths {
-                let mut serial = Counter::new(k, strand).unwrap();
-                let stats = serial.add_file(path).unwrap();
-                assert_eq!(stats.records, kept().count() as u64);
-                assert_eq!(
-                    stats.bases,
-                    all().map(|bases| bases.len() as u64).sum::<u64>()
-                );
-                assert!(table(&serial) == expected, "{path:?}");
-                let mut streamed = Counter::new(k, strand).unwrap();
-                let stream = Cursor::new(std::fs::read(path).unwrap());
-                assert_eq!(streamed.add_reader(stream).unwrap(), stats);
-                assert!(table(&streamed) == expected, "{path:?}");
-            }
-            let six = table(&counted((0..6).flat_map(|_| all()), k, strand));
-            let parallel = ParallelCounter::new(k, strand, 4).unwrap();
-            parallel.add_files(&paths, 2).unwrap();
-            assert!(table(&parallel.finish().unwrap()) == six);
-            let disk = DiskCounter::new(k, strand, 4, 64 << 20, &directory.join("")).unwrap();
-            disk.add_files(&paths, 3).unwrap();
-            let tsv = written(|out| disk.finish().unwrap().write_tsv(out));
-            assert!(table_of(&tsv) == six);
+        // (Not canonical, which would hide reads that are not turned around.)
+        let (k, strand) = (15, StrandMode::Forward);
+        let expected = table(&counted(all(), k, strand));
+        for path in &paths {
+            let mut serial = Counter::new(k, strand).unwrap();
+            let stats = serial.add_file(path).unwrap();
+            assert_eq!(stats.records, kept().count() as u64);
+            assert_eq!(
+                stats.bases,
+                all().map(|bases| bases.len() as u64).sum::<u64>()
+            );
+            assert!(table(&serial) == expected, "{path:?}");
+            let mut streamed = Counter::new(k, strand).unwrap();
+            let stream = Cursor::new(std::fs::read(path).unwrap());
+            assert_eq!(streamed.add_reader(stream).unwrap(), stats);
+            assert!(table(&streamed) == expected, "{path:?}");
         }
+        let six: Table = expected.iter().map(|(kmer, count)| (kmer.clone(), 6 * count)).collect();
+        let parallel = ParallelCounter::new(k, strand, 4).unwrap();
+        parallel.add_files(&paths, 2).unwrap();
+        assert!(table(&parallel.finish().unwrap()) == six);
+        let disk = DiskCounter::new(k, strand, 4, 64 << 20, &directory.join("")).unwrap();
+        disk.add_files(&paths, 3).unwrap();
+        let tsv = written(|out| disk.finish().unwrap().write_tsv(out));
+        assert!(table_of(&tsv) == six);
         // Filtered, they are written as FASTQ.
         let database = opened(&database_of(["ACGTACGT"], 5, StrandMode::Canonical, None)).unwrap();
         let keep = Action::Keep {

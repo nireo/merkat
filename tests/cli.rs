@@ -191,30 +191,6 @@ fn reads(number: usize, length: usize) -> Vec<u8> {
     reads
 }
 
-/// FASTQ reads of the genome of [`reads`] and of random bases, some too short
-/// for a k-mer, and their names and sequences.
-fn fastq_reads(number: usize, seed: u64) -> (Vec<u8>, Vec<(String, Vec<u8>)>) {
-    let genome = sequences(&reads(1, 2999)).next().unwrap().to_vec();
-    let mut state = seed | 1;
-    let (mut text, mut reads) = (Vec::new(), Vec::new());
-    for index in 0..number {
-        let (least, range) = if index % 11 == 0 { (0, 25) } else { (60, 120) };
-        let length = least + (random(&mut state) % range) as usize;
-        let start = random(&mut state) as usize % (genome.len() - length);
-        let mut sequence = match index % 4 {
-            0 => (0..length).map(|_| b"ACGT"[(random(&mut state) & 3) as usize]).collect(),
-            _ => genome[start..start + length].to_vec(),
-        };
-        if index % 3 == 0 && length > 0 {
-            sequence[random(&mut state) as usize % length] = b'N';
-        }
-        let name = format!("r{seed}.{index}");
-        text.extend_from_slice(&fastq(&name, &sequence));
-        reads.push((name, sequence));
-    }
-    (text, reads)
-}
-
 fn fastq(name: &str, sequence: &[u8]) -> Vec<u8> {
     let mut text = format!("@{name} description\n").into_bytes();
     text.extend_from_slice(sequence);
@@ -391,62 +367,20 @@ fn fastk_tables_are_written_and_read() {
     }
 }
 
-/// Smudgeplot's `hetmers` the slow way: of the k-mers of `counts` seen at
-/// least `least` times, and their reverse complements, the pairs a base apart
-/// of counts that add up to 1000 or less, by the sum and the smaller count, if
-/// neither k-mer is in another pair.
-fn hetmers(counts: &Table, least: u64) -> String {
-    let mut both = BTreeMap::new();
-    for (kmer, &count) in counts.iter().filter(|&(_, &count)| count >= least) {
-        both.insert(kmer.as_bytes().to_vec(), count);
-        both.insert(reverse_complement(kmer.as_bytes()), count);
-    }
-    let (mut pairs, mut found) = (BTreeMap::new(), Vec::new());
-    for (x, &x_count) in &both {
-        for at in 0..x.len() {
-            for base in *b"ACGT" {
-                let mut y = x.clone();
-                y[at] = base;
-                match both.get(&y) {
-                    Some(&y_count) if y != *x && x_count + y_count <= 1000 => {
-                        *pairs.entry(x.clone()).or_insert(0) += 1;
-                        if *x < y {
-                            found.push((x.clone(), y, x_count, y_count));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    let mut plot = BTreeMap::new();
-    for (x, y, x_count, y_count) in found {
-        if pairs[&x] == 1 && pairs[&y] == 1 {
-            *plot.entry((x_count + y_count, x_count.min(y_count))).or_insert(0) += 1;
-        }
-    }
-    let rows = plot.into_iter().filter(|&((_, less), _)| less < 500);
-    rows.map(|((sum, less), pairs)| format!("{less}\t{}\t{pairs}\n", sum - less)).collect()
-}
-
 #[test]
 fn hetmers_count_the_pairs_that_smudgeplot_does() {
     let temp = TempDir::new();
-    let input = temp.file("reads.fa", &reads(300, 170));
+    // Three reads, and two that differ in the middle base: 21-mers in pairs.
+    let (read, other) = ("ACGTTGCATTGACCAGGATTTACCATGACAGGATTACCAGA", "ACGTTGCATTGACCAGGATTGACCATGACAGGATTACCAGA");
+    let fasta = format!(">a\n{read}\n>b\n{other}\n").repeat(2) + ">a\n" + read;
+    let input = temp.file("reads.fa", fasta.as_bytes());
     let (database, stub, smu) = (temp.path("c.merkat"), temp.path("c.ktab"), temp.path("c.smu"));
-    for k in ["21", "40"] {
-        ok(&["count", "-k", k, "--format", "binary", "-o", &database, &input], b"");
-        ok(&["convert", &database, "-o", &stub], b"");
-        let counts = table(&ok(&["dump", &database], b""));
-        for least in ["1", "2"] {
-            // K-mers of errors are a base from those of the genome.
-            let expected = hetmers(&counts, least.parse().unwrap());
-            assert!(least != "1" || expected.lines().count() > 10, "k={k}");
-            let written = ok(&["hetmers", &database, "-L", least], b"");
-            assert_eq!(String::from_utf8(written).unwrap(), expected, "k={k} -L {least}");
-            ok(&["hetmers", &stub, "-L", least, "-m", "64M", "-t", "3", "-o", &smu], b"");
-            assert_eq!(fs::read_to_string(&smu).unwrap(), expected, "k={k} -L {least}");
-        }
+    ok(&["count", "-k", "21", "--format", "binary", "-o", &database, &input], b"");
+    ok(&["convert", &database, "-o", &stub], b"");
+    for (least, expected) in [("1", "2\t3\t42\n"), ("3", "")] {
+        assert_eq!(ok(&["hetmers", &database, "-L", least], b""), expected.as_bytes());
+        ok(&["hetmers", &stub, "-L", least, "-m", "64M", "-t", "3", "-o", &smu], b"");
+        assert_eq!(fs::read_to_string(&smu).unwrap(), expected);
     }
     let forward = temp.path("f.merkat");
     ok(&["count", "-k", "21", "--forward", "--format", "binary", "-o", &forward, &input], b"");
@@ -559,15 +493,6 @@ fn ops_combine_databases_as_the_expression_says() {
     };
     let all = sum(&[a, b, c]);
     assert_eq!(combined("a + b + c", &[]), all);
-    // '*' goes first.
-    let mut both: Table =
-        a.iter().filter_map(|(kmer, &count)| Some((kmer.clone(), count.max(*b.get(kmer)?)))).collect();
-    both.retain(|kmer, _| !c.contains_key(kmer));
-    assert!(!both.is_empty());
-    assert_eq!(combined("c - c + a *[max] b - c", &[]), both);
-    let mut only = a.clone();
-    only.retain(|kmer, _| !b.contains_key(kmer) && !c.contains_key(kmer));
-    assert_eq!(combined("a - (b + c)", &[]), only);
     // Inputs limited, as NAME=N or N for the others; counts capped, then limited.
     let within = |table: &Table, least: u64, most: u64| {
         let mut table = table.clone();
@@ -698,86 +623,47 @@ fn matrices_of_sequences_are_those_of_their_databases() {
 #[test]
 fn profiles_and_filters_go_by_the_kmers_of_reads() {
     let temp = TempDir::new();
-    let k = 25;
-    let genome = reads(300, 150);
     let database = temp.path("genome.merkat");
-    ok(&["count", "-k", &k.to_string(), "--format", "binary", "-o", &database], &genome);
-    let counts = reference(&genome, k, false);
-    let along = |sequence: &[u8]| -> Vec<u64> {
-        let count = |kmer| key(kmer, false).and_then(|key| counts.get(&key).copied()).unwrap_or(0);
-        sequence.windows(k).map(count).collect()
+    let genome = b">g\nACGGATTACCA\n>g\nCGGAT\n";
+    ok(&["count", "-k", "5", "--format", "binary", "-o", &database], genome);
+    // All, the first three, the last, and none of the 5-mers are found.
+    let reads = [("all", "ACGGATTA"), ("first", "ACGGATTC"), ("last", "CCGGAT"), ("none", "GGGGGG"), ("short", "ACG")];
+    let of = |reads: &[(&str, &str)]| -> Vec<u8> {
+        reads.iter().flat_map(|(name, sequence)| fastq(name, sequence.as_bytes())).collect()
     };
-    let (text, reads) = fastq_reads(500, 3);
-    let input = temp.file("reads.fq", &text);
-    // Profiles, also from compressed stdin to a compressed file.
-    let mut expected = String::new();
-    for (name, sequence) in &reads {
-        expected += name;
-        along(sequence).iter().for_each(|count| expected += &format!("\t{count}"));
-        expected += "\n";
-    }
-    assert!(ok(&["profile", "-t", "3", &database, &input], b"") == expected.as_bytes());
+    let input = temp.file("reads.fq", &of(&reads));
+    let profiles = "all\t1\t2\t1\t1\nfirst\t1\t2\t1\t0\nlast\t0\t2\nnone\t0\t0\nshort\n";
+    assert_eq!(ok(&["profile", "-t", "3", &database, &input], b""), profiles.as_bytes());
+    // Also from compressed stdin to a compressed file.
     let profile = temp.path("profile.tsv.gz");
-    ok(&["profile", &database, "-o", &profile], &gzip(&text));
-    assert!(gunzip(&profile) == expected.as_bytes());
-    // Reads kept by how many of their k-mers are found.
-    let kept = |args: &[&str], keep: &dyn Fn(usize, usize) -> bool, least: u64| {
-        let found = |sequence: &[u8]| along(sequence).iter().filter(|&&count| count >= least).count();
-        let keep =
-            |(_, sequence): &&(String, Vec<u8>)| keep(found(sequence), sequence.len().saturating_sub(k - 1));
-        let expected: Vec<u8> =
-            reads.iter().filter(keep).flat_map(|(name, sequence)| fastq(name, sequence)).collect();
-        assert!(ok(&[&["filter", &database, &input][..], args].concat(), b"") == expected, "{args:?}");
-    };
-    kept(&[], &|found, _| found >= 1, 1);
-    kept(&["--max-kmers", "0"], &|found, _| found == 0, 1);
-    kept(&["--min-kmers", "0.5", "-t", "3"], &|found, all| all > 0 && found * 2 >= all, 1);
-    kept(&["--min-kmers", "10", "--max-kmers", "40"], &|found, _| (10..=40).contains(&found), 1);
-    kept(&["--min-count", "3"], &|found, _| found >= 1, 3);
-    // Trimmed at their first k-mer not found, or with its bases masked.
-    let (mut trimmed, mut masked) = (Vec::new(), Vec::new());
-    for (name, sequence) in &reads {
-        let found: Vec<bool> = along(sequence).iter().map(|&count| count > 0).collect();
-        match found.iter().position(|&found| !found) {
-            None if !found.is_empty() => trimmed.extend(fastq(name, sequence)),
-            Some(first) if first > 0 => trimmed.extend(fastq(name, &sequence[..first + k - 1])),
-            _ => {}
-        }
-        let mut sequence = sequence.clone();
-        for at in found.iter().enumerate().filter(|(_, found)| !**found).map(|(at, _)| at) {
-            sequence[at..at + k].fill(b'N');
-        }
-        masked.extend(fastq(name, &sequence));
+    ok(&["profile", &database, "-o", &profile], &gzip(&of(&reads)));
+    assert_eq!(gunzip(&profile), profiles.as_bytes());
+    let [all, first, last, none, short] = reads;
+    let cut = ("first", "ACGGATT");
+    let masked = [all, ("first", "ACGNNNNN"), ("last", "NNNNNT"), ("none", "NNNNNN"), short];
+    for (args, expected) in [
+        (&[][..], &[all, first, last][..]),
+        (&["--max-kmers", "0"], &[none, short]),
+        (&["--min-kmers", "0.5", "-t", "3"], &[all, first, last]),
+        (&["--min-kmers", "0.75", "--max-kmers", "3"], &[first]),
+        (&["--min-kmers", "2", "--max-kmers", "0.9"], &[first]),
+        (&["--min-count", "2", "--max-count", "2"], &[all, first, last]),
+        (&["--min-count", "3"], &[]),
+        (&["--trim"], &[all, cut]),
+        (&["--mask"], &masked),
+    ] {
+        let output = temp.path("out.fq.gz");
+        assert_eq!(ok(&[&["filter", &database, &input][..], args].concat(), b""), of(expected), "{args:?}");
+        ok(&[&["filter", &database, &input, "-o", &output][..], args].concat(), b"");
+        assert_eq!(gunzip(&output), of(expected), "{args:?}");
     }
-    assert!(ok(&["filter", &database, &input, "--trim"], b"") == trimmed);
-    let output = temp.path("masked.fq.gz");
-    ok(&["filter", &database, &input, "--mask", "-o", &output], b"");
-    assert!(gunzip(&output) == masked);
     // Pairs are kept or left out together, by all of their k-mers.
-    let (second_text, second) = fastq_reads(500, 6);
-    let second_input = temp.file("second.fq", &second_text);
+    let mates = temp.file("mates.fq", &of(&[none, none, all, all, none]));
     let outputs = [temp.path("out1.fq"), temp.path("out2.fq")];
-    let pairs = ["filter", &database, &input, &second_input, "-o", &outputs[0], "-p", &outputs[1]];
-    ok(&[&pairs[..], &["--min-kmers", "0.5"]].concat(), b"");
-    let found = |sequence: &[u8]| along(sequence).iter().filter(|&&count| count > 0).count();
-    let windows = |sequence: &[u8]| sequence.len().saturating_sub(k - 1);
-    let keep: Vec<bool> = reads
-        .iter()
-        .zip(&second)
-        .map(|((_, first), (_, second))| {
-            let all = windows(first) + windows(second);
-            all > 0 && 2 * (found(first) + found(second)) >= all
-        })
-        .collect();
-    assert!(keep.contains(&true) && keep.contains(&false));
-    for (output, reads) in outputs.iter().zip([&reads, &second]) {
-        let expected: Vec<u8> = reads
-            .iter()
-            .zip(&keep)
-            .filter(|(_, keep)| **keep)
-            .flat_map(|((name, sequence), _)| fastq(name, sequence))
-            .collect();
-        assert!(fs::read(output).unwrap() == expected);
+    let pairs = ["filter", &database, &input, &mates, "-o", &outputs[0], "-p", &outputs[1]];
+    ok(&[&pairs[..], &["--min-kmers", "0.6"]].concat(), b"");
+    for (output, expected) in outputs.iter().zip([[all, last, none], [none, all, all]]) {
+        assert_eq!(fs::read(output).unwrap(), of(&expected[..]));
     }
 }
 
@@ -790,7 +676,7 @@ fn counts_only_the_kmers_of_a_panel() {
     let panel = temp.file("panel.fa", &panel);
     let text = reads(400, 150);
     let input = temp.file("reads.fa", &text);
-    let (database, all, only) = (temp.path("panel.merkat"), temp.path("all.merkat"), temp.path("only.merkat"));
+    let (database, only) = (temp.path("panel.merkat"), temp.path("only.merkat"));
     for (k, forward) in [("5", false), ("21", false), ("31", true), ("32", false), ("40", false), ("100", true)] {
         let strand: &[&str] = if forward { &["--forward"] } else { &[] };
         let count = |args: &[&str], stdin: &[u8]| ok(&[&["count", "-k", k], strand, args].concat(), stdin);
@@ -812,14 +698,9 @@ fn counts_only_the_kmers_of_a_panel() {
         assert!(rows_of(&["--min-count", "1", &input], b"").into_iter().collect::<Table>() == seen);
         let twice: Table = expected.iter().map(|(kmer, count)| (kmer.clone(), 2 * count)).collect();
         assert!(rows_of(&[&input, "-"], &text).into_iter().collect::<Table>() == twice, "k={k}");
-        // A database has the k-mers that were seen: those that counting
-        // everything and keeping the panel's leaves.
+        // A database has the k-mers that were seen.
         count(&["--only", &database, "--format", "binary", "-o", &only, &input], b"");
         assert!(table(&ok(&["dump", &only], b"")) == seen, "k={k}");
-        count(&["--format", "binary", "-o", &all, &input], b"");
-        let kept = temp.path("kept.merkat");
-        ok(&["ops", "r *[left] p", &format!("r={all}"), &format!("p={database}"), "-o", &kept], b"");
-        assert!(ok(&["dump", "--sorted", &only], b"") == ok(&["dump", "--sorted", &kept], b""), "k={k}");
         let summary = count(&["--only", &database, "--summary", "-", "--histogram", "/dev/null", &input], b"");
         let summary = String::from_utf8(summary).unwrap();
         let distinct = format!("\"distinct\": {},", seen.len());

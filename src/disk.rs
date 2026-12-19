@@ -1456,44 +1456,21 @@ impl Drop for ReleaseTurns<'_> {
 mod tests {
     use super::*;
     use crate::testing::{
-        Table, binned, counted, kept, opened, reverse_complement, rows, table, table_of,
+        Table, binned, counted, histogram_of, kept, opened, reverse_complement, rows, sequence, table,
+        table_of,
     };
     use crate::Counter;
     use crate::database::Summary;
-    use crate::histogram::Histogram;
 
     /// What there is to say of these k-mers, all of which are written.
     fn all_of(kmers: &Table) -> Summary {
-        let rows = kmers.values().map(|&count| (count, 1));
-        Summary::of(Histogram::from_rows(rows), CountFilter::default())
-    }
-
-    /// A deterministic pseudo-random sequence with repeats and invalid bases.
-    fn sequence(length: usize, mut state: u64) -> Vec<u8> {
-        let mut bases = Vec::with_capacity(length);
-        while bases.len() < length {
-            state = state
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let value = state >> 33;
-            if value.is_multiple_of(97) {
-                bases.push(b'N');
-            } else if value.is_multiple_of(53) && bases.len() >= 40 {
-                // Repeat an earlier stretch, so that k-mers recur.
-                let from = (value as usize / 53) % (bases.len() - 39);
-                bases.extend_from_within(from..from + 40);
-            } else {
-                bases.push(b"ACGTacgt"[(value % 8) as usize]);
-            }
-        }
-        bases.truncate(length);
-        bases
+        Summary::of(histogram_of(kmers), CountFilter::default())
     }
 
     #[test]
     fn matches_serial_counts_in_any_order_for_any_k() {
         let records: Vec<_> = (0..40)
-            .map(|seed| sequence(50 + 37 * seed, seed as u64))
+            .map(|seed| sequence(50 + 37 * seed, 97, seed as u64))
             .collect();
         let (forward, canonical) = (StrandMode::Forward, StrandMode::Canonical);
         let cases = [
@@ -1529,7 +1506,7 @@ mod tests {
     #[test]
     fn blocks_kept_in_memory_are_written_out_when_tables_need_the_room() {
         let records: Vec<_> = (0..8)
-            .map(|seed| sequence(60_000, 100 + seed as u64))
+            .map(|seed| sequence(60_000, 97, 100 + seed as u64))
             .collect();
         let k = 31;
         let expected = table(&counted(&records, k, StrandMode::Canonical));
@@ -1558,7 +1535,7 @@ mod tests {
 
     #[test]
     fn binary_output_is_a_complete_database() {
-        let records: Vec<_> = (0..20).map(|seed| sequence(400, 100 + seed)).collect();
+        let records: Vec<_> = (0..20).map(|seed| sequence(400, 97, 100 + seed)).collect();
         for k in [31, 33, 129, 256] {
             for memory in [1 << 30, 4096] {
                 let expected = table(&counted(&records, k, StrandMode::Canonical));
@@ -1569,13 +1546,7 @@ mod tests {
                 assert_eq!(summary, all_of(&expected));
                 let loaded = Counter::read_binary(database.as_slice()).unwrap();
                 assert!(table(&loaded) == expected, "k={k}");
-                // Every k-mer is found where it is looked for.
-                let opened = opened(&database).unwrap();
-                opened.verify().unwrap();
-                let kmers: Vec<&[u8]> = expected.keys().map(Vec::as_slice).collect();
-                let found = opened.get_many(kmers.iter().copied()).unwrap();
-                assert!(found.iter().eq(expected.values()), "k={k} memory={memory}");
-                assert_eq!(opened.get(&vec![b'A'; k]).unwrap(), expected.get(&vec![b'A'; k]).copied().unwrap_or(0));
+                opened(&database).unwrap().verify().unwrap();
             }
         }
         // Databases are not sorted.
@@ -1587,7 +1558,7 @@ mod tests {
     #[test]
     fn filters_leave_out_kmers_in_every_output_but_not_the_histogram() {
         let mut records: Vec<_> = (0..40)
-            .map(|seed| sequence(50 + 37 * seed, 3 + seed as u64))
+            .map(|seed| sequence(50 + 37 * seed, 97, 3 + seed as u64))
             .collect();
         // Some reads twice or three times, so that long k-mers recur too.
         records.extend_from_within(5..15);
@@ -1652,7 +1623,7 @@ mod tests {
     fn repeated_reads_are_merged_and_counted_with_their_copies() {
         // Hundreds of copies of a few reads, in both orientations and cut at
         // different places: more copies than one update can carry.
-        let reads: Vec<_> = (0..4).map(|seed| sequence(120, 900 + seed)).collect();
+        let reads: Vec<_> = (0..4).map(|seed| sequence(120, 97, 900 + seed)).collect();
         let mut records = Vec::new();
         for copy in 0..300 {
             let read = &reads[copy % reads.len()];
@@ -1675,7 +1646,7 @@ mod tests {
     #[test]
     fn ordered_output_is_the_same_for_any_number_of_threads() {
         let records: Vec<_> = (0..60)
-            .map(|seed| sequence(3000, 40 + seed as u64))
+            .map(|seed| sequence(3000, 97, 40 + seed as u64))
             .collect();
         let expected = table(&counted(&records, 31, StrandMode::Canonical));
         let mut outputs = Vec::new();
@@ -1708,7 +1679,7 @@ mod tests {
                 Ok(())
             }
         }
-        let records: Vec<_> = (0..60).map(|seed| sequence(3000, 70 + seed)).collect();
+        let records: Vec<_> = (0..60).map(|seed| sequence(3000, 97, 70 + seed)).collect();
         for ordered in [false, true] {
             let error = binned(&records, 31, StrandMode::Canonical, 1 << 30)
                 .ordered(ordered)

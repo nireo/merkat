@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::disk::{DiskCounts, TemporaryFile};
-use crate::{Counter, Database, DiskCounter, StrandMode};
+use crate::{Counter, Database, DiskCounter, Histogram, StrandMode};
 
 /// K-mers and their counts.
 pub(crate) type Table = BTreeMap<Vec<u8>, u64>;
@@ -44,6 +44,38 @@ pub(crate) fn random_sequence(length: usize, mut state: u64) -> Vec<u8> {
     random_of(b"ACGT", length, &mut state)
 }
 
+/// Bases in either case, with stretches of one base, others that came before,
+/// and unless `invalid` is 0, one in so many that is none.
+pub(crate) fn sequence(length: usize, invalid: u64, state: u64) -> Vec<u8> {
+    let mut random = Random(state + 1);
+    let mut bases = Vec::with_capacity(length + 400);
+    while bases.len() < length {
+        let value = random.next() >> 33;
+        if invalid != 0 && value.is_multiple_of(invalid) {
+            bases.push(b'N');
+        } else if value.is_multiple_of(301) {
+            bases.extend(std::iter::repeat_n(b'A', (value % 400) as usize));
+        } else if value.is_multiple_of(53) && bases.len() >= 40 {
+            let from = (value as usize / 53) % (bases.len() - 39);
+            bases.extend_from_within(from..from + 40);
+        } else {
+            bases.push(b"ACGTacgt"[(value % 8) as usize]);
+        }
+    }
+    bases.truncate(length);
+    bases
+}
+
+/// The codes of bases, 0 to 3, or 255 for what is none.
+pub(crate) fn codes(bases: &[u8]) -> Vec<u8> {
+    bases.iter().map(|&base| crate::DNA_BASES[usize::from(base)]).collect()
+}
+
+/// The histogram of the counts of `table`.
+pub(crate) fn histogram_of(table: &Table) -> Histogram {
+    Histogram::from_rows(table.values().map(|&count| (count, 1)))
+}
+
 /// The reverse complement of sequence, in upper case; what is no base stays.
 pub(crate) fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
     let other = |base: &u8| match base.to_ascii_uppercase() {
@@ -54,6 +86,24 @@ pub(crate) fn reverse_complement(sequence: &[u8]) -> Vec<u8> {
         other => other,
     };
     sequence.iter().rev().map(other).collect()
+}
+
+/// Reads of a sample: much of a genome that all share, a part of its own,
+/// errors of its own, and repeats.
+pub(crate) fn sample(seed: u64, length: usize) -> Vec<Vec<u8>> {
+    let genome = random_sequence(length, 7);
+    let start = (seed as usize * length / 5) % (length / 2);
+    let mut reads = vec![
+        genome[start..start + length / 2].to_vec(),
+        genome[..length / 4].to_vec(),
+        genome[..length / 8].to_vec(),
+        random_sequence(length / 10, seed + 100),
+        vec![b'C'; 100 + seed as usize],
+    ];
+    let mut error = genome[length / 3..length / 3 + 300].to_vec();
+    error[150] = b"ACGT"[(seed % 4) as usize];
+    reads.push(error);
+    reads
 }
 
 /// A counter of the k-mers of `records`.
@@ -162,6 +212,24 @@ pub(crate) fn gzip(bytes: &[u8], level: u32) -> Vec<u8> {
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), level);
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
+}
+
+/// What can be neither read nor written.
+pub(crate) struct Fails;
+
+impl io::Read for Fails {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("injected read failure"))
+    }
+}
+
+impl Write for Fails {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("injected write failure"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A directory of its own, removed with what is in it.

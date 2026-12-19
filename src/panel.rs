@@ -1416,53 +1416,45 @@ impl PanelCounts {
 mod tests {
     use super::*;
     use crate::testing::{
-        Table, TempDir, counted, database_of, file_of, kept, reverse_complement, rows, table,
-        written,
+        Random, Table, TempDir, counted, database_of, file_of, kept, random_of, reverse_complement,
+        rows, table, written,
     };
-
-    fn random(state: &mut u64) -> usize {
-        (crate::testing::random(state) >> 16) as usize
-    }
-
-    fn bases(length: usize, state: &mut u64) -> Vec<u8> {
-        (0..length).map(|_| b"ACGT"[random(state) % 4]).collect()
-    }
 
     /// Sequences of a panel, and reads: of the panel on either strand, with
     /// errors, unknown bases and lowercase; of nothing; and short ones. All
     /// are `longer` times as long, for long k-mers.
     fn panel_and_reads(seed: u64, longer: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let mut state = seed;
-        let mut panel: Vec<Vec<u8>> = (0..12).map(|_| bases(300 * longer, &mut state)).collect();
+        let mut random = Random(seed);
+        let mut panel: Vec<Vec<u8>> = (0..12).map(|_| random_of(b"ACGT", 300 * longer, &mut random.0)).collect();
         // Repeats, whose k-mers have the minimizers of many others.
-        let repeat = bases(40 * longer, &mut state);
+        let repeat = random_of(b"ACGT", 40 * longer, &mut random.0);
         for index in 0..60 {
             let mut copy = repeat.clone();
             copy[index % 40] = b"ACGT"[index % 4];
             let around = 20 * longer;
-            panel.push([bases(around, &mut state), copy, bases(around, &mut state)].concat());
+            panel.push([random_of(b"ACGT", around, &mut random.0), copy, random_of(b"ACGT", around, &mut random.0)].concat());
         }
         panel.push(b"ACGTNNACGTTTGACCA".to_vec());
         let mut reads = Vec::new();
         for index in 0..400 {
-            let from = &panel[random(&mut state) % panel.len()];
-            let length = 1 + random(&mut state) % (120 * longer);
-            let start = random(&mut state) % from.len();
+            let from = &panel[random.below(panel.len())];
+            let length = 1 + random.below(120 * longer);
+            let start = random.below(from.len());
             let mut read = from[start..(start + length).min(from.len())].to_vec();
             if index % 2 == 0 {
                 read = reverse_complement(&read);
             }
             for base in &mut read {
-                match random(&mut state) % 50 {
-                    0 => *base = b"ACGTN"[random(&mut state) % 5],
+                match random.below(50) {
+                    0 => *base = b"ACGTN"[random.below(5)],
                     1 => *base = base.to_ascii_lowercase(),
                     _ => {}
                 }
             }
             reads.push(read);
             if index % 5 == 0 {
-                let length = random(&mut state) % 90;
-                reads.push(bases(length, &mut state));
+                let length = random.below(90);
+                reads.push(random_of(b"ACGT", length, &mut random.0));
             }
         }
         (panel, reads)
@@ -1625,13 +1617,13 @@ mod tests {
 
     #[test]
     fn long_kmers_that_are_kept_as_the_same_bits_are_told_apart() {
-        let mut state = 5;
+        let mut random = Random(5);
         for k in [64, 96, 130] {
             // Pairs of k-mers that differ in the top bit of their lowest
             // word and in that of the one above, which is folded to it.
             let mut panel = Vec::new();
             for _ in 0..200 {
-                let one = bases(k, &mut state);
+                let one = random_of(b"ACGT", k, &mut random.0);
                 let mut other = one.clone();
                 for at in [k - 64, k - 32] {
                     other[at] = match other[at] {

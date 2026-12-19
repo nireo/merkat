@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::testing::{Table, contents, database_of, opened, random, random_sequence};
-use crate::{Histogram, StrandMode};
+use crate::testing::{Random, Table, contents, database_of, histogram_of, opened, random_sequence, sample};
+use crate::StrandMode;
 
 fn parsed(expression: &str) -> (Node, Vec<String>) {
     let operation = SetOperation::parse(expression).unwrap();
@@ -88,16 +88,13 @@ fn bad_expressions_say_what_and_where() {
 
 /// Records with ascending values, some of them equal, from `seed`.
 fn records(n: usize, size: usize, seed: u64) -> Records {
-    let mut state = seed | 1;
-    let mut next = move || {
-        random(&mut state)
-    };
+    let mut random = Random(seed | 1);
     let mut keys = BTreeMap::new();
     while keys.len() < n {
         // Few values, so that sides share many, and keys of one value.
-        let value = next() % (3 * n as u64);
-        let extra: Vec<u8> = (0..size).map(|_| (next() % 3) as u8).collect();
-        let count = [1, 1, 1, 2, 5, 1 << 40][(next() % 6) as usize];
+        let value = random.next() % (3 * n as u64);
+        let extra: Vec<u8> = (0..size).map(|_| (random.next() % 3) as u8).collect();
+        let count = [1, 1, 1, 2, 5, 1 << 40][(random.next() % 6) as usize];
         keys.insert((value, extra), count);
     }
     let mut keys: Vec<_> = keys.into_iter().collect();
@@ -195,23 +192,6 @@ fn merges_agree_with_a_model() {
     }
 }
 
-/// Reads of a sample: a part of a genome that all share, with errors of its
-/// own, and repeats.
-fn sample(seed: u64, length: usize) -> Vec<Vec<u8>> {
-    let genome = random_sequence(length, 3);
-    let start = (seed as usize * length / 7) % (length / 2);
-    let mut reads = vec![
-        genome[start..start + length / 2].to_vec(),
-        genome[..length / 5].to_vec(),
-        random_sequence(length / 10, seed),
-        vec![b'A'; 200 + seed as usize],
-    ];
-    let mut error = genome[length / 3..length / 3 + 400].to_vec();
-    error[200] = b"ACGT"[(seed % 4) as usize];
-    reads.push(error);
-    reads
-}
-
 /// What a node makes of the models of the inputs.
 fn evaluate(node: &Node, inputs: &[impl std::borrow::Borrow<Table>]) -> Table {
     let (op, rule, operands) = match node {
@@ -278,12 +258,7 @@ fn check(expression: &str, inputs: &[(Database, Table)], threads: usize) -> Vec<
     assert_eq!(summary.entries, want.len() as u64, "{shown}");
     assert_eq!(summary, operation.summary().unwrap());
     assert_eq!(result.summary(), &summary);
-    let histogram = Histogram::from_rows({
-        let mut rows = BTreeMap::new();
-        want.values().for_each(|&count| *rows.entry(count).or_insert(0) += 1);
-        rows
-    });
-    assert_eq!(summary.histogram, histogram, "{shown}");
+    assert_eq!(summary.histogram, histogram_of(&want), "{shown}");
     let kmers: Vec<&Vec<u8>> = want.keys().collect();
     let counts = result.get_many(kmers.iter().map(|kmer| kmer.as_slice())).unwrap();
     assert!(counts.iter().zip(&kmers).all(|(&count, kmer)| count == want[*kmer]));
@@ -392,9 +367,7 @@ fn inputs_are_limited_and_counts_capped() {
                     let result = opened(&bytes).unwrap();
                     result.verify().unwrap();
                     assert!(contents(&result) == want, "{shown}");
-                    let mut rows = BTreeMap::new();
-                    all.values().for_each(|&count| *rows.entry(count).or_insert(0) += 1);
-                    assert_eq!(summary.histogram, Histogram::from_rows(rows), "{shown}");
+                    assert_eq!(summary.histogram, histogram_of(&all), "{shown}");
                     assert_eq!(summary.entries, want.len() as u64, "{shown}");
                     assert_eq!(result.summary(), &summary);
                     assert_eq!(summary, operation.summary().unwrap());

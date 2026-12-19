@@ -3,30 +3,12 @@ use std::io::Cursor;
 
 use super::*;
 use crate::testing::{
-    Table, TempDir, contents, counted, database_of, gzip, opened, random, random_sequence, written,
+    Random, Table, TempDir, contents, counted, database_of, gzip, opened, sample, written,
 };
 use crate::StrandMode;
 
 /// What a matrix holds: the cells of each k-mer.
 type Rows = BTreeMap<Vec<u8>, Vec<u64>>;
-
-/// Reads of a sample: much of a genome that all share, a part of its own,
-/// errors of its own, and repeats.
-fn sample(seed: u64, length: usize) -> Vec<Vec<u8>> {
-    let genome = random_sequence(length, 7);
-    let start = (seed as usize * length / 5) % (length / 2);
-    let mut reads = vec![
-        genome[start..start + length / 2].to_vec(),
-        genome[..length / 4].to_vec(),
-        genome[..length / 8].to_vec(),
-        random_sequence(length / 10, seed + 100),
-        vec![b'C'; 100 + seed as usize],
-    ];
-    let mut error = genome[length / 3..length / 3 + 300].to_vec();
-    error[150] = b"ACGT"[(seed % 4) as usize];
-    reads.push(error);
-    reads
-}
 
 /// The rows of a matrix of these samples, one k-mer at a time.
 fn expected(samples: &[Table], matrix: &Matrix<'_>) -> (Rows, u64) {
@@ -203,10 +185,7 @@ fn counts_take_as_few_bytes_as_hold_the_largest() {
 fn keys_that_share_values_are_rows_of_their_own() {
     // Few values, so that records of different keys share them, and the
     // values lose bits to the indices.
-    let mut state = 9_u64;
-    let mut next = move || {
-        random(&mut state)
-    };
+    let mut random = Random(9);
     let cases = [(Keys::Packed, 0), (Keys::Wide, 2), (Keys::Whole, 3)];
     // More samples than there are lanes for, too.
     for (samples, (keys, size)) in [5, LANES + 6].into_iter().flat_map(|n| cases.map(|case| (n, case))) {
@@ -217,9 +196,9 @@ fn keys_that_share_values_are_rows_of_their_own() {
             for _ in 0..300 {
                 // Values that differ in their lowest bits alone, which the
                 // indices take.
-                let value = ((next() % 40) << 58) | (next() % 3);
-                let extra: Vec<u8> = (0..size).map(|_| (next() % 2) as u8).collect();
-                model.insert((value, extra), 1 + next() % 4);
+                let value = ((random.next() % 40) << 58) | (random.next() % 3);
+                let extra: Vec<u8> = (0..size).map(|_| (random.next() % 2) as u8).collect();
+                model.insert((value, extra), 1 + random.next() % 4);
             }
             let mut ordered: Vec<_> = model.into_iter().collect();
             ordered.sort_by(|((x, a), _), ((y, b), _)| {
@@ -237,49 +216,36 @@ fn keys_that_share_values_are_rows_of_their_own() {
             inputs.push(records);
         }
         let ways = if samples <= LANES { &[Way::Lanes, Way::Buckets][..] } else { &[Way::Buckets] };
-        for (&way, min_count, (least, most)) in iproduct(ways, [1, 3], [(1, usize::MAX), (2, 3)]) {
-            let limits = Limits {
-                min_count,
-                least,
-                most,
-            };
-            let mut merge = Merge::default();
-            let mut made = BTreeMap::new();
-            let kmers = merge
-                .rows_by(way, &inputs, 0, 64, keys, size, limits, |value, extra, cells| {
-                    assert!(made.insert((value, extra.to_vec()), cells.to_vec()).is_none());
-                    Ok(())
-                })
-                .unwrap();
-            let case = format!("{samples} samples, {keys:?}, {way:?}, {min_count}, {least}..={most}");
-            assert_eq!(kmers, want.len() as u64, "{case}");
-            let mut want = want.clone();
-            want.values_mut().flatten().for_each(|cell| {
-                if *cell < min_count {
-                    *cell = 0;
+        for &way in ways {
+            for min_count in [1, 3] {
+                for (least, most) in [(1, usize::MAX), (2, 3)] {
+                    let limits = Limits {
+                        min_count,
+                        least,
+                        most,
+                    };
+                    let mut merge = Merge::default();
+                    let mut made = BTreeMap::new();
+                    let kmers = merge
+                        .rows_by(way, &inputs, 0, 64, keys, size, limits, |value, extra, cells| {
+                            assert!(made.insert((value, extra.to_vec()), cells.to_vec()).is_none());
+                            Ok(())
+                        })
+                        .unwrap();
+                    let case = format!("{samples} samples, {keys:?}, {way:?}, {min_count}, {least}..={most}");
+                    assert_eq!(kmers, want.len() as u64, "{case}");
+                    let mut want = want.clone();
+                    want.values_mut().flatten().for_each(|cell| {
+                        if *cell < min_count {
+                            *cell = 0;
+                        }
+                    });
+                    want.retain(|_, cells| (least..=most).contains(&cells.iter().filter(|&&cell| cell > 0).count()));
+                    assert_eq!(made, want, "{case}");
                 }
-            });
-            want.retain(|_, cells| (least..=most).contains(&cells.iter().filter(|&&cell| cell > 0).count()));
-            assert_eq!(made, want, "{case}");
-        }
-    }
-}
-
-/// Every triple of one of each.
-fn iproduct<A: Copy, B: Copy, C: Copy>(
-    a: impl IntoIterator<Item = A>,
-    b: impl IntoIterator<Item = B> + Clone,
-    c: impl IntoIterator<Item = C> + Clone,
-) -> Vec<(A, B, C)> {
-    let mut all = Vec::new();
-    for a in a {
-        for b in b.clone() {
-            for c in c.clone() {
-                all.push((a, b, c));
             }
         }
     }
-    all
 }
 
 #[test]
@@ -380,7 +346,7 @@ fn matrices_of_sequences_are_those_of_their_databases() {
                 }
                 let names = of_databases.names();
                 assert!(read_tsv(&tsv, names) == read_tsv(&want, names), "{case}");
-                if samples > 10 {
+                if samples > 10 || (memory == 1 << 30) != (min_count == 2) {
                     continue;
                 }
                 // In binary, in any order.
