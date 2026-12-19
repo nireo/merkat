@@ -43,3 +43,8 @@ criterion = "0.8.2"
 [[bench]]
 name = "parallel"
 harness = false
+
+# Tests run four times as fast, and still find arithmetic that overflows and
+# debug assertions that do not hold.
+[profile.test]
+opt-level = 1
