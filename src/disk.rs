@@ -1588,8 +1588,9 @@ mod tests {
                 };
                 let weights: Vec<u32> = (0..=bases.len() - k).map(|_| weight(&mut random)).collect();
                 for (kmer, &weight) in bases.windows(k).zip(&weights) {
-                    let one = table(&counted([kmer], k, canonical));
-                    *expected.entry(one.into_keys().next().unwrap()).or_default() += u64::from(weight);
+                    let kmer = kmer.to_ascii_uppercase();
+                    let kmer = reverse_complement(&kmer).min(kmer);
+                    *expected.entry(kmer).or_default() += u64::from(weight);
                 }
                 stretches.push((bases, weights));
             }

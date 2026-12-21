@@ -229,6 +229,11 @@ pub(crate) struct PanelBuffers {
     /// Which counts to add to: those of the k-mers that were found, each as
     /// many times as it was.
     found: Vec<u32>,
+    /// Of k-mers that have a weight, that of each of `wanted`, and of each of
+    /// `found`: only some of either have none, as there are never k-mers with a
+    /// weight and others at once.
+    weights: Vec<u32>,
+    times: Vec<u32>,
 }
 
 impl Panel {
@@ -524,7 +529,8 @@ impl Panel {
     }
 
     /// Have the k-mers of a block that may be of the panel wait to be looked
-    /// up: those of the runs whose minimizer has its bit set.
+    /// up: those of the runs whose minimizer has its bit set. Returns how many
+    /// runs those are, which are the first of `runs`.
     #[inline(always)]
     fn want(
         &self,
@@ -533,7 +539,7 @@ impl Panel {
         waiting: &mut Vec<Waiting>,
         wanted: &mut Vec<u64>,
         above: &mut Vec<u64>,
-    ) {
+    ) -> usize {
         let canonical = self.strand.is_canonical();
         // Every run is stored, and kept if the bit is set: which are is not
         // to be guessed.
@@ -565,6 +571,7 @@ impl Panel {
                 wanted.push(if canonical { forward.min(reverse) } else { forward });
             }
         }
+        kept
     }
 
     /// Have the k-mers of a run wait to be looked up, of more than 32 bases:
@@ -592,17 +599,28 @@ impl Panel {
     /// ones that were found.
     #[inline(never)]
     fn look_up(&self, buffers: &mut PanelBuffers) {
-        vectorized!(simd => self.look_up_with(simd, buffers));
+        vectorized!(simd => self.look_up_with::<false>(simd, buffers));
+    }
+
+    /// [`Self::look_up`] k-mers that have a weight, which those that are found
+    /// keep.
+    #[inline(never)]
+    fn look_up_weighted(&self, buffers: &mut PanelBuffers) {
+        debug_assert_eq!(buffers.wanted.len(), buffers.weights.len());
+        vectorized!(simd => self.look_up_with::<true>(simd, buffers));
+        buffers.weights.clear();
     }
 
     #[inline(always)]
-    fn look_up_with(&self, simd: impl Simd, buffers: &mut PanelBuffers) {
+    fn look_up_with<const WEIGHTED: bool>(&self, simd: impl Simd, buffers: &mut PanelBuffers) {
         let PanelBuffers {
             waiting,
             wanted,
             above,
             maybe,
             found,
+            weights,
+            times,
             ..
         } = buffers;
         let long = self.high > 0;
@@ -643,12 +661,15 @@ impl Panel {
         }
         found.reserve(wanted.len());
         let mut length = found.len();
+        if WEIGHTED {
+            times.resize(length + wanted.len(), 0);
+        }
         let mut rest = &wanted[..];
         for run in waiting.iter() {
             let (kmers, after) = rest.split_at(run.kmers as usize);
             rest = after;
+            let first = wanted.len() - after.len() - kmers.len();
             if long {
-                let first = wanted.len() - after.len() - kmers.len();
                 for (index, &value) in kmers.iter().enumerate() {
                     // One past the end of the group is of another.
                     let at = match run.start == run.end {
@@ -668,7 +689,10 @@ impl Panel {
                 continue;
             }
             if run.end & IN_TABLES != 0 {
-                for &mixed in kmers {
+                for (index, &mixed) in kmers.iter().enumerate() {
+                    if WEIGHTED {
+                        times[length] = weights[first + index];
+                    }
                     let table = (mixed >> layout.remainder_bits) as usize;
                     let slot = tables[table].slot_of(simd, mixed & layout.remainder_mask());
                     // SAFETY: there is room for one of each that is wanted.
@@ -685,7 +709,10 @@ impl Panel {
             if run.start == run.end {
                 continue;
             }
-            for &mixed in kmers {
+            for (index, &mixed) in kmers.iter().enumerate() {
+                if WEIGHTED {
+                    times[length] = weights[first + index];
+                }
                 let at = self.find(simd, run.start, run.end, mixed);
                 // SAFETY: there is room, as above.
                 unsafe { found.as_mut_ptr().add(length).write(at.unwrap_or(0) as u32) };
@@ -694,6 +721,9 @@ impl Panel {
         }
         // SAFETY: so many have been written.
         unsafe { found.set_len(length) };
+        if WEIGHTED {
+            times.truncate(length);
+        }
         // A long k-mer is the one that was found if the rest of it is the
         // same, which has been fetched; else another with its bits may be.
         for maybe in maybe.drain(..) {
@@ -704,6 +734,9 @@ impl Panel {
             } else {
                 let value = wanted[maybe.wanted as usize];
                 found.extend(self.find_among(maybe.start, maybe.end, value, above));
+            }
+            if WEIGHTED {
+                times.resize(found.len(), weights[maybe.wanted as usize]);
             }
         }
         waiting.clear();
@@ -833,6 +866,21 @@ impl Panel {
             found.clear();
             Ok(())
         })
+    }
+
+    /// Add to each of the counts of what was `found` as many as `times` says.
+    fn add_weighted(&self, found: &mut Vec<u32>, times: &mut Vec<u32>) -> Result<(), Error> {
+        for (&count, &times) in found.iter().zip(&*times) {
+            let before = self.counts[count as usize].fetch_add(times as u16, Ordering::Relaxed);
+            let wraps = (u64::from(before) + u64::from(times)) >> u16::BITS;
+            if wraps > 0 {
+                let mut wrapped = self.wrapped.lock().map_err(|_| Error::WorkerFailed)?;
+                *wrapped.entry(count).or_default() += wraps;
+            }
+        }
+        found.clear();
+        times.clear();
+        Ok(())
     }
 
     /// The k-mers that were seen, with their counts, in tables made on
@@ -1000,6 +1048,8 @@ impl Backend for Panel {
             above: Vec::new(),
             maybe: Vec::new(),
             found: Vec::with_capacity(FOUND + 2 * WANTED),
+            weights: Vec::new(),
+            times: Vec::new(),
         })
     }
 
@@ -1019,6 +1069,29 @@ impl Backend for Panel {
             }
         }
         Ok(())
+    }
+
+    /// The weights of a stretch are of both strands.
+    fn takes_weights(&self) -> bool {
+        self.strand.is_canonical()
+    }
+
+    fn count_weighted<'r>(
+        &self,
+        stretches: impl Iterator<Item = (&'r [u8], &'r [u32])>,
+        buffers: &mut PanelBuffers,
+    ) -> Result<(), Error> {
+        // First what waits of reads, which has no weights.
+        self.cut_last(buffers);
+        self.add(&mut buffers.found)?;
+        for (bases, weights) in stretches {
+            self.cut_weighted(bases, weights, buffers);
+            if buffers.found.len() >= FOUND {
+                self.add_weighted(&mut buffers.found, &mut buffers.times)?;
+            }
+        }
+        self.look_up_weighted(buffers);
+        self.add_weighted(&mut buffers.found, &mut buffers.times)
     }
 
     fn flush(&self, buffers: &mut PanelBuffers) -> Result<(), Error> {
@@ -1045,18 +1118,61 @@ impl Panel {
         self.cutter.lookups(record, scratches, |this, before| {
             // The bits of the minimizers of a block are fetched, and
             // looked at once the next block has been cut.
-            let mut start = 0;
-            for run in 0..this.runs() {
-                let (word, _) = self.bit(this.hash(start));
-                prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
-                start = this.end(run);
-            }
+            self.fetch_bits(&this);
             if let Some(before) = before {
                 self.want(before, runs, waiting, wanted, above);
             }
         });
         if buffers.wanted.len() >= WANTED {
             self.look_up(buffers);
+        }
+    }
+
+    #[inline(always)]
+    fn fetch_bits(&self, lookups: &Lookups<'_>) {
+        let mut start = 0;
+        for run in 0..lookups.runs() {
+            let (word, _) = self.bit(lookups.hash(start));
+            prefetch_read(self.minimizers.as_ptr().wrapping_add(word));
+            start = lookups.end(run);
+        }
+    }
+
+    /// [`Self::cut`] a stretch of only A, C, G and T whose k-mers have
+    /// `weights`, all of it. No k-mer without a weight may wait.
+    fn cut_weighted(&self, bases: &[u8], weights: &[u32], buffers: &mut PanelBuffers) {
+        let PanelBuffers {
+            scratches,
+            runs,
+            waiting,
+            wanted,
+            above,
+            weights: of_wanted,
+            ..
+        } = buffers;
+        // Blocks come in order, and every k-mer is in one.
+        let mut rest = weights;
+        let mut want = |lookups: Lookups<'_>| {
+            let (of_block, after) = rest.split_at(lookups.end(lookups.runs() - 1));
+            rest = after;
+            let kept = self.want(lookups, runs, waiting, wanted, above);
+            for &(start, end) in &runs[..kept] {
+                of_wanted.extend_from_slice(&of_block[usize::from(start)..usize::from(end)]);
+            }
+        };
+        self.cutter.lookups(bases, scratches, |this, before| {
+            self.fetch_bits(&this);
+            if let Some(before) = before {
+                want(before);
+            }
+        });
+        if let Some(last) = self.cutter.last(scratches) {
+            want(last);
+        }
+        debug_assert!(rest.is_empty());
+        scratches.clear();
+        if buffers.wanted.len() >= WANTED {
+            self.look_up_weighted(buffers);
         }
     }
 
@@ -1545,6 +1661,60 @@ mod tests {
             let counter = PanelCounter::new(&file, 2).unwrap();
             counter.add_reader(fasta(&reads)).unwrap();
             assert_eq!(table(&counter.finish().unwrap()), seen);
+        }
+    }
+
+    /// Stretches whose k-mers occur as often as their weights say, among reads.
+    #[test]
+    fn weighted_kmers_are_counted_as_often_as_they_weigh() {
+        let canonical = StrandMode::Canonical;
+        for (case, k) in [1, 9, 16, 21, 31, 32, 33, 64, 100, 256].into_iter().enumerate() {
+            let (panel, reads) = panel_and_reads(70 + case as u64, usize::div_ceil(k, 32));
+            let of_panel = table(&counted(&panel, k, canonical));
+            let mut of_reads = table(&counted(&reads, k, canonical));
+            let mut random = Random(90 + case as u64);
+            // Of the panel, of nothing, and of both, some longer than a block.
+            let mut stretches: Vec<(Vec<u8>, Vec<u32>)> = Vec::new();
+            for index in 0..60 {
+                let mut bases = panel[random.below(panel.len() - 1)].clone();
+                if index % 3 == 0 {
+                    bases = [random_of(b"ACGT", 50, &mut random.0), bases, panel[index % 12].clone()].concat();
+                }
+                if index % 10 == 0 {
+                    bases = [&bases[..], &panel[..12].concat()].concat();
+                }
+                if bases.len() < k {
+                    continue;
+                }
+                let weight = |_| match random.below(30) {
+                    0 => 1 + random.below(300_000) as u32,
+                    _ => 1 + random.below(50) as u32,
+                };
+                let weights: Vec<u32> = (0..=bases.len() - k).map(weight).collect();
+                for (kmer, &weight) in bases.windows(k).zip(&weights) {
+                    let kmer = reverse_complement(kmer).min(kmer.to_vec());
+                    *of_reads.entry(kmer).or_default() += u64::from(weight);
+                }
+                stretches.push((bases, weights));
+            }
+            assert!(stretches.len() > 10);
+            let all: Table = of_panel
+                .keys()
+                .map(|kmer| (kmer.clone(), of_reads.get(kmer).copied().unwrap_or(0)))
+                .collect();
+            let panel = Panel::read(&database(&panel, k, canonical), 2).unwrap();
+            let mut buffers = panel.buffers().unwrap();
+            for (reads, stretches) in reads.chunks(100).zip(stretches.chunks(13)) {
+                panel.count(reads.iter().map(Vec::as_slice), 0, &mut buffers, 0).unwrap();
+                let stretches = stretches.iter().map(|(bases, weights)| (&bases[..], &weights[..]));
+                panel.count_weighted(stretches, &mut buffers).unwrap();
+            }
+            panel.flush(&mut buffers).unwrap();
+            let workers = Workers::start(k, 2, panel).unwrap();
+            let counter = PanelCounter { workers, strand: canonical, sequences: None };
+            let counts = counter.finish_with_unseen().unwrap();
+            let text = written(|out| counts.write_tsv_sorted(CountFilter::at_least(0), out));
+            assert!(rows(&text).into_iter().eq(all), "k={k}");
         }
     }
 

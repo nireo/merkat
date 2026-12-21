@@ -42,6 +42,9 @@ merkat count -k 31 --only panel.fa reads.fastq.gz -o panel-counts.tsv
 # of their counts, and the same of the k-mers that no other place shares
 merkat count -k 31 --only genes.fa --per-sequence reads.fastq.gz -o genes.tsv
 
+# Either works on CRAM too, without making FASTQ of it first
+merkat count -k 31 --only panel.fa --reference genome.fa aligned.cram -o panel-counts.tsv
+
 # Look k-mers up in a database, which need not fit in memory
 merkat query counts.merkat -f kmers.txt > found.tsv
 
@@ -70,6 +73,14 @@ merkat hetmers counts.ktab -L 12 -o counts.smu
 
 - A k-mer and its reverse complement count as one; `--forward` keeps them apart.
 - All cores are used unless you set `-t`.
+- `--only` counts the k-mers of a FASTA file or database that you give it, and
+  passes over all others: for genotyping, gene copy numbers or screening. K-mers
+  that the reads do not have get a count of 0.
+- CRAM needs `--reference`, the genome that the reads were aligned to, as FASTA
+  that is not compressed. Another genome than that is an error. What reads have
+  in common with it is counted once rather than for each of them, which makes
+  deep files fast. `count` and `matrix -k` read CRAM, from the command line and
+  Rust; `filter` and `profile` do not yet.
 - The other commands are `info`, which says what a database holds, and
   `profile`, which writes the count of every k-mer of every read. `merkat
   <command> --help` explains each one, with examples.

@@ -230,12 +230,13 @@ Breaking it again is fine: older versions are no longer read either.
   reads that are as the reference are not taken from each read: the reference
   is counted once, by how many reads have each of its k-mers. On 20 Mbp of
   NA12878 at 30x (612 million 31-mers, 2 threads of an Apple M5) that takes 0.97 s
-  of CPU time, 2.1 s without it, and 5.7 s by way of `samtools fasta`.
+  of CPU time, 2.1 s without it, and 5.7 s by way of `samtools fasta`. With
+  `--only` and a panel of 3.4 million k-mers it takes 1.1 s, 2.8 s and 5.9 s.
 - **Left:** CRAM whose bases are compressed with bzip2 or lzma, which are errors
   (the `small` and `archive` profiles of samtools use bzip2); CRAM in `filter`
   and `profile`, and a reference in the bindings; counting by the reference
-  with `--only`, `--forward` and in `matrix`, which take every read as it is; a
-  benchmark of a whole genome.
+  with `--forward` and in `matrix`, which take every read as it is; a benchmark
+  of a whole genome.
 
 ### 11. Command-line gaps
 
