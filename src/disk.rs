@@ -59,7 +59,7 @@ use crate::parallel::{Backend, ParallelInput, Workers, add_files};
 use crate::sink::Output;
 use crate::sortcount::{Keys, Merger, RECORD_SLACK, Updates};
 use crate::superkmer::{
-    BINS, Cutter, MARK_BYTES, MAX_K, MAX_RECORD, MAX_RUN, RECORD_ROOM, Scratch, max_record,
+    BINS, Cutter, MARK_BYTES, MAX_K, MAX_RECORD, MAX_RUN, RECORD_ROOM, Scratch, WEIGHTED, max_record,
     record_bytes, record_room, write_mark,
 };
 use crate::table::Buckets;
@@ -384,6 +384,8 @@ struct Bin {
     held: Vec<Block>,
     /// Full blocks in the file: offset and length.
     written: Vec<(u64, u32)>,
+    /// K-mers of the records, weighted ones once, and records that are not
+    /// weighted.
     kmers: u64,
     records: u64,
 }
@@ -395,8 +397,13 @@ type Failure = Arc<Mutex<Option<io::Error>>>;
 pub(crate) struct Bins {
     k: usize,
     cutter: Cutter,
+    canonical: bool,
     /// Whether samples are counted apart, and records marked with theirs.
     marked: bool,
+    /// Whether there are weighted records, and how much more they weigh than
+    /// their k-mers are (or less, below zero, as those of weight zero are too).
+    weighted: AtomicBool,
+    repeats: AtomicU64,
     /// Memory to count within, about.
     memory: u64,
     /// Bytes in a full block.
@@ -457,11 +464,15 @@ impl Bins {
         let (longest, room) = (mark + max_record(k), mark + record_room(k));
         // Half the memory may hold bins; a quarter of that, their open blocks.
         let blocks = usize::try_from(memory / 2).unwrap_or(usize::MAX);
-        let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(longest), MAX_BLOCK);
+        // (One has room for the longest record, also if that is weighted.)
+        let block = (blocks / BINS / 4).clamp(MIN_BLOCK.max(longest) + MAX_RUN, MAX_BLOCK);
         Ok(Self {
             k,
             cutter: Cutter::new(k, strand.is_canonical()),
+            canonical: strand.is_canonical(),
             marked,
+            weighted: AtomicBool::new(false),
+            repeats: AtomicU64::new(0),
             memory,
             block,
             longest,
@@ -493,6 +504,8 @@ impl Bins {
             ordered: false,
             spill: self.spill,
             bins: self.bins,
+            weighted: self.weighted.into_inner(),
+            repeats: self.repeats.into_inner(),
         }
     }
 
@@ -573,6 +586,67 @@ impl Bins {
                 Ok(())
             })?;
         }
+        Ok(())
+    }
+
+    /// [`Backend::count_weighted`]. A record has the weights of its k-mers after
+    /// its bases, in the order that it has the k-mers in. Weights that do not
+    /// fit a byte take several records.
+    fn split_weighted<'r>(
+        &self,
+        stretches: impl Iterator<Item = (&'r [u8], &'r [u32])>,
+        buffers: &mut BinBuffers,
+    ) -> Result<(), Error> {
+        let (k, full) = (self.k, self.local_bytes());
+        // Room that records of any length expect to find.
+        let longest = if k <= 32 { MAX_RECORD } else { self.longest };
+        let BinBuffers { scratch, locals } = buffers;
+        let mut repeats = 0_u64;
+        for (bases, mut weights) in stretches {
+            repeats = weights.iter().fold(repeats, |sum, &weight| sum.wrapping_add(u64::from(weight)));
+            // Runs come in order, and every k-mer is in one.
+            self.cutter.cut(bases, scratch, |run| {
+                let (of_run, rest) = weights.split_at(run.kmers);
+                weights = rest;
+                let most = of_run.iter().copied().max().unwrap_or(0);
+                let bytes = record_bytes(run.kmers, k);
+                let all = bytes + run.kmers;
+                for before in (0..most).step_by(usize::from(u8::MAX)) {
+                    if locals.local[run.bin].bytes as usize + all > full {
+                        self.hand(locals, run.bin)?;
+                    }
+                    let local = &mut locals.local[run.bin];
+                    let start = run.bin * locals.stride + local.bytes as usize;
+                    // SAFETY: the bin has `stride` bytes, which are `full` and
+                    // room to write a record; this one starts before `full`.
+                    unsafe {
+                        let at = locals.records.as_mut_ptr().add(start);
+                        match k {
+                            ..=32 => run.write(at),
+                            _ => run.write_long(at, k),
+                        }
+                        *at |= WEIGHTED;
+                    }
+                    let to = &mut locals.records[start + bytes..start + all];
+                    let left = |&weight: &u32| weight.saturating_sub(before).min(u32::from(u8::MAX)) as u8;
+                    match run.flipped {
+                        true => to.iter_mut().zip(of_run.iter().rev()).for_each(|(to, weight)| *to = left(weight)),
+                        false => to.iter_mut().zip(of_run).for_each(|(to, weight)| *to = left(weight)),
+                    }
+                    local.bytes += all as u32;
+                    local.kmers += run.kmers as u32;
+                    repeats = repeats.wrapping_sub(run.kmers as u64);
+                    if local.bytes as usize + longest > full {
+                        self.hand(locals, run.bin)?;
+                    }
+                }
+                Ok::<_, Error>(())
+            })?;
+            debug_assert!(weights.is_empty());
+        }
+        // (Which wraps around, as this does.)
+        self.repeats.fetch_add(repeats, Ordering::Relaxed);
+        self.weighted.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -708,6 +782,20 @@ impl Backend for Bins {
             (true, true) => self.split_with::<false, true>(records, sample, buffers),
             (false, true) => self.split_with::<true, true>(records, sample, buffers),
         }
+    }
+
+    /// Samples are merged as whole records, and the weights of a stretch are
+    /// of both strands.
+    fn takes_weights(&self) -> bool {
+        self.canonical && !self.marked
+    }
+
+    fn count_weighted<'r>(
+        &self,
+        stretches: impl Iterator<Item = (&'r [u8], &'r [u32])>,
+        buffers: &mut BinBuffers,
+    ) -> Result<(), Error> {
+        self.split_weighted(stretches, buffers)
     }
 
     fn flush(&self, buffers: &mut BinBuffers) -> Result<(), Error> {
@@ -1007,6 +1095,9 @@ pub struct DiskCounts {
     spill: Spill,
     /// Each bin is taken, leaving it empty, by the thread that counts it.
     bins: Vec<Mutex<Bin>>,
+    /// As in [`Bins`].
+    weighted: bool,
+    repeats: u64,
 }
 
 impl DiskCounts {
@@ -1044,6 +1135,12 @@ impl DiskCounts {
 
     /// K-mers in the input, counting repeats.
     pub fn kmers(&self) -> u64 {
+        self.updates().wrapping_add(self.repeats)
+    }
+
+    /// K-mers that are counted, some of them with a weight: at least as many as
+    /// there are different ones.
+    fn updates(&self) -> u64 {
         self.of_bins(|bin| bin.kmers).sum()
     }
 
@@ -1342,6 +1439,7 @@ impl DiskCounts {
             } else {
                 updates_per_pass
             };
+            updates.set_weighted(self.weighted);
             for pass in 0..passes {
                 updates.reserve(expected)?;
                 updates.set_pass(pass, passes);
@@ -1456,8 +1554,8 @@ impl Drop for ReleaseTurns<'_> {
 mod tests {
     use super::*;
     use crate::testing::{
-        Table, binned, counted, histogram_of, kept, opened, reverse_complement, rows, sequence, table,
-        table_of,
+        Random, Table, TempDir, binned, counted, histogram_of, kept, opened, reverse_complement, rows,
+        sequence, table, table_of, written,
     };
     use crate::Counter;
     use crate::database::Summary;
@@ -1465,6 +1563,57 @@ mod tests {
     /// What there is to say of these k-mers, all of which are written.
     fn all_of(kmers: &Table) -> Summary {
         Summary::of(histogram_of(kmers), CountFilter::default())
+    }
+
+    /// Stretches of k-mers that occur as often as their weights say, with
+    /// records of others between them.
+    #[test]
+    fn weighted_kmers_are_counted_as_often_as_they_weigh() {
+        let (mut random, canonical) = (Random(31), StrandMode::Canonical);
+        for k in [1, 2, 21, 31, 32, 33, 65, 129, 256] {
+            let records: Vec<_> = (0..12).map(|seed| sequence(300 + 40 * seed, 0, seed as u64)).collect();
+            let mut expected = table(&counted(&records, k, canonical));
+            let weight = |random: &mut Random| match random.below(20) {
+                // More than a byte holds, and than the weight of an update does.
+                0 => 255 + random.below(3) as u32,
+                1 => 1 + random.below(3000) as u32,
+                _ => 1 + random.below(40) as u32,
+            };
+            let mut stretches = Vec::new();
+            for seed in 0..20 {
+                // Some are of a record too.
+                let bases = match seed % 3 {
+                    0 => records[seed / 3][..k + 7 * seed].to_ascii_uppercase(),
+                    _ => sequence(k + 50 * seed, 0, 100 + seed as u64),
+                };
+                let weights: Vec<u32> = (0..=bases.len() - k).map(|_| weight(&mut random)).collect();
+                for (kmer, &weight) in bases.windows(k).zip(&weights) {
+                    let one = table(&counted([kmer], k, canonical));
+                    *expected.entry(one.into_keys().next().unwrap()).or_default() += u64::from(weight);
+                }
+                stretches.push((bases, weights));
+            }
+            for memory in [1 << 30, 80 << 10, 4096] {
+                let directory = TempDir::new();
+                let count = || {
+                    let bins = Bins::new(k, canonical, memory, &directory.join(""), false).unwrap();
+                    let mut buffers = bins.buffers().unwrap();
+                    for (records, stretches) in records.chunks(3).zip(stretches.chunks(5)) {
+                        bins.count(records.iter().map(Vec::as_slice), 0, &mut buffers, 0).unwrap();
+                        let stretches = stretches.iter().map(|(bases, weights)| (&bases[..], &weights[..]));
+                        bins.count_weighted(stretches, &mut buffers).unwrap();
+                    }
+                    bins.flush(&mut buffers).unwrap();
+                    bins.into_counts(canonical, 2)
+                };
+                assert_eq!(count().kmers(), expected.values().sum::<u64>(), "k={k}");
+                let tsv = written(|out| count().write_tsv(out));
+                assert!(table_of(&tsv) == expected, "k={k} memory={memory}");
+                let sorted = written(|out| count().sorted(true).write_tsv(out));
+                assert!(rows(&sorted).into_iter().eq(expected.clone()), "k={k} memory={memory}");
+                assert_eq!(count().histogram().unwrap(), histogram_of(&expected));
+            }
+        }
     }
 
     #[test]

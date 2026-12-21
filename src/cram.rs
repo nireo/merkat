@@ -10,6 +10,15 @@
 //! sequenced: secondary and supplementary alignments are left out, and reads
 //! that were aligned to the reverse strand are turned back.
 //!
+//! Reads mostly are what the reference is, and at any depth of coverage the
+//! same k-mers of it many times over. Where both strands count as one, those
+//! need not be taken from every read ([`Depth`]): each stretch of a read that
+//! is as the reference only adds one to how often the k-mers there occur, and
+//! the reference is counted once for a slice, by these weights. What is left
+//! of a read is what is around its differences, and of most there is nothing,
+//! nor are their bases ever put together. That is exact wherever a read was
+//! aligned to: only bases that are the same are taken to be.
+//!
 //! A file is a header and then containers of some ten thousand reads, which can
 //! be decoded in any order: the threads that count do that ([`Container`]). A
 //! slice, which is most often all of a container, has a checksum of the part
@@ -25,6 +34,7 @@ mod reference;
 mod tests;
 
 use std::io::{self, Read};
+use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::gzip::{self, GzDecoder};
@@ -57,6 +67,13 @@ const NO_BASES: i32 = 8;
 
 /// The sequence of the reference that a slice is of, if its reads are of several.
 const SEVERAL: i32 = -2;
+
+/// The least mean depth of a container for which the reference is weighted: for
+/// less, looking through it takes longer than it saves.
+const LEAST_DEPTH: u64 = if cfg!(test) { 0 } else { 2 };
+/// The fewest k-mers of a stretch that are left out of a read for it. The k-mers
+/// on both sides of one are cut apart, which takes some time too.
+const LEAST_LEFT_OUT: usize = if cfg!(test) { 1 } else { 8 };
 
 /// Bases of a read at most, and of all of a slice.
 const MOST_BASES: usize = 1 << 31;
@@ -117,10 +134,13 @@ impl<'a> Bytes<'a> {
         usize::try_from(self.int()?).map_err(|_| invalid("negative length"))
     }
 
-    /// Skip a number of up to 64 bits (LTF8).
-    fn skip_long(&mut self) -> io::Result<()> {
-        let more = self.byte()?.leading_ones();
-        self.take(more as usize).map(|_| ())
+    /// A number of up to 64 bits whose first byte says, by the bits it starts
+    /// with, how many bytes follow (LTF8).
+    fn long(&mut self) -> io::Result<u64> {
+        let first = self.byte()?;
+        let more = first.leading_ones();
+        let start = u64::from(first) & (0x7f >> more.min(7));
+        Ok(self.take(more as usize)?.iter().fold(start, |number, &byte| number << 8 | u64::from(byte)))
     }
 
     /// A number of 7 bits a byte, the first bits first, all bytes but the last
@@ -707,6 +727,8 @@ struct Window {
     /// Whether all of the sequence was compared with its checksum, and not only
     /// the part that the slice needs.
     checked: bool,
+    /// Whether it is the part that the slice needs, and stays that.
+    fixed: bool,
     start: u64,
     /// The length of the whole sequence.
     length: u64,
@@ -745,6 +767,12 @@ impl Window {
                 let id = self.id.ok_or_else(|| invalid("a read is outside of the reference that its slice has"))?;
                 self.check(id, header)?;
                 let (target, reference) = header.target(id)?;
+                if self.fixed {
+                    // (Slices should have all that their reads need.)
+                    reference.read(&target.name, start, last, output)?;
+                    output.resize(output.len() + (end - last) as usize, b'N');
+                    return Ok(());
+                }
                 self.bases.clear();
                 self.start = start;
                 let end = last.max(start + Self::SIZE).min(self.length);
@@ -786,6 +814,124 @@ fn other_reference(target: &Target) -> io::Error {
     invalid(format!("the file was made with another reference genome: '{name}' differs"))
 }
 
+/// How often the k-mers of the part of the reference that a slice needs occur in
+/// its reads, where those are as the reference.
+struct Depth {
+    k: usize,
+    /// Whether the slice is counted like this.
+    on: bool,
+    /// For every base, how many more reads have the k-mer that starts there than
+    /// have the one before it.
+    changes: Vec<i32>,
+    /// Those of the read at hand: where one starts in the read and in the
+    /// reference, and how many k-mers it has.
+    stretches: Vec<(usize, u64, usize)>,
+    /// The bases of that read, if it has any difference.
+    read: Vec<u8>,
+    /// How many reads have each k-mer, zero for those that are not only of A, C,
+    /// G and T, and where there are k-mers with more, one after the other.
+    weights: Vec<u32>,
+    weighted: Vec<Range<usize>>,
+}
+
+impl Depth {
+    fn new(k: usize) -> Self {
+        Self {
+            k,
+            on: false,
+            changes: Vec::new(),
+            stretches: Vec::new(),
+            read: Vec::new(),
+            weights: Vec::new(),
+            weighted: Vec::new(),
+        }
+    }
+
+    /// Start with a slice that needs `window` of the reference, if the depth of
+    /// its container makes that worthwhile.
+    fn start(&mut self, window: &Window, enough: bool) {
+        self.on = enough && window.bases.len() >= self.k;
+        self.weights.clear();
+        self.weighted.clear();
+        self.changes.clear();
+        if self.on {
+            self.changes.resize(window.bases.len() + 1, 0);
+        }
+    }
+
+    /// The k-mers of `length` bases of a read that are those of the reference
+    /// from `from` on: where they start in the window, and how many there are.
+    #[inline(always)]
+    fn kmers(&self, window: &Window, from: u64, length: usize) -> Option<(usize, usize)> {
+        let start = usize::try_from(from.checked_sub(window.start)?).ok()?;
+        let end = start.checked_add(length)?;
+        (length >= self.k && end <= window.bases.len()).then(|| (start, length - self.k + 1))
+    }
+
+    #[inline(always)]
+    fn add(&mut self, start: usize, kmers: usize) {
+        self.changes[start] += 1;
+        self.changes[start + kmers] -= 1;
+    }
+
+    /// Have a stretch of the read at hand counted by the reference, if that has
+    /// all of it and it is long enough.
+    fn add_stretch(&mut self, window: &Window, start: usize, from: u64, length: usize) {
+        if let Some((at, kmers)) = self.kmers(window, from, length)
+            && kmers >= LEAST_LEFT_OUT
+        {
+            self.add(at, kmers);
+            self.stretches.push((start, from, kmers));
+        }
+    }
+
+    /// Append what is left of the read at hand to `bases`, as reads of their
+    /// own, which end at `ends`: all its k-mers but those of its stretches.
+    fn leave_out(&mut self, bases: &mut Vec<u8>, ends: &mut Vec<usize>) {
+        let Some(kmers) = (self.read.len() + 1).checked_sub(self.k) else {
+            return;
+        };
+        let mut next = 0;
+        let all = self.stretches.iter().map(|&(start, _, kmers)| (start, start + kmers));
+        for (start, end) in all.chain([(kmers, kmers)]) {
+            if start > next {
+                bases.extend_from_slice(&self.read[next..start + self.k - 1]);
+                ends.push(bases.len());
+            }
+            next = end;
+        }
+    }
+
+    /// Find the weights, once all reads of the slice have been added.
+    fn finish(&mut self, window: &Window) {
+        if !self.on {
+            return;
+        }
+        let (bases, k) = (&window.bases, self.k);
+        let is_base = |base: u8| REFERENCE_CODES[usize::from(base)] < 4;
+        // The first k-mer that has only bases since the last that is none.
+        let mut first = bases[..k - 1].iter().rposition(|&base| !is_base(base)).map_or(0, |at| at + 1);
+        let (mut depth, mut start) = (0, None);
+        for (at, &last) in bases[k - 1..].iter().enumerate() {
+            depth += self.changes[at];
+            if !is_base(last) {
+                first = at + k;
+            }
+            let weight = if first <= at { depth as u32 } else { 0 };
+            self.weights.push(weight);
+            match (weight, start) {
+                (1.., None) => start = Some(at),
+                (0, Some(from)) => {
+                    self.weighted.push(from..at);
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        self.weighted.extend(start.map(|from| from..self.weights.len()));
+    }
+}
+
 /// What a thread decodes containers with, one after the other.
 #[derive(Default)]
 pub(crate) struct Decoder {
@@ -794,6 +940,10 @@ pub(crate) struct Decoder {
     /// The bases of the reads of a slice, and where each ends.
     bases: Vec<u8>,
     ends: Vec<usize>,
+    /// How many reads the slice has, and their bases, also those that are not
+    /// among those above but counted by the reference.
+    counted: (u64, u64),
+    depth: Option<Depth>,
     /// What is read only to skip it.
     skipped: Vec<u8>,
     /// Bytes of the streams of the last slice that no read had.
@@ -802,6 +952,24 @@ pub(crate) struct Decoder {
 }
 
 impl Decoder {
+    /// One for the reads of files as they are, or if `weighted` says the length
+    /// of k-mers, of both strands, for what [`Self::reads`] and
+    /// [`Self::weighted`] have together.
+    pub(crate) fn new(weighted: Option<usize>) -> Self {
+        Self { depth: weighted.map(Depth::new), ..Self::default() }
+    }
+
+    /// Stretches of the reference whose k-mers the slice that was decoded last
+    /// has beside those of its reads, and how often it has each.
+    pub(crate) fn weighted(&self) -> impl Iterator<Item = (&[u8], &[u32])> {
+        let depth = self.depth.iter().filter(|depth| depth.on);
+        depth.flat_map(|depth| {
+            depth.weighted.iter().map(|range| {
+                (&self.window.bases[range.start..range.end + depth.k - 1], &depth.weights[range.clone()])
+            })
+        })
+    }
+
     /// The reads that were decoded last.
     pub(crate) fn reads(&self) -> impl Iterator<Item = &[u8]> {
         let mut start = 0;
@@ -809,14 +977,16 @@ impl Decoder {
     }
 
     /// Decode the next slice of a container into [`Self::reads`].
-    fn slice(&mut self, bytes: &mut Bytes, scheme: &Scheme, header: &Header) -> io::Result<()> {
+    fn slice(&mut self, bytes: &mut Bytes, scheme: &Scheme, container: &Container) -> io::Result<()> {
+        let header = &*container.header;
         self.bases.clear();
         self.ends.clear();
+        self.counted = (0, 0);
         let contents = Block::of_kind(bytes, SLICE_HEADER)?.contents(&mut self.unzip)?;
         let mut slice = Bytes(&contents);
         let (sequence, start, span) = (slice.int()?, slice.int()?, slice.int()?);
         let records = slice.size()?;
-        slice.skip_long()?;
+        slice.long()?;
         let blocks = slice.size()?;
         slice.ints()?;
         let embedded = slice.int()?;
@@ -848,19 +1018,24 @@ impl Decoder {
             let length = start + bases.len() as u64;
             self.window = Window { start, length, bases: bases.to_ascii_uppercase(), ..Window::default() };
         } else if sequence >= 0 && scheme.referenced {
-            self.window.move_to(sequence, header)?;
-            if checksum != [0; 16] {
-                let negative = |_| invalid("a slice is nowhere in the reference");
-                let start = u64::try_from(i64::from(start) - 1).map_err(negative)?;
-                let end = start + u64::try_from(span).map_err(negative)?;
-                let (target, reference) = header.target(sequence)?;
-                let window = &mut self.window;
-                window.start = start;
-                reference.read(&target.name, start, end.min(window.length), &mut window.bases)?;
-                if Md5::of(&window.bases) != checksum {
-                    return Err(other_reference(target));
-                }
+            let window = &mut self.window;
+            window.move_to(sequence, header)?;
+            if checksum == [0; 16] {
+                window.check(sequence, header)?;
             }
+            let negative = |_| invalid("a slice is nowhere in the reference");
+            let start = u64::try_from(i64::from(start) - 1).map_err(negative)?;
+            let end = start + u64::try_from(span).map_err(negative)?;
+            let (target, reference) = header.target(sequence)?;
+            (window.start, window.fixed) = (start, true);
+            reference.read(&target.name, start, end.min(window.length), &mut window.bases)?;
+            if checksum != [0; 16] && Md5::of(&window.bases) != checksum {
+                return Err(other_reference(target));
+            }
+        }
+        if let Some(depth) = &mut self.depth {
+            let all = self.window.bases.len() as u64 * container.slices as u64;
+            depth.start(&self.window, sequence != SEVERAL && container.bases >= LEAST_DEPTH * all);
         }
         let mut streams = Streams {
             external: streams.iter().map(|stream| Bytes(stream)).collect(),
@@ -870,6 +1045,9 @@ impl Decoder {
         let mut position = i64::from(start);
         for _ in 0..records {
             self.record(&mut streams, scheme, header, sequence, &mut position)?;
+        }
+        if let Some(depth) = &mut self.depth {
+            depth.finish(&self.window);
         }
         #[cfg(test)]
         {
@@ -942,7 +1120,26 @@ impl Decoder {
             return Err(invalid("a read is too long"));
         }
         let kept = flags & REPEATS == 0;
-        let bases = &mut self.bases;
+        let has_bases = kind & NO_BASES == 0;
+        if kept {
+            self.counted.0 += 1;
+            self.counted.1 += if has_bases { length as u64 } else { 0 };
+        }
+        // Whether to only count what is as the reference, and where that starts.
+        let mut depth = self.depth.as_mut().filter(|depth| depth.on);
+        let weighted = depth.is_some();
+        depth = depth.filter(|_| kept && has_bases && flags & UNMAPPED == 0);
+        let mut same = 0;
+        let mut read = Vec::new();
+        let bases = match &mut depth {
+            Some(depth) => {
+                read = std::mem::take(&mut depth.read);
+                read.clear();
+                depth.stretches.clear();
+                &mut read
+            }
+            None => &mut self.bases,
+        };
         if flags & UNMAPPED != 0 {
             if kind & NO_BASES == 0 {
                 streams.bytes(number(Of::Base)?, length, bases)?;
@@ -958,7 +1155,7 @@ impl Decoder {
             let mut from = u64::try_from(*position - 1).map_err(|_| invalid("a read has no position"))?;
             let mut done = 0;
             // With no reference at all, bases are all given.
-            let mut copy = |from: u64, number: usize, bases: &mut Vec<u8>| match window.length {
+            let copy = |window: &mut Window, from: u64, number: usize, bases: &mut Vec<u8>| match window.length {
                 0 => {
                     bases.resize(bases.len() + number, b'N');
                     Ok(())
@@ -966,7 +1163,17 @@ impl Decoder {
                 _ => window.copy(header, from, from + number as u64, bases),
             };
             let mut place = 0;
-            for _ in 0..streams.int(number(Of::Differences)?)? {
+            let differences = streams.int(number(Of::Differences)?)?;
+            if differences == 0
+                && !scheme.all
+                && let Some(depth) = &mut depth
+                && let Some((at, kmers)) = depth.kmers(window, from, length)
+            {
+                depth.add(at, kmers);
+                depth.read = read;
+                return Ok(());
+            }
+            for _ in 0..differences {
                 let what = streams.byte(number(Of::Difference)?)?;
                 place += i64::from(streams.int(number(Of::Place)?)?);
                 let gap = usize::try_from(place - 1).ok().and_then(|place| match place.checked_sub(done) {
@@ -975,13 +1182,17 @@ impl Decoder {
                     gap => gap,
                 });
                 let gap = gap.filter(|gap| gap + done <= length).ok_or_else(|| invalid("corrupt read"))?;
-                copy(from, gap, bases)?;
+                copy(window, from, gap, bases)?;
                 (from, done) = (from + gap as u64, done + gap);
+                let is_other = !matches!(what, b'P' | b'H' | b'Q' | b'q');
+                if is_other && let Some(depth) = &mut depth {
+                    depth.add_stretch(window, same, from - (done - same) as u64, done - same);
+                }
                 let size = |size: i32| u64::try_from(size).map_err(|_| invalid("corrupt read"));
                 match what {
                     b'X' => {
                         let code = usize::from(streams.byte(number(Of::Substitution)?)?);
-                        copy(from, 1, bases)?;
+                        copy(window, from, 1, bases)?;
                         let base = bases.last_mut().expect("one was copied");
                         let others = &scheme.substitutions[usize::from(REFERENCE_CODES[usize::from(*base)])];
                         *base = *others.get(code).ok_or_else(|| invalid("corrupt read"))?;
@@ -1014,9 +1225,15 @@ impl Decoder {
                     b'q' => drop(streams.text(text(Text::Qualities)?, skipped)?),
                     _ => return Err(invalid("unknown difference of a read")),
                 }
+                if is_other {
+                    same = done;
+                }
             }
             let left = length.checked_sub(done).ok_or_else(|| invalid("corrupt read"))?;
-            copy(from, left, bases)?;
+            copy(window, from, left, bases)?;
+            if let Some(depth) = &mut depth {
+                depth.add_stretch(window, same, from - (done - same) as u64, length - same);
+            }
             if scheme.all {
                 streams.int(number(Of::MappingQuality)?)?;
             }
@@ -1024,14 +1241,20 @@ impl Decoder {
         if scheme.all && kind & HAS_QUALITIES != 0 {
             streams.bytes(number(Of::Quality)?, length, skipped)?;
         }
+        if let Some(depth) = depth {
+            depth.read = read;
+            depth.leave_out(&mut self.bases, &mut self.ends);
+            return Ok(());
+        }
         if !kept {
             self.bases.truncate(first);
             return Ok(());
         }
-        if kind & NO_BASES != 0 {
+        if !has_bases {
             self.bases.truncate(first);
         }
-        if flags & REVERSE != 0 {
+        // (Which strand it is of does not matter for weights.)
+        if flags & REVERSE != 0 && !weighted {
             turn_around(&mut self.bases[first..]);
         }
         self.ends.push(self.bases.len());
@@ -1056,6 +1279,9 @@ pub(crate) struct Container {
     bytes: Vec<u8>,
     /// Which one of the file it is, counted from one.
     number: u64,
+    /// Bases of its reads, and how many slices they are in.
+    bases: u64,
+    slices: usize,
 }
 
 impl Container {
@@ -1072,7 +1298,7 @@ impl Container {
             .and_then(|contents| Scheme::read(&contents))
             .map_err(about)?;
         while !bytes.0.is_empty() {
-            decoder.slice(&mut bytes, &scheme, &self.header).map_err(about)?;
+            decoder.slice(&mut bytes, &scheme, self).map_err(about)?;
             visit(decoder)?;
         }
         Ok(())
@@ -1111,8 +1337,8 @@ impl<R: Read> Containers<R> {
         }
         let empty = Header { targets: Vec::new(), reference: None };
         let mut containers = Self { reader, header: Arc::new(empty), number: 0 };
-        let (bytes, _) = containers.container()?.ok_or_else(|| invalid("unexpected end of the CRAM header"))?;
-        let read = Block::of_kind(&mut Bytes(&bytes), 0).and_then(|block| block.contents(&mut Unzip::default()));
+        let (first, _) = containers.container()?.ok_or_else(|| invalid("unexpected end of the CRAM header"))?;
+        let read = Block::of_kind(&mut Bytes(&first.bytes), 0).and_then(|block| block.contents(&mut Unzip::default()));
         let text = read.map_err(|error| invalid(format!("the CRAM header: {error}")))?;
         // It starts with its length, and there may be room after it.
         let mut text = Bytes(&text);
@@ -1127,18 +1353,18 @@ impl<R: Read> Containers<R> {
         loop {
             self.number += 1;
             let number = self.number;
-            let Some((bytes, records)) = self.container().map_err(|error| on_container(number, error))? else {
+            let Some((container, records)) = self.container().map_err(|error| on_container(number, error))? else {
                 return Ok(None);
             };
             // The last has none.
             if records > 0 {
-                return Ok(Some(Container { header: Arc::clone(&self.header), bytes, number }));
+                return Ok(Some(container));
             }
         }
     }
 
-    /// The blocks of the next container, and how many records it has.
-    fn container(&mut self) -> io::Result<Option<(Vec<u8>, i32)>> {
+    /// The next container, and how many records it has.
+    fn container(&mut self) -> io::Result<Option<(Container, i32)>> {
         // Its header is a few numbers, the first of which is the length of what
         // comes after it.
         let mut head = Vec::with_capacity(64);
@@ -1153,11 +1379,12 @@ impl<R: Read> Containers<R> {
         let records = self.int(&mut head)?;
         // Reads before it, and its bases, of up to 64 bits; then its blocks, and
         // where slices start.
-        for _ in 0..2 {
-            self.long(&mut head, 8)?;
-        }
+        self.long(&mut head, 8)?;
+        let start = self.long(&mut head, 8)?;
+        let bases = Bytes(&head[start..]).long()?;
         self.int(&mut head)?;
-        for _ in 0..self.int(&mut head)? {
+        let slices = self.int(&mut head)?;
+        for _ in 0..slices {
             self.int(&mut head)?;
         }
         let sum = crc32fast::hash(&head);
@@ -1170,7 +1397,10 @@ impl<R: Read> Containers<R> {
         bytes.clear();
         self.read(length, &mut bytes)?;
         match bytes.len() == length {
-            true => Ok(Some((bytes, records))),
+            true => {
+                let (header, slices) = (Arc::clone(&self.header), slices.max(0) as usize);
+                Ok(Some((Container { header, bytes, number: self.number, bases, slices }, records)))
+            }
             false => Err(Bytes::ended()),
         }
     }
@@ -1264,8 +1494,8 @@ impl Task {
                 return Err(invalid("not counted"));
             }
             let mut state = lock(&self.progress.state);
-            state.records += decoder.ends.len() as u64;
-            state.bases += decoder.bases.len() as u64;
+            state.records += decoder.counted.0;
+            state.bases += decoder.counted.1;
             Ok(())
         });
         if let Some(error) = failed {

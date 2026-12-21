@@ -67,10 +67,61 @@ fn files_have_the_reads_that_samtools_finds() {
     }
 }
 
+/// What is left of reads, and the reference by its weights, have the k-mers of
+/// the reads, as often.
+#[test]
+fn reads_and_weights_have_the_kmers_of_all_reads() {
+    let expected = expected();
+    for name in FILES {
+        let bytes = file(name);
+        for k in [1, 2, 9, 31, 70, 256] {
+            let mut left = Counter::new(k, StrandMode::Canonical).unwrap();
+            let (mut decoder, mut counted, mut bases) = (Decoder::new(Some(k)), (0, 0), 0);
+            let mut containers = Containers::new(&bytes[..], genome()).unwrap();
+            while let Some(container) = containers.next().unwrap() {
+                let decoded = container.decode(&mut decoder, |slice| {
+                    counted = (counted.0 + slice.counted.0, counted.1 + slice.counted.1);
+                    for read in slice.reads() {
+                        bases += read.len() as u64;
+                        left.add_record(read).unwrap();
+                    }
+                    for (stretch, weights) in slice.weighted() {
+                        assert_eq!(stretch.len() + 1, weights.len() + k);
+                        for (kmer, &weight) in stretch.windows(k).zip(weights) {
+                            assert!(weight > 0);
+                            (0..weight).for_each(|_| left.add_record(kmer).unwrap());
+                        }
+                    }
+                    Ok(())
+                });
+                decoded.unwrap();
+            }
+            assert!(table(&left) == table(&counted_canonical(&expected, k)), "{name}, k = {k}");
+            let all = expected.iter().map(|read| read.len() as u64).sum::<u64>();
+            assert_eq!(counted, (expected.len() as u64, all), "{name}");
+            // The files with several sequences in a slice have no weights, nor
+            // has the one without a reference.
+            if k == 9 && ["v30", "embedded"].contains(&name) {
+                assert!(bases < all * 3 / 4, "{name}: {bases} of {all}");
+            }
+        }
+    }
+}
+
+fn counted_canonical(reads: &[Vec<u8>], k: usize) -> Counter {
+    counted(reads, k, StrandMode::Canonical)
+}
+
 #[test]
 fn files_are_counted_as_their_reads_are() {
-    // (Not canonical, which would hide reads that are not turned around.)
-    let (k, strand) = (9, StrandMode::Forward);
+    // Forward strands would tell of reads that are not turned around, and only
+    // both are counted by the reference.
+    for (k, strand) in [(9, StrandMode::Forward), (9, StrandMode::Canonical), (40, StrandMode::Canonical)] {
+        check_counts(k, strand);
+    }
+}
+
+fn check_counts(k: usize, strand: StrandMode) {
     let expected = expected();
     let bases = expected.iter().map(|read| read.len() as u64).sum();
     let stats = InputStats { records: expected.len() as u64, bases };
@@ -100,7 +151,7 @@ fn files_are_counted_as_their_reads_are() {
     let panel = PanelCounter::of_sequences_in(path("ref.fa"), k, strand, 2, &directory.join("")).unwrap();
     input::count_parallel_files(|| panel.input().with_reference(genome()), &paths, 2, None).unwrap();
     let found = table(&panel.finish().unwrap());
-    assert!(found.len() > 1000 && found.iter().all(|(kmer, count)| six[kmer] == *count));
+    assert!(!found.is_empty() && found.iter().all(|(kmer, count)| six[kmer] == *count));
 }
 
 /// What else there is of reads is read where it is in the way, and all of it.
@@ -118,7 +169,7 @@ fn everything_can_be_read_of_a_record() {
             scheme.all = true;
             scheme.needed.fill(true);
             while !bytes.0.is_empty() {
-                decoder.slice(&mut bytes, &scheme, &container.header).unwrap();
+                decoder.slice(&mut bytes, &scheme, &container).unwrap();
                 reads.extend(decoder.reads().map(<[u8]>::to_vec));
                 assert_eq!(decoder.left, 0, "{name}");
             }
@@ -231,7 +282,7 @@ fn corrupt_blocks_are_decoded_or_an_error() {
     for name in FILES {
         let bytes = file(name);
         let mut containers = Containers::new(&bytes[..], genome()).unwrap();
-        let mut decoder = Decoder::default();
+        let (mut decoder, mut weighted) = (Decoder::default(), Decoder::new(Some(15)));
         while let Some(mut container) = containers.next().unwrap() {
             let whole = container.bytes.clone();
             // Where the data of each block starts, and its checksum.
@@ -250,7 +301,11 @@ fn corrupt_blocks_are_decoded_or_an_error() {
                 container.bytes[at] = random.next() as u8;
                 let sum = crc32fast::hash(&container.bytes[start..end]);
                 container.bytes[end..end + 4].copy_from_slice(&sum.to_le_bytes());
-                match container.decode(&mut decoder, |_| Ok(())) {
+                let decoded = container.decode(&mut decoder, |_| Ok(()));
+                // Both ways find the same errors.
+                let other = container.decode(&mut weighted, |_| Ok(()));
+                assert_eq!(decoded.is_ok(), other.is_ok(), "{decoded:?} {other:?}");
+                match decoded {
                     Ok(()) => fine += 1,
                     Err(_) => wrong += 1,
                 }

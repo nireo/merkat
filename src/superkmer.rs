@@ -380,6 +380,8 @@ impl Packed for Scratches {
 pub(crate) struct Run<'a> {
     pub(crate) bin: usize,
     pub(crate) kmers: usize,
+    /// Whether it is stored on the other strand than that of the sequence.
+    pub(crate) flipped: bool,
     packed: &'a [u8; PACKED],
     at: usize,
 }
@@ -570,7 +572,10 @@ pub(crate) fn record_bytes(kmers: usize, k: usize) -> usize {
 /// Set in the first byte of a mark, which is that of no record: those have
 /// their number of k-mers there, less one.
 const MARK: u8 = 0x80;
-const _: () = assert!(MAX_RUN <= MARK as usize);
+/// Set in the first byte of a record that is weighted: after its bases it has a
+/// byte for each of its k-mers, how often that occurs.
+pub(crate) const WEIGHTED: u8 = 0x40;
+const _: () = assert!(MAX_RUN <= WEIGHTED as usize && WEIGHTED < MARK);
 /// Bytes of a mark.
 pub(crate) const MARK_BYTES: usize = 5;
 
@@ -704,6 +709,7 @@ impl Cutter {
                     Run {
                         bin,
                         kmers,
+                        flipped,
                         packed: reversed,
                         at: reversed_length - start - (kmers + self.k - 1),
                     }
@@ -711,6 +717,7 @@ impl Cutter {
                     Run {
                         bin,
                         kmers,
+                        flipped,
                         packed,
                         at: start,
                     }

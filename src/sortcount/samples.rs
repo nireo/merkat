@@ -77,7 +77,7 @@ impl<const R: usize> SampleRecords<R> {
     #[inline(never)]
     pub(crate) fn add_block(&mut self, block: &[u8], k: usize) -> io::Result<()> {
         vectorized!(_simd => {
-            for_each_marked::<R, true>(block, k, |sample, kmers, words| {
+            for_each_marked::<R>(block, k, |sample, kmers, words| {
                 match sample {
                     Some(sample) => self.stretches.push((self.numbers.len(), sample)),
                     None => {

@@ -25,7 +25,7 @@
 
 use std::io;
 
-use super::{Keys, LARGE_BUCKET, Update, Updates, divide, insertion_sort, reverse_bases};
+use super::{Keys, LARGE_BUCKET, Times, Update, Updates, divide, insertion_sort, reverse_bases};
 use crate::Error;
 use crate::convert::first_bits;
 use crate::sink::{Output, push_words_row};
@@ -209,7 +209,7 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
         updates: &mut Updates<Self, R>,
         words: &[u64; R],
         kmers: usize,
-        copies: u64,
+        times: impl Times,
     ) -> Result<(), Error> {
         const { assert!(R >= (MAX_RUN + 32 * N - 1).div_ceil(32)) };
         let (k, top) = (updates.keys.k, updates.keys.top);
@@ -245,8 +245,8 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
         let mut chunk = 0;
         loop {
             let mut bases = after(chunk);
-            for _ in 0..left.min(32) {
-                updates.emit::<CANONICAL, RARE>(&forward, &reverse, copies)?;
+            for place in 0..left.min(32) {
+                updates.emit::<CANONICAL, RARE>(&forward, &reverse, times.of(32 * chunk + place))?;
                 let base = bases >> 62;
                 bases <<= 2;
                 for index in 0..N - 1 {

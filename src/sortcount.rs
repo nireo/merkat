@@ -29,7 +29,7 @@ pub(crate) use samples::{Copies, SampleCount, SampleRecords};
 use crate::histogram::Tally;
 use crate::simd::vectorized;
 use crate::sink::{Output, push_mixed_rows};
-use crate::superkmer::{MARK_BYTES, MAX_K, MAX_RUN, read_mark, record_bytes};
+use crate::superkmer::{MARK_BYTES, MAX_K, MAX_RUN, WEIGHTED, read_mark, record_bytes};
 use crate::table::{Buckets, Mixer, key_bits};
 use crate::{CountFilter, Error, invalid};
 
@@ -98,31 +98,48 @@ fn for_each_record<const R: usize>(
     k: usize,
     mut visit: impl FnMut(usize, &[u64; R]) -> Result<(), Error>,
 ) -> io::Result<()> {
-    for_each_marked::<R, false>(block, k, |_, kmers, words| visit(kmers, words))
+    for_each_kind::<R, false, false>(block, k, |_, kmers, words, _| visit(kmers, words))
 }
 
-/// The same, of a block with marks of samples, if `MARKED`: each is given to
-/// `visit` as the sample, instead of a record.
+/// The same, of a block with marks of samples: each is given to `visit` as the
+/// sample, instead of a record.
 #[inline(always)]
-fn for_each_marked<const R: usize, const MARKED: bool>(
+fn for_each_marked<const R: usize>(
     block: &[u8],
     k: usize,
     mut visit: impl FnMut(Option<u32>, usize, &[u64; R]) -> Result<(), Error>,
+) -> io::Result<()> {
+    for_each_kind::<R, true, false>(block, k, |sample, kmers, words, _| visit(sample, kmers, words))
+}
+
+/// The same, of a block that may have marks, if `MARKED`, and weighted records,
+/// if `WEIGHTS`, of which `visit` is given the weights: others have none.
+#[inline(always)]
+fn for_each_kind<const R: usize, const MARKED: bool, const WEIGHTS: bool>(
+    block: &[u8],
+    k: usize,
+    mut visit: impl FnMut(Option<u32>, usize, &[u64; R], &[u8]) -> Result<(), Error>,
 ) -> io::Result<()> {
     debug_assert!(R >= (MAX_RUN + k - 1).div_ceil(32));
     let end = block.len() - RECORD_SLACK;
     let mut at = 0;
     while at < end {
         if MARKED && let Some(sample) = read_mark(&block[at..]) {
-            visit(Some(sample), 0, &[0; R])?;
+            visit(Some(sample), 0, &[0; R], &[])?;
             at += MARK_BYTES;
             continue;
         }
         // SAFETY: `at` is in bounds.
-        let kmers = usize::from(unsafe { *block.get_unchecked(at) } & (MAX_RUN - 1) as u8) + 1;
-        let next = at + record_bytes(kmers, k);
+        let first = unsafe { *block.get_unchecked(at) };
+        let kmers = usize::from(first & (MAX_RUN - 1) as u8) + 1;
+        let mut next = at + record_bytes(kmers, k);
+        let mut weights = &[][..];
+        if WEIGHTS && first & WEIGHTED != 0 {
+            weights = weights_at(block, next, kmers)?;
+            next += kmers;
+        }
         if next > end {
-            return Err(invalid("truncated record in the temporary bin file"));
+            return Err(truncated());
         }
         // SAFETY: a record starts before `end`. Its bases take at least
         // `8 (R - 3) + 1` bytes, as `R` words hold the longest record of k
@@ -131,10 +148,42 @@ fn for_each_marked<const R: usize, const MARKED: bool>(
             let bases = block.as_ptr().add(at + 1 + 8 * index);
             u64::from_be(bases.cast::<u64>().read_unaligned())
         });
-        visit(None, kmers, &words)?;
+        visit(None, kmers, &words, weights)?;
         at = next;
     }
     Ok(())
+}
+
+#[cold]
+fn truncated() -> io::Error {
+    invalid("truncated record in the temporary bin file")
+}
+
+/// The weights of the `kmers` k-mers of a record whose bases end at `at`.
+#[inline(always)]
+fn weights_at(block: &[u8], at: usize, kmers: usize) -> io::Result<&[u8]> {
+    block.get(at..at + kmers).ok_or_else(truncated)
+}
+
+/// How often each k-mer of a record occurs, by its place there.
+pub(crate) trait Times: Copy {
+    fn of(self, kmer: usize) -> u64;
+}
+
+/// All as often.
+impl Times for u64 {
+    #[inline(always)]
+    fn of(self, _: usize) -> u64 {
+        self
+    }
+}
+
+/// As the weights say.
+impl Times for &[u8] {
+    #[inline(always)]
+    fn of(self, kmer: usize) -> u64 {
+        u64::from(self[kmer])
+    }
 }
 
 /// How the k-mers of records are made keys that updates are sorted by:
@@ -166,13 +215,14 @@ pub(crate) trait Keys: Copy + Send + Sync {
         counts: &[u64],
         output: &mut Output<'_>,
     ) -> io::Result<()>;
-    /// Add `copies` occurrences of each of the `kmers` k-mers of a record. If
-    /// `RARE`, only those of the pass, and more copies than a weight holds.
+    /// Add each of the `kmers` k-mers of a record as many `times` as it occurs.
+    /// If `RARE`, only those of the pass, and more times than an update's
+    /// weight holds.
     fn expand<const R: usize, const CANONICAL: bool, const RARE: bool>(
         updates: &mut Updates<Self, R>,
         words: &[u64; R],
         kmers: usize,
-        copies: u64,
+        times: impl Times,
     ) -> Result<(), Error>;
 }
 
@@ -345,7 +395,7 @@ impl Keys for Mixed {
         updates: &mut Updates<Self, R>,
         words: &[u64; R],
         kmers: usize,
-        copies: u64,
+        times: impl Times,
     ) -> Result<(), Error> {
         let Self { k, mixer } = updates.keys;
         let mask = u64::MAX >> (64 - 2 * k);
@@ -360,7 +410,6 @@ impl Keys for Mixed {
         let weight_bits = updates.weight_bits;
         let low_bits = 64 - weight_bits;
         let heaviest = u64::MAX >> low_bits;
-        let weight = copies.min(heaviest);
         debug_assert!(kmers <= MAX_RUN && updates.groups.len() >= 1 << (key_bits(k) - low_bits));
         let mut left = kmers;
         let mut index = 0;
@@ -368,7 +417,8 @@ impl Keys for Mixed {
         let mut arena_ptr = updates.arena.as_mut_ptr();
         loop {
             let mut bases = after(index);
-            for _ in 0..left.min(32) {
+            for place in 0..left.min(32) {
+                let copies = times.of(32 * index + place);
                 let key = if CANONICAL {
                     forward.min(reverse)
                 } else {
@@ -388,7 +438,7 @@ impl Keys for Mixed {
                     }
                 }
                 // The group bits leave at the top.
-                let update = (mixed << weight_bits) | weight;
+                let update = (mixed << weight_bits) | copies.min(heaviest);
                 let g = (mixed >> low_bits) as usize;
                 // SAFETY: `g < updates.groups.len()`, and hoisting `groups_ptr`
                 // and `arena_ptr` avoids reloading both pointers and `group.next`
@@ -435,6 +485,8 @@ pub(crate) struct Updates<K: Keys = Mixed, const R: usize = 3> {
     groups: Vec<Group>,
     overflow: Vec<Vec<K::Update>>,
     overflowed: bool,
+    /// Whether blocks may have weighted records.
+    weighted: bool,
     /// Bits of a value that choose its group, and the low bits of an update
     /// that hold its weight.
     group_bits: u32,
@@ -472,6 +524,7 @@ impl<K: Keys, const R: usize> Updates<K, R> {
             groups: Vec::new(),
             overflow: Vec::new(),
             overflowed: false,
+            weighted: false,
             group_bits: 0,
             weight_bits: 0,
             heavy: Vec::new(),
@@ -529,6 +582,11 @@ impl<K: Keys, const R: usize> Updates<K, R> {
         (self.pass, self.passes) = (pass, passes);
     }
 
+    /// Whether the blocks that are added may have weighted records.
+    pub(crate) fn set_weighted(&mut self, weighted: bool) {
+        self.weighted = weighted;
+    }
+
     /// Which keys are counted: the pass, and how many there are.
     pub(crate) fn pass(&self) -> (u64, u64) {
         (self.pass, self.passes)
@@ -576,20 +634,42 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     }
 
     /// Add the k-mers of every record of `block` (see [`RECORD_SLACK`]), each
-    /// once.
+    /// once, or as often as its weight says.
     // Its loop over records is compiled once, with all it does of each.
     #[inline(never)]
     pub(crate) fn add_block(&mut self, block: &[u8]) -> io::Result<()> {
+        if self.weighted {
+            return self.add_weighted_block(block);
+        }
         vectorized!(_simd => {
             for_each_record(block, self.keys.k(), |kmers, words| self.add(words, kmers, 1))
         })
     }
 
+    #[inline(never)]
+    fn add_weighted_block(&mut self, block: &[u8]) -> io::Result<()> {
+        vectorized!(_simd => {
+            for_each_kind::<R, false, true>(block, self.keys.k(), |_, kmers, words, weights| {
+                match weights.is_empty() {
+                    true => self.add(words, kmers, 1),
+                    false => self.add_weighted(words, weights),
+                }
+            })
+        })
+    }
+
     /// Add every record of `block` (see [`RECORD_SLACK`]) to `merger`, and
-    /// the k-mers of those that it has no more room for.
+    /// the k-mers of those that it has no more room for, and of weighted ones.
+    pub(crate) fn merge_block(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
+        match self.weighted {
+            true => self.merge_kind::<true>(merger, block),
+            false => self.merge_kind::<false>(merger, block),
+        }
+    }
+
     // Its loop over records is compiled once, with all it does of each.
     #[inline(never)]
-    pub(crate) fn merge_block(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
+    fn merge_kind<const WEIGHTS: bool>(&mut self, merger: &mut Merger<R>, block: &[u8]) -> io::Result<()> {
         let k = self.keys.k();
         vectorized!(_simd => {
             if R == 3 {
@@ -600,15 +680,25 @@ impl<K: Keys, const R: usize> Updates<K, R> {
                 let mut at = 0;
                 while at < end {
                     // SAFETY: `at < end`, and `RECORD_SLACK == 32` follows `end`.
-                    let kmers =
-                        usize::from(unsafe { *block.get_unchecked(at) } & (MAX_RUN - 1) as u8) + 1;
+                    let first = unsafe { *block.get_unchecked(at) };
+                    let kmers = usize::from(first & (MAX_RUN - 1) as u8) + 1;
                     let next = at + record_bytes(kmers, k);
                     if next > end {
-                        return Err(invalid("truncated record in the temporary bin file"));
+                        return Err(truncated());
                     }
                     let bases_ptr = unsafe { block.as_ptr().add(at + 1) };
                     let w0 = unsafe { u64::from_be(bases_ptr.cast::<u64>().read_unaligned()) };
                     let w1 = unsafe { u64::from_be(bases_ptr.add(8).cast::<u64>().read_unaligned()) };
+                    if WEIGHTS && first & WEIGHTED != 0 {
+                        let weights = weights_at(block, next, kmers)?;
+                        // SAFETY: the slack follows, as above.
+                        let w2 = unsafe { u64::from_be(bases_ptr.add(16).cast::<u64>().read_unaligned()) };
+                        let mut words = [0u64; R];
+                        (words[0], words[1], words[2]) = (w0, w1, w2);
+                        self.add_weighted(&words, weights)?;
+                        at = next + kmers;
+                        continue;
+                    }
                     if kmers + k - 1 <= 64 {
                         let entry = Entry::<2>::new(&[w0, w1], kmers, k);
                         merger.add2(entry, |entry| self.add_merged2(entry))?;
@@ -625,7 +715,10 @@ impl<K: Keys, const R: usize> Updates<K, R> {
                 }
                 Ok(())
             } else {
-                for_each_record(block, k, |kmers, words| {
+                for_each_kind::<R, false, WEIGHTS>(block, k, |_, kmers, words, weights| {
+                    if WEIGHTS && !weights.is_empty() {
+                        return self.add_weighted(words, weights);
+                    }
                     let entry = Entry::new(words, kmers, k);
                     merger.add(entry, |entry| self.add_merged(entry))
                 })
@@ -655,6 +748,20 @@ impl<K: Keys, const R: usize> Updates<K, R> {
             K::expand::<R, true, false>(self, words, kmers, copies)
         } else {
             K::expand::<R, false, false>(self, words, kmers, copies)
+        }
+    }
+
+    /// Add the k-mers of a weighted record, as often as its weights say.
+    #[inline(always)]
+    fn add_weighted(&mut self, words: &[u64; R], weights: &[u8]) -> Result<(), Error> {
+        let kmers = weights.len();
+        self.added += kmers as u64;
+        let most = weights.iter().fold(0, |most, &weight| most.max(weight));
+        debug_assert!(self.canonical, "only sequence of both strands is weighted");
+        if u64::from(most) >> self.weight_bits != 0 || self.passes > 1 {
+            K::expand::<R, true, true>(self, words, kmers, weights)
+        } else {
+            K::expand::<R, true, false>(self, words, kmers, weights)
         }
     }
 

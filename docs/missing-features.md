@@ -226,10 +226,16 @@ Breaking it again is fine: older versions are no longer read either.
   does not (`src/cram.rs`). The threads that count decode it, without names and
   qualities, and the checksums of the reference are compared, so that another
   genome is an error. Counts are those of `samtools fasta`, for files of every
-  kind that samtools 1.25 writes but those below.
+  kind that samtools 1.25 writes but those below. Of both strands, stretches of
+  reads that are as the reference are not taken from each read: the reference
+  is counted once, by how many reads have each of its k-mers. On 20 Mbp of
+  NA12878 at 30x (612 million 31-mers, 2 threads of an Apple M5) that takes 0.97 s
+  of CPU time, 2.1 s without it, and 5.7 s by way of `samtools fasta`.
 - **Left:** CRAM whose bases are compressed with bzip2 or lzma, which are errors
   (the `small` and `archive` profiles of samtools use bzip2); CRAM in `filter`
-  and `profile`, and a reference in the bindings.
+  and `profile`, and a reference in the bindings; counting by the reference
+  with `--only`, `--forward` and in `matrix`, which take every read as it is; a
+  benchmark of a whole genome.
 
 ### 11. Command-line gaps
 

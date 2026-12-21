@@ -334,6 +334,21 @@ pub(crate) trait Backend: Send + Sync + 'static {
         turn: usize,
     ) -> Result<(), Error>;
 
+    /// Whether [`Self::count_weighted`] can be asked for.
+    fn takes_weights(&self) -> bool {
+        false
+    }
+
+    /// Count the k-mers of stretches of sequence of only A, C, G and T, each
+    /// k-mer as many times as its weight says, which is not zero.
+    fn count_weighted<'r>(
+        &self,
+        _stretches: impl Iterator<Item = (&'r [u8], &'r [u32])>,
+        _buffers: &mut Self::Buffers,
+    ) -> Result<(), Error> {
+        unreachable!("it takes no weights")
+    }
+
     /// Hand over whatever a finishing worker still holds in `buffers`.
     fn flush(&self, _buffers: &mut Self::Buffers) -> Result<(), Error> {
         Ok(())
@@ -553,8 +568,16 @@ impl<B: Backend> Workers<B> {
                             }
                         }
                         Work::Cram(task, sample) => {
-                            let decoder = decoder.get_or_insert_default();
-                            task.run(decoder, |slice| shared.count(slice.reads(), sample, &mut buffers, turn))?;
+                            let decoder = decoder.get_or_insert_with(|| {
+                                Box::new(cram::Decoder::new(shared.takes_weights().then_some(k)))
+                            });
+                            task.run(decoder, |slice| {
+                                shared.count(slice.reads(), sample, &mut buffers, turn)?;
+                                match shared.takes_weights() {
+                                    true => shared.count_weighted(slice.weighted(), &mut buffers),
+                                    false => Ok(()),
+                                }
+                            })?;
                         }
                     }
                     turn = turn.wrapping_add(1);

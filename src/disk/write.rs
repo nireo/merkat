@@ -78,7 +78,7 @@ impl DiskCounts {
     /// Does not flush; failures may leave partial output.
     pub fn write_kmc(self, mut prefixes: impl Write, mut suffixes: impl Write) -> io::Result<Summary> {
         // Every k-mer of the input may be a distinct one, and of any count.
-        let (k, kmers, width) = (self.k, self.kmers(), self.k.div_ceil(32) + 1);
+        let (k, kmers, width) = (self.k, self.updates(), self.k.div_ceil(32) + 1);
         let start = |_: &Summary, suffixes: &mut dyn Write| {
             KmcWriter::new(k, self.strand, kmers, u64::MAX, self.filter, suffixes)
         };
@@ -252,7 +252,7 @@ impl DiskCounts {
         long: impl Fn(&E, &[u64], &mut Output<'_>) -> io::Result<()> + Sync,
     ) -> io::Result<(Summary, E)> {
         let (memory, threads, directory) = (self.memory, self.threads, &self.spill.directory);
-        let kmers = self.kmers();
+        let kmers = self.updates();
         let hold = if self.temporary_bytes() == 0 { memory / 4 } else { 0 };
         let reserved = |in_memory| if in_memory { memory / 2 } else { memory / 8 + hold };
         if self.k <= 32 {
