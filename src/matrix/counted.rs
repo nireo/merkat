@@ -4,6 +4,7 @@
 
 use std::io::{self, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use super::{
     Choices, Encoder, Key, MatrixLayout, MatrixSummary, Packed, Whole, Wide, add_name, tsv_header,
@@ -12,7 +13,7 @@ use super::{
 use crate::disk::{DiskCounter, DiskCounts};
 use crate::input::{InputStats, count_sample_files};
 use crate::table::{Mixer, SEED, key_bits};
-use crate::{ParallelInput, StrandMode, refused};
+use crate::{ParallelInput, Reference, StrandMode, refused};
 
 /// Counts the k-mers of several samples at once, each on its own, for a matrix
 /// of their counts: the same as [`Matrix`](super::Matrix) makes of a database
@@ -38,6 +39,7 @@ use crate::{ParallelInput, StrandMode, refused};
 pub struct MatrixCounter {
     counter: DiskCounter,
     names: Vec<String>,
+    reference: Option<Arc<Reference>>,
 }
 
 impl MatrixCounter {
@@ -54,7 +56,14 @@ impl MatrixCounter {
         Ok(Self {
             counter: DiskCounter::start(k, strand, threads, memory, directory, true)?,
             names: Vec::new(),
+            reference: None,
         })
+    }
+
+    /// Read CRAM files with the genome that they were compressed against.
+    pub fn with_reference(mut self, reference: Option<Arc<Reference>>) -> Self {
+        self.reference = reference;
+        self
     }
 
     /// Add a sample, the next column, and return its number. It is named as
@@ -81,12 +90,12 @@ impl MatrixCounter {
     /// [`ParallelCounter::input`](crate::ParallelCounter::input).
     pub fn input(&self, sample: usize) -> io::Result<ParallelInput<'_>> {
         let sample = self.check(sample)?;
-        let mut input = self.counter.input();
+        let mut input = self.counter.input().with_reference(self.reference.clone());
         input.set_sample(sample)?;
         Ok(input)
     }
 
-    /// Stream FASTA, FASTQ or BAM records from files, each of the sample of
+    /// Stream FASTA, FASTQ, BAM or CRAM records from files, each of the sample of
     /// the number beside it, using up to `readers` threads that read files at
     /// once, and detecting gzip compression from content. A sample may have
     /// any number of files.
@@ -99,7 +108,8 @@ impl MatrixCounter {
             self.check(*sample)?;
         }
         let paths: Vec<&Path> = files.iter().map(|(_, path)| path.as_ref()).collect();
-        count_sample_files(|| self.counter.input(), &paths, |index| files[index].0 as u32, readers, None)
+        let input = || self.counter.input().with_reference(self.reference.clone());
+        count_sample_files(input, &paths, |index| files[index].0 as u32, readers, None)
             .map_err(|error| self.counter.why(error))
     }
 

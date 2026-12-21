@@ -1,8 +1,8 @@
-//! Streaming FASTA/FASTQ/BAM input with automatic gzip detection and concurrent
-//! decompression.
+//! Streaming FASTA/FASTQ/BAM/CRAM input with automatic gzip detection and
+//! concurrent decompression.
 //!
-//! What a file is, its first bytes say: gzip or not, and FASTA, FASTQ or BAM
-//! (see [`crate::bam`]) once it is decompressed. Members of BGZF, as BAM files
+//! What a file is, its first bytes say: gzip or not, and FASTA, FASTQ, BAM (see
+//! [`crate::bam`]) or CRAM (see [`crate::cram`]) once it is decompressed. Members of BGZF, as BAM files
 //! and `bgzip` have them, are decompressed on several threads also from a pipe
 //! (see [`crate::bgzf`]); another gzip file if it is one that is large enough
 //! (see [`crate::pargz`]), and otherwise on one thread. A large file that is not
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use crate::parallel::Parsed;
 use crate::{pargz, plain};
 use crate::files::about;
-use crate::{Counter, ParallelInput, bam, bgzf, gzip, invalid, refused};
+use crate::{Counter, ParallelInput, Reference, bam, bgzf, cram, gzip, invalid, refused};
 
 const BUFFER_SIZE: usize = 64 * 1024;
 /// Input read buffer. Larger reads mean fewer syscalls and fewer FASTQ
@@ -137,7 +137,7 @@ struct SmallFiles {
     chunk: Vec<u8>,
 }
 
-/// Streams one or more FASTA/FASTQ/BAM readers or files into a serial [`Counter`]
+/// Streams one or more FASTA/FASTQ/BAM/CRAM readers or files into a serial [`Counter`]
 /// or a [`ParallelInput`] producer, with optional periodic progress callbacks.
 pub struct Stream<'a, 'p> {
     counter: CountSink<'a>,
@@ -151,6 +151,8 @@ pub struct Stream<'a, 'p> {
     decoders: usize,
     /// Concurrent file-reading streams sharing the counter.
     readers: usize,
+    /// The genome that CRAM files were compressed against.
+    reference: Option<Arc<Reference>>,
     small: SmallFiles,
 }
 
@@ -171,8 +173,8 @@ impl<'a, 'p> Stream<'a, 'p> {
 
     /// Create a stream that feeds a [`ParallelInput`] producer.
     pub fn parallel(input: ParallelInput<'a>) -> Self {
-        let decoders = input.decoders();
-        Self::with_sink(CountSink::Parallel(input), decoders)
+        let (decoders, reference) = (input.decoders(), input.reference());
+        Self::with_sink(CountSink::Parallel(input), decoders).with_reference(reference)
     }
 
     fn with_sink(counter: CountSink<'a>, decoders: usize) -> Self {
@@ -187,6 +189,7 @@ impl<'a, 'p> Stream<'a, 'p> {
             source: None,
             decoders,
             readers: 1,
+            reference: None,
             small: SmallFiles::default(),
         }
     }
@@ -195,6 +198,12 @@ impl<'a, 'p> Stream<'a, 'p> {
     fn with_readers(mut self, readers: usize) -> Self {
         self.readers = readers.max(1);
         self.decoders = (self.decoders / self.readers).max(1);
+        self
+    }
+
+    /// Read CRAM files with the genome that they were compressed against.
+    pub fn with_reference(mut self, reference: Option<Arc<Reference>>) -> Self {
+        self.reference = reference;
         self
     }
 
@@ -210,13 +219,13 @@ impl<'a, 'p> Stream<'a, 'p> {
         self
     }
 
-    /// Read FASTA, FASTQ or BAM input from `reader`, auto-detecting it and
+    /// Read FASTA, FASTQ, BAM or CRAM input from `reader`, auto-detecting it and
     /// gzip from the content rather than a file extension.
     pub fn add_reader<R: Read + Send + 'static>(&mut self, reader: R) -> io::Result<()> {
         count_reader(reader, self)
     }
 
-    /// Open `path` and read FASTA, FASTQ or BAM input from it, auto-detecting
+    /// Open `path` and read FASTA, FASTQ, BAM or CRAM input from it, auto-detecting
     /// it and gzip from content. Errors are prefixed with `path`, unless they
     /// are of the threads that count, which has nothing to do with the file.
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
@@ -343,7 +352,7 @@ fn concurrent_file(path: &Path) -> bool {
     !descriptor_alias(&resolved) && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Count FASTA/FASTQ/BAM files into parallel producers created by `input`, using
+/// Count FASTA/FASTQ/BAM/CRAM files into parallel producers created by `input`, using
 /// up to `readers` concurrent file-reading threads when every path is a regular
 /// file.
 ///
@@ -749,10 +758,13 @@ fn decode_chunks<R: Read>(
 /// on a thread of their own.
 pub(crate) fn decoded(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Send>> {
     let mut decoded = decompressed(path, decoders)?;
-    Ok(match decoded.fill_buf()?.first() == Some(&bam::MAGIC[0]) {
-        true => Box::new(bam::Fastq::new(decoded)?),
-        false => decoded,
-    })
+    match decoded.fill_buf()?.first() {
+        Some(b'B') => Ok(Box::new(bam::Fastq::new(decoded)?)),
+        Some(b'C') => Err(invalid(
+            "CRAM files can be counted, but not read here yet: 'samtools fastq' writes their reads",
+        )),
+        _ => Ok(decoded),
+    }
 }
 
 fn decompressed(path: &Path, decoders: usize) -> io::Result<Box<dyn BufRead + Send>> {
@@ -1632,7 +1644,7 @@ fn count_decoded_pargz(
 }
 
 /// What is wrong with a file that is none of those that are read.
-pub(crate) const NO_HEADER: &str = "line 1: expected a FASTA '>' or FASTQ '@' header, or BAM";
+pub(crate) const NO_HEADER: &str = "line 1: expected a FASTA '>' or FASTQ '@' header, BAM or CRAM";
 
 fn count<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()> {
     let mut lines = Lines { reader, number: 0 };
@@ -1644,10 +1656,52 @@ fn count<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()>
             counting.start_record()?;
             counting.sequence(bases)
         }),
+        Some(b'C') => cram(lines.reader, counting),
         _ => Err(invalid(NO_HEADER)),
     };
     result?;
     counting.flush()
+}
+
+/// Count a CRAM file, which the threads that count decode, if there are any.
+fn cram<R: BufRead>(reader: R, counting: &mut Stream<'_, '_>) -> io::Result<()> {
+    let mut containers = cram::Containers::new(reader, counting.reference.clone())?;
+    if let CountSink::Serial(_) = &counting.counter {
+        let mut decoder = cram::Decoder::default();
+        while let Some(container) = containers.next()? {
+            container.decode(&mut decoder, |slice| {
+                slice.reads().try_for_each(|bases| {
+                    counting.start_record()?;
+                    counting.sequence(bases)
+                })
+            })?;
+        }
+        return Ok(());
+    }
+    let (records, bases) = (counting.records, counting.bases);
+    let progress = Arc::new(cram::Progress::default());
+    // What is wrong with a container matters more than what comes after it.
+    let mut rest = Ok(());
+    while let Some(counted) = progress.counted() {
+        (counting.records, counting.bases) = (records + counted.0, bases + counted.1);
+        rest = counting.report();
+        let CountSink::Parallel(input) = &counting.counter else { unreachable!("it was") };
+        let submit = |container| Ok(input.submit_cram(cram::Task::new(container, &progress))?);
+        match rest.and_then(|()| containers.next()) {
+            Ok(Some(container)) => rest = submit(container),
+            Ok(None) => {
+                rest = Ok(());
+                break;
+            }
+            Err(error) => rest = Err(error),
+        }
+        if rest.is_err() {
+            break;
+        }
+    }
+    let counted = progress.finish()?;
+    (counting.records, counting.bases) = (records + counted.0, bases + counted.1);
+    rest
 }
 
 fn fasta<R: BufRead>(lines: &mut Lines<R>, counting: &mut Stream<'_, '_>) -> io::Result<()> {

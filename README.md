@@ -1,8 +1,8 @@
 # merkat
 
 merkat counts k-mers in DNA: every substring of length k, and how often it
-occurs. Counts are exact. It reads FASTA and FASTQ, gzipped or not, and BAM,
-and works from the command line, Rust, Python, R, C and C++.
+occurs. Counts are exact. It reads FASTA and FASTQ, gzipped or not, BAM and
+CRAM, and works from the command line, Rust, Python, R, C and C++.
 
 It is made for ordinary machines. It stays within the memory you give it, and
 puts what does not fit in a temporary file.
@@ -25,6 +25,9 @@ merkat count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
 
 # The reads of a BAM file, each once; also from a pipe
 merkat count -k 31 aligned.bam -o counts.tsv
+
+# Of a CRAM file, with the genome that it was compressed against
+merkat count -k 31 --reference genome.fa aligned.cram -o counts.tsv
 
 # To a database, within 4 GiB of memory; then back to text, and its histogram
 merkat count -k 31 --memory 4G --format binary reads.fastq.gz -o counts.merkat

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::bgzf;
+use crate::{bgzf, cram};
 use crate::pargz::read_full_at;
 use crate::{
     Convert, Database, DiskCounts, Dump, Filter, Format, ReadsSummary, StrandMode, Summary, fastk_paths,
@@ -273,9 +273,9 @@ pub fn write_file<T>(
     Ok(written)
 }
 
-/// Whether the file at `path` is BGZF, as BAM files are, but does not end with
-/// the empty block that such files do. It was probably cut short then, which
-/// nothing else says if that was between two blocks. What is no regular file,
+/// Whether the file at `path` is BGZF, as BAM files are, or CRAM, but does not
+/// end with the empty block or container that such files do. It was probably cut
+/// short then, which nothing else says if that was between two of them. What is no regular file,
 /// such as a pipe, is not looked at, and where another reads is left as it is.
 pub fn lacks_end(path: &Path) -> io::Result<bool> {
     if !std::fs::metadata(path)?.is_file() {
@@ -283,12 +283,19 @@ pub fn lacks_end(path: &Path) -> io::Result<bool> {
     }
     let file = File::open(path)?;
     let mut start = [0; bgzf::HEADER];
-    if read_full_at(&file, &mut start, 0)? < start.len() || bgzf::member_length(&start).is_none() {
+    let read = read_full_at(&file, &mut start, 0)?;
+    let length = file.metadata()?.len();
+    let last = |end: &mut [u8]| read_full_at(&file, end, length.saturating_sub(end.len() as u64));
+    if start.starts_with(&cram::MAGIC) {
+        let mut end = cram::END;
+        last(&mut end)?;
+        return Ok(end != cram::END);
+    }
+    if read < start.len() || bgzf::member_length(&start).is_none() {
         return Ok(false);
     }
     let mut end = [0; bgzf::EMPTY];
-    let at = file.metadata()?.len().saturating_sub(end.len() as u64);
-    read_full_at(&file, &mut end, at)?;
+    last(&mut end)?;
     Ok(!bgzf::is_empty_member(&end))
 }
 

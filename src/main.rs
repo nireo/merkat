@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -17,7 +18,7 @@ use merkat::input::{self, InputStats, Progress};
 use merkat::{
     Action, Convert, CountFilter, Counter, Database, DiskCounter, Dump, Filter, Format, Histogram,
     Limit, Matrix, MatrixCounter, PanelCounter, ParallelCounter,
-    ParallelInput, Profile, ReadsSummary, SetOperation, StrandMode,
+    ParallelInput, Profile, ReadsSummary, Reference, SetOperation, StrandMode,
 };
 use output::OutputFile;
 
@@ -26,7 +27,7 @@ const BUFFER_SIZE: usize = 64 * 1024;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Exact DNA k-mer counting with streaming FASTA/FASTQ/BAM input"
+    about = "Exact DNA k-mer counting with streaming FASTA/FASTQ/BAM/CRAM input"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,7 +36,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Count k-mers of FASTA, FASTQ or BAM files
+    /// Count k-mers of FASTA, FASTQ, BAM or CRAM files
     Count(CountArgs),
     /// Write a merkat database as TSV; errors may leave partial output
     Dump(DumpArgs),
@@ -163,6 +164,11 @@ struct CountArgs {
     /// unique k-mers, those in one place of all the sequences
     #[arg(long, requires = "only")]
     per_sequence: bool,
+    /// Genome that CRAM files were compressed against, a FASTA file that is not
+    /// compressed itself. Its index (.fai) is used if it is beside it. Another
+    /// genome than theirs is an error
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
     #[command(flatten)]
     resources: ResourceArgs,
     /// Concurrent input-file readers (bounded by input count)
@@ -200,10 +206,10 @@ struct CountArgs {
     /// Report periodic progress and a final summary on stderr
     #[arg(long)]
     progress: bool,
-    /// FASTA/FASTQ files, optionally gzip-compressed, or BAM files; '-' means
-    /// stdin, and '@FILE' the files that FILE lists, one per line. Of BAM files,
-    /// secondary and supplementary alignments are left out, so that every read
-    /// is counted once
+    /// FASTA/FASTQ files, optionally gzip-compressed, or BAM or CRAM files; '-'
+    /// means stdin, and '@FILE' the files that FILE lists, one per line. Of BAM
+    /// and CRAM files, secondary and supplementary alignments are left out, so
+    /// that every read is counted once
     #[arg(value_name = "INPUT", default_value = "-")]
     inputs: Vec<PathBuf>,
 }
@@ -370,7 +376,7 @@ samples that have most in common, such as genomes of a species.")]
 struct MatrixArgs {
     /// Databases, one for each sample, in the order of the columns: FILE, of
     /// a sample named after the file without its extension, or NAME=FILE. With
-    /// -k, FASTA, FASTQ or BAM files, of which several may have the same NAME
+    /// -k, FASTA, FASTQ, BAM or CRAM files, of which several may have the same NAME
     /// and are one sample; '@FILE' stands for those that FILE lists, one per
     /// line
     #[arg(value_name = "[NAME=]FILE", required = true)]
@@ -385,6 +391,10 @@ struct MatrixArgs {
     /// With -k, concurrent input-file readers (bounded by input count)
     #[arg(long, default_value_t = 2, value_parser = parse_threads, requires = "k")]
     readers: usize,
+    /// With -k, genome that CRAM files were compressed against, a FASTA file
+    /// that is not compressed itself
+    #[arg(long, value_name = "FASTA", requires = "k")]
+    reference: Option<PathBuf>,
     /// Output file; '-' means stdout
     #[arg(short, long)]
     output: PathBuf,
@@ -678,7 +688,7 @@ fn warn(warning: &str) -> io::Result<()> {
     writeln!(io::stderr().lock(), "merkat: warning: {warning}")
 }
 
-/// A thread that warns of BAM and other BGZF files that were probably cut
+/// A thread that warns of BAM, CRAM and other BGZF files that were probably cut
 /// short. It ends before this is dropped.
 struct Ends(Option<JoinHandle<()>>);
 
@@ -689,7 +699,7 @@ fn check_ends(inputs: &[PathBuf]) -> io::Result<Ends> {
     let check = move || {
         for path in inputs.iter().filter(|path| files::lacks_end(path).unwrap_or(false)) {
             let path = path.display();
-            let _ = warn(&format!("{path}: has no BGZF end marker, so it may have been cut short"));
+            let _ = warn(&format!("{path}: has no end marker, so it may have been cut short"));
         }
     };
     let thread = std::thread::Builder::new().name("ends".into()).spawn(check)?;
@@ -1150,7 +1160,9 @@ fn matrix_of_sequences(args: &MatrixArgs, k: usize, format: MatrixFormat) -> io:
     if paths.iter().any(|path| is_stdio(path)) {
         return Err(io::Error::other("samples are read from files, not '-'"));
     }
-    check_outputs(&paths, &[&args.output])?;
+    let all: Vec<PathBuf> = paths.iter().chain(&args.reference).cloned().collect();
+    check_outputs(&all, &[&args.output])?;
+    let reference = Genome::open(args.reference.as_deref())?;
     for path in paths.iter().filter(|path| path.is_file()) {
         if Format::of(path).is_ok() {
             let message = "expected sequences, not a database: leave out -k for a matrix of databases";
@@ -1161,7 +1173,8 @@ fn matrix_of_sequences(args: &MatrixArgs, k: usize, format: MatrixFormat) -> io:
     let resources = &args.resources;
     let strand = StrandMode::of(!args.forward);
     let (threads, directory) = (resources.threads, resources.directory());
-    let mut counter = MatrixCounter::new(k, strand, threads, resources.memory(), &directory)?;
+    let counter = MatrixCounter::new(k, strand, threads, resources.memory(), &directory)?;
+    let mut counter = counter.with_reference(reference.0);
     // The number of each named sample, as those may have several files.
     let mut known = HashMap::new();
     let mut inputs = Vec::with_capacity(files.len());
@@ -1318,15 +1331,17 @@ fn count(mut args: CountArgs) -> io::Result<()> {
     let outputs: Vec<&Path> = written.iter().chain(others).map(PathBuf::as_path).collect();
     // Open outputs only after all input has been read and validated.
     let read: Vec<PathBuf> = args.inputs.iter().chain(&args.only).cloned().collect();
-    check_outputs(&read, &outputs)?;
+    let all: Vec<PathBuf> = read.iter().chain(&args.reference).cloned().collect();
+    check_outputs(&all, &outputs)?;
+    let reference = Genome::open(args.reference.as_deref())?;
     let _ends = check_ends(&read)?;
     let started = Instant::now();
     let counted = if let Some(panel) = &args.only {
-        count_only(&args, panel)
+        count_only(&args, panel, &reference)
     } else if args.k <= DiskCounter::MAX_K {
-        count_by_sorting(&args)
+        count_by_sorting(&args, &reference)
     } else {
-        count_in_tables(&args)
+        count_in_tables(&args, &reference)
     };
     let counted = counted.map_err(|error| match error.kind() {
         // That is no failure in itself, but what else was wanted is not known.
@@ -1393,6 +1408,19 @@ impl CountArgs {
     }
 }
 
+/// The reference that CRAM files are read with, if there is one.
+struct Genome(Option<Arc<Reference>>);
+
+impl Genome {
+    fn open(path: Option<&Path>) -> io::Result<Self> {
+        Ok(Self(path.map(Reference::open).transpose()?.map(Arc::new)))
+    }
+
+    fn input<'a>(&self, input: ParallelInput<'a>) -> ParallelInput<'a> {
+        input.with_reference(self.0.clone())
+    }
+}
+
 /// What was read and counted, and how long that took.
 struct Counted {
     input: InputStats,
@@ -1403,7 +1431,7 @@ struct Counted {
 
 /// k <= `DiskCounter::MAX_K`: input is split into bins, which are counted one
 /// at a time.
-fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
+fn count_by_sorting(args: &CountArgs, reference: &Genome) -> io::Result<Counted> {
     let started = Instant::now();
     let threads = args.resources.threads;
     let counter = DiskCounter::new(
@@ -1413,7 +1441,7 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
         args.resources.memory(),
         &args.resources.directory(),
     )?;
-    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)
+    let input = count_files(|| reference.input(counter.input()), &args.inputs, args.readers, args.progress)
         .map_err(|error| counter.why(error))?;
     // The reader threads are done; give their cores to counting, unless there
     // should be just one thread.
@@ -1449,13 +1477,13 @@ fn count_by_sorting(args: &CountArgs) -> io::Result<Counted> {
 }
 
 /// Longer k: every distinct k-mer is held in hash tables.
-fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
+fn count_in_tables(args: &CountArgs, reference: &Genome) -> io::Result<Counted> {
     if args.resources.memory.is_some() {
         let most = DiskCounter::MAX_K;
         return Err(io::Error::other(format!("--memory supports k from 1 to {most}")));
     }
     let counter = ParallelCounter::new(args.k, args.strand(), args.resources.threads)?;
-    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let input = count_files(|| reference.input(counter.input()), &args.inputs, args.readers, args.progress)?;
     let (counter, phases) = counter.finish_with_stats()?;
     let output_started = Instant::now();
     let summary = write_counter(args, counter)?;
@@ -1472,7 +1500,7 @@ fn count_in_tables(args: &CountArgs) -> io::Result<Counted> {
 }
 
 /// Only the k-mers of a panel are counted, in the memory that it takes.
-fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
+fn count_only(args: &CountArgs, panel: &Path, reference: &Genome) -> io::Result<Counted> {
     if args.resources.memory.is_some() {
         return Err(io::Error::other("--only keeps the panel in memory, and nothing else: leave out --memory"));
     }
@@ -1509,7 +1537,7 @@ fn count_only(args: &CountArgs, panel: &Path) -> io::Result<Counted> {
         )));
     }
     let loading = started.elapsed();
-    let input = count_files(|| counter.input(), &args.inputs, args.readers, args.progress)?;
+    let input = count_files(|| reference.input(counter.input()), &args.inputs, args.readers, args.progress)?;
     let counting = started.elapsed() - loading;
     // Rows of the k-mers that were not seen are of a count below one.
     let filter = CountFilter {

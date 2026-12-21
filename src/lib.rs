@@ -9,6 +9,7 @@ mod bam;
 mod bgzf;
 mod block;
 mod convert;
+mod cram;
 pub mod database;
 mod disk;
 mod dump;
@@ -38,6 +39,7 @@ mod table_wide;
 #[cfg(test)]
 mod testing;
 
+pub use cram::Reference;
 pub use convert::{Convert, Format, Hetmers, fastk_paths, kmc_paths};
 pub use database::Summary;
 #[doc(hidden)]

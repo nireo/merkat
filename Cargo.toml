@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 # What CI builds and tests with (RUST_VERSION in .github/workflows/ci.yml).
 rust-version = "1.95"
-description = "Fast, exact k-mer counting for DNA: FASTA, FASTQ and BAM to counts, databases and matrices, within a memory limit"
+description = "Fast, exact k-mer counting for DNA: FASTA, FASTQ, BAM and CRAM to counts, databases and matrices, within a memory limit"
 license = "MIT"
 repository = "https://github.com/nireo/merkat"
 readme = "README.md"
@@ -15,6 +15,7 @@ categories = ["science::bioinformatics", "command-line-utilities"]
 include = [
     "/src/**/*.rs",
     "/tests/**/*.rs",
+    "/tests/data/**",
     "/benches/**/*.rs",
     "/examples/**/*.rs",
     "/README.md",

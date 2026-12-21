@@ -222,8 +222,14 @@ Breaking it again is fine: older versions are no longer read either.
   once by each (`src/bgzf.rs`), which FASTQ compressed by `bgzip` gains from too.
   Counting 10 million reads of 150 bases into a database takes 2.2 s and KMC
   7.7 s (docs/benchmarks.md).
-- **Left:** CRAM; a warning if a BAM file lacks the block that ends it, and so may
-  have been cut short between two records.
+- **Done too:** `count --reference genome.fa` reads CRAM 3.0 and 3.1, which KMC
+  does not (`src/cram.rs`). The threads that count decode it, without names and
+  qualities, and the checksums of the reference are compared, so that another
+  genome is an error. Counts are those of `samtools fasta`, for files of every
+  kind that samtools 1.25 writes but those below.
+- **Left:** CRAM whose bases are compressed with bzip2 or lzma, which are errors
+  (the `small` and `archive` profiles of samtools use bzip2); CRAM in `filter`
+  and `profile`, and a reference in the bindings.
 
 ### 11. Command-line gaps
 

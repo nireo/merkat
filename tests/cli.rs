@@ -788,7 +788,7 @@ fn files_that_were_cut_short_and_counts_that_were_capped_are_warned_of() {
     for args in [&count[..], &["matrix", "-k", "5", "-o", &table], &["profile", &database, "-o", &table], &filter] {
         let stderr = warnings(&[args, &[&whole, &cut]].concat());
         assert_eq!(stderr.matches("merkat: warning:").count(), 1, "{args:?}: {stderr}");
-        assert!(stderr.contains("cut.fa.gz: has no BGZF end marker"), "{args:?}: {stderr}");
+        assert!(stderr.contains("cut.fa.gz: has no end marker"), "{args:?}: {stderr}");
     }
     // 40,000 k-mers of As, and some others.
     let input = temp.file("a.fa", format!(">a\n{}CGGATTACCA\n", "A".repeat(40_020)).as_bytes());
@@ -944,6 +944,36 @@ fn errors_are_reported_while_stdin_stays_open() {
         child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
         assert!(!status.success() && stderr.contains(message), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn cram_files_are_read_with_their_reference() {
+    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cram/");
+    let [reference, cram, reads] = ["ref.fa", "v30.cram", "reads.txt"].map(|name| format!("{data}{name}"));
+    let fasta: String = std::fs::read_to_string(reads).unwrap().lines().map(|read| format!(">r\n{read}\n")).collect();
+    let bytes = std::fs::read(&cram).unwrap();
+    let count = ["count", "-k", "11", "--forward", "-t", "2"];
+    let with = [&count[..], &["--reference", &reference]].concat();
+    let expected = table(&ok(&count, fasta.as_bytes()));
+    assert!(expected.len() > 1000);
+    assert_eq!(table(&ok(&[&with[..], &[&cram]].concat(), b"")), expected);
+    assert_eq!(table(&ok(&with, &bytes)), expected);
+    let error = fails(&[&count[..], &[&cram]].concat(), b"");
+    assert!(error.contains("v30.cram: CRAM container 1: ") && error.contains("(--reference)"), "{error}");
+    // The reference is an input too, which is not written to.
+    let temp = TempDir::new();
+    let genome = std::fs::read(&reference).unwrap();
+    let copy = temp.file("copy.fa", &genome);
+    fails(&[&count[..], &["--reference", &copy, "-o", &copy, &cram]].concat(), b"");
+    assert_eq!(std::fs::read(&copy).unwrap(), genome);
+    let matrix = ["matrix", "-k", "11", "--forward", "--reference", &reference, "-o", "-", &cram];
+    let rows = String::from_utf8(ok(&matrix, b"")).unwrap();
+    assert_eq!(table(rows.split_once('\n').unwrap().1.as_bytes()), expected);
+    // Without the container that ends it, it may have been cut short.
+    let cut = temp.file("cut.cram", &bytes[..bytes.len() - 38]);
+    let output = run(&[&with[..], &[&cut]].concat(), b"");
+    assert!(output.status.success() && table(&output.stdout) == expected);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cut.cram: has no end marker"));
 }
 
 #[test]

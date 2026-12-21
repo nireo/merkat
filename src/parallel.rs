@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::cram::{self, Reference};
 use crate::disk::Bins;
 use crate::pargz;
 use crate::plain::{Parser, Part};
@@ -176,6 +177,8 @@ enum Work {
     Part(Part, u32),
     /// Parse a decoded FASTQ chunk directly on the worker and count it.
     FastqChunk(FastqChunk),
+    /// Decode reads of a CRAM file of a sample and count them.
+    Cram(cram::Task, u32),
 }
 
 // Keep unrelated partition locks off the same cache line.
@@ -513,6 +516,7 @@ impl<B: Backend> Workers<B> {
                 let mut fastq_spans: Vec<(usize, usize)> = Vec::new();
                 let mut expected_len: usize = 0;
                 let mut decode_scratch: Option<pargz::DecodeScratch> = None;
+                let mut decoder: Option<Box<cram::Decoder>> = None;
                 let mut steal_cursor = index;
                 let mut handle_work = |work: Work| -> Result<bool, Error> {
                     if let Some(error) = *failure.lock().map_err(|_| Error::WorkerFailed)? {
@@ -547,6 +551,10 @@ impl<B: Backend> Workers<B> {
                             } else {
                                 chunk.reject();
                             }
+                        }
+                        Work::Cram(task, sample) => {
+                            let decoder = decoder.get_or_insert_default();
+                            task.run(decoder, |slice| shared.count(slice.reads(), sample, &mut buffers, turn))?;
                         }
                     }
                     turn = turn.wrapping_add(1);
@@ -631,6 +639,7 @@ impl<B: Backend> Workers<B> {
             k: self.k,
             threads: self.threads,
             decoders: self.decoders,
+            reference: None,
             sample: 0,
             _counter: std::marker::PhantomData,
         }
@@ -879,12 +888,23 @@ pub struct ParallelInput<'a> {
     k: usize,
     threads: usize,
     decoders: usize,
+    reference: Option<Arc<Reference>>,
     /// The sample that what is submitted is of.
     sample: u32,
     _counter: std::marker::PhantomData<&'a ()>,
 }
 
 impl ParallelInput<'_> {
+    /// Read CRAM files with the genome that they were compressed against.
+    pub fn with_reference(mut self, reference: Option<Arc<Reference>>) -> Self {
+        self.reference = reference;
+        self
+    }
+
+    pub(crate) fn reference(&self) -> Option<Arc<Reference>> {
+        self.reference.clone()
+    }
+
     /// Threads that are to decompress gzip files.
     pub(crate) fn decoders(&self) -> usize {
         self.decoders
@@ -931,6 +951,11 @@ impl ParallelInput<'_> {
         self.start_record();
         let chunk = FastqChunk::new(bytes, start, end, self.sample, recycler, tracker);
         self.send(Work::FastqChunk(chunk))
+    }
+
+    /// Have a worker decode and count some reads of a CRAM file.
+    pub(crate) fn submit_cram(&self, task: cram::Task) -> Result<(), Error> {
+        self.send(Work::Cram(task, self.sample))
     }
 
     /// Whether workers have enough to do for now.

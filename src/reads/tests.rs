@@ -228,7 +228,7 @@ fn malformed_input_is_an_error_naming_its_line() {
         (b"@a\nAC\n+\nI\tI\n", "line 4: quality scores must be printable ASCII"),
         (b"@a\nAC\n+\nII\n@ \nAC\n+\nII\n", "line 5: missing record name"),
         (b">a\nAC\n>b\nA1\n", "line 4: invalid sequence byte"),
-        (b"ACGT\n", "line 1: expected a FASTA '>' or FASTQ '@' header, or BAM"),
+        (b"ACGT\n", "line 1: expected a FASTA '>' or FASTQ '@' header, BAM or CRAM"),
     ];
     for (text, message) in cases {
         let path = directory.file("bad", text);

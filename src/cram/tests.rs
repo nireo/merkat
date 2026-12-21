@@ -1,0 +1,328 @@
+//! The files in `tests/data/cram` were written by samtools 1.25, of 260
+//! simulated alignments of every kind to `ref.fa`, and `reads.txt` by
+//! `samtools fasta`, a line for each read. Blocks compressed in every way that
+//! htscodecs knows, and what they hold, are in `codecs.bin`.
+
+use std::path::PathBuf;
+
+use super::*;
+use crate::testing::{Random, TempDir, counted, table, table_of, written};
+use crate::{Counter, DiskCounter, InputStats, PanelCounter, ParallelCounter, StrandMode, input};
+
+const FILES: [&str; 6] = ["v30", "v31", "by_name", "arithmetic", "embedded", "no_reference"];
+
+fn path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/cram").join(name)
+}
+
+fn file(name: &str) -> Vec<u8> {
+    std::fs::read(path(&format!("{name}.cram"))).unwrap()
+}
+
+fn genome() -> Option<Arc<Reference>> {
+    Some(Arc::new(Reference::open(path("ref.fa")).unwrap()))
+}
+
+/// Reads in order, with what is no base as 'N'.
+fn ordered(mut reads: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let plain = |base: &mut u8| *base = if b"ACGT".contains(base) { *base } else { b'N' };
+    reads.iter_mut().flatten().for_each(plain);
+    reads.sort_unstable();
+    reads
+}
+
+fn expected() -> Vec<Vec<u8>> {
+    let text = std::fs::read(path("reads.txt")).unwrap();
+    let reads = text.strip_suffix(b"\n").unwrap().split(|&byte| byte == b'\n');
+    ordered(reads.map(<[u8]>::to_vec).collect())
+}
+
+fn reads_of(bytes: &[u8], reference: Option<Arc<Reference>>) -> io::Result<Vec<Vec<u8>>> {
+    let mut containers = Containers::new(bytes, reference)?;
+    let (mut decoder, mut reads) = (Decoder::default(), Vec::new());
+    while let Some(container) = containers.next()? {
+        container.decode(&mut decoder, |slice| {
+            reads.extend(slice.reads().map(<[u8]>::to_vec));
+            Ok(())
+        })?;
+    }
+    Ok(ordered(reads))
+}
+
+fn error(bytes: &[u8], reference: Option<Arc<Reference>>) -> String {
+    reads_of(bytes, reference).unwrap_err().to_string()
+}
+
+#[test]
+fn files_have_the_reads_that_samtools_finds() {
+    let expected = expected();
+    assert!(expected.len() > 200 && expected.iter().any(Vec::is_empty));
+    for name in FILES {
+        assert!(reads_of(&file(name), genome()).unwrap() == expected, "{name}");
+        assert_eq!(file(name)[file(name).len() - END.len()..], END);
+    }
+    // Two come with all that they need.
+    for name in ["embedded", "no_reference"] {
+        assert!(reads_of(&file(name), None).unwrap() == expected, "{name}");
+    }
+}
+
+#[test]
+fn files_are_counted_as_their_reads_are() {
+    // (Not canonical, which would hide reads that are not turned around.)
+    let (k, strand) = (9, StrandMode::Forward);
+    let expected = expected();
+    let bases = expected.iter().map(|read| read.len() as u64).sum();
+    let stats = InputStats { records: expected.len() as u64, bases };
+    let once = table(&counted(&expected, k, strand));
+    let paths: Vec<PathBuf> = FILES.iter().map(|name| path(&format!("{name}.cram"))).collect();
+    let six = once.iter().map(|(kmer, count)| (kmer.clone(), 6 * count)).collect();
+    for path in &paths {
+        let mut counter = Counter::new(k, strand).unwrap();
+        let mut stream = input::Stream::serial(&mut counter).with_reference(genome());
+        stream.add_file(path).unwrap();
+        assert_eq!(stream.finish().unwrap(), stats);
+        assert!(table(&counter) == once, "{path:?}");
+    }
+    let all = InputStats { records: 6 * stats.records, bases: 6 * stats.bases };
+    for readers in [1, 3] {
+        let counter = ParallelCounter::new(k, strand, 3).unwrap();
+        let input = || counter.input().with_reference(genome());
+        assert_eq!(input::count_parallel_files(input, &paths, readers, None).unwrap(), all);
+        assert!(table(&counter.finish().unwrap()) == six);
+        let directory = TempDir::new();
+        let counter = DiskCounter::new(k, strand, 3, 64 << 20, &directory.join("")).unwrap();
+        let input = || counter.input().with_reference(genome());
+        assert_eq!(input::count_parallel_files(input, &paths, readers, None).unwrap(), all);
+        assert!(table_of(&written(|out| counter.finish().unwrap().write_tsv(out))) == six);
+    }
+    let directory = TempDir::new();
+    let panel = PanelCounter::of_sequences_in(path("ref.fa"), k, strand, 2, &directory.join("")).unwrap();
+    input::count_parallel_files(|| panel.input().with_reference(genome()), &paths, 2, None).unwrap();
+    let found = table(&panel.finish().unwrap());
+    assert!(found.len() > 1000 && found.iter().all(|(kmer, count)| six[kmer] == *count));
+}
+
+/// What else there is of reads is read where it is in the way, and all of it.
+#[test]
+fn everything_can_be_read_of_a_record() {
+    for name in ["v30", "by_name", "embedded"] {
+        let bytes = file(name);
+        let mut containers = Containers::new(&bytes[..], genome()).unwrap();
+        let (mut decoder, mut reads) = (Decoder::default(), Vec::new());
+        while let Some(container) = containers.next().unwrap() {
+            let mut bytes = Bytes(&container.bytes);
+            let block = Block::of_kind(&mut bytes, COMPRESSION_HEADER).unwrap();
+            let mut scheme = Scheme::read(&block.contents(&mut Unzip::default()).unwrap()).unwrap();
+            assert!(!scheme.all && scheme.needed.contains(&false));
+            scheme.all = true;
+            scheme.needed.fill(true);
+            while !bytes.0.is_empty() {
+                decoder.slice(&mut bytes, &scheme, &container.header).unwrap();
+                reads.extend(decoder.reads().map(<[u8]>::to_vec));
+                assert_eq!(decoder.left, 0, "{name}");
+            }
+        }
+        assert!(ordered(reads) == expected(), "{name}");
+    }
+}
+
+#[test]
+fn streams_that_are_shared_with_what_is_needed_are_read_in_full() {
+    let external = |id: u8| [1, 1, id].to_vec();
+    // Of two numbers, so that it takes bits.
+    let bits = [3, 6, 2, 1, 2, 2, 1, 1].to_vec();
+    let scheme = |series: &[(&[u8; 2], Vec<u8>)]| {
+        let mut map = vec![series.len() as u8];
+        series.iter().for_each(|(name, encoding)| map.extend([&name[..], encoding].concat()));
+        let header = [&[1, 0, map.len() as u8][..], &map, &[1, 0]].concat();
+        Scheme::read(&header).unwrap()
+    };
+    let apart = scheme(&[(b"BF", external(1)), (b"QS", external(2)), (b"MQ", bits.clone())]);
+    assert!(!apart.all && apart.needed == [true, false]);
+    let shared = scheme(&[(b"BF", external(1)), (b"RL", external(2)), (b"MQ", external(2))]);
+    assert!(shared.all && shared.needed == [true, true]);
+    let shared = scheme(&[(b"BF", bits.clone()), (b"MQ", bits.clone()), (b"QS", external(2))]);
+    assert!(shared.all && shared.needed == [true]);
+    // One number is always the same, and takes none.
+    let apart = scheme(&[(b"BF", bits), (b"MQ", vec![3, 4, 1, 5, 1, 0])]);
+    assert!(!apart.all);
+}
+
+#[test]
+fn another_genome_is_an_error() {
+    let directory = TempDir::new();
+    let text = std::fs::read_to_string(path("ref.fa")).unwrap();
+    let open = |text: &str| Some(Arc::new(Reference::open(directory.file("a.fa", text.as_bytes())).unwrap()));
+    for name in ["v30", "v31", "by_name", "arithmetic"] {
+        let bytes = file(name);
+        let message = error(&bytes, None);
+        assert!(message.contains("whose FASTA file is needed (--reference)"), "{message}");
+        // One base is not the same.
+        let at = text.find(">c0").unwrap() + 500;
+        let base = if &text[at..=at] == "A" { "C" } else { "A" };
+        let message = error(&bytes, open(&[&text[..at], base, &text[at + 1..]].concat()));
+        assert!(message.contains("another reference genome: 'c0' differs"), "{message}");
+        let message = error(&bytes, open(&text.replace(">c1", ">d1")));
+        assert!(message.contains("has no sequence 'c1'"), "{message}");
+    }
+}
+
+#[test]
+fn what_cannot_be_read_is_an_error() {
+    // Say that the bases of a block are compressed in another way.
+    let bytes = file("v30");
+    let mut container = Containers::new(&bytes[..], genome()).unwrap().next().unwrap().unwrap();
+    let whole = container.bytes.clone();
+    let mut rest = Bytes(&whole);
+    let header = Block::read(&mut rest).unwrap().contents(&mut Unzip::default()).unwrap();
+    let scheme = Scheme::read(&header).unwrap();
+    let Some(TextEncoding::Stop(_, place)) = scheme.texts[Text::SoftClipped as usize] else { panic!("they do") };
+    loop {
+        let start = whole.len() - rest.0.len();
+        let block = Block::read(&mut rest).unwrap();
+        if block.kind == EXTERNAL && block.id == scheme.ids[place] {
+            let end = start + block.all.len();
+            container.bytes[start] = 2;
+            let sum = crc32fast::hash(&container.bytes[start..end]);
+            container.bytes[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+            break;
+        }
+    }
+    let message = container.decode(&mut Decoder::default(), |_| Ok(())).unwrap_err().to_string();
+    assert!(message.starts_with("CRAM container 1: bases are compressed with bzip2, which"), "{message}");
+    let mut old = file("v30");
+    old[4] = 2;
+    assert!(error(&old, genome()).contains("CRAM version 2.0 is not supported"));
+    assert_eq!(error(b"CRUMB, but none of any file that is known", None), input::NO_HEADER);
+}
+
+/// Damage is found, or was in something that does not matter.
+#[test]
+fn damaged_files_never_have_other_reads() {
+    let (expected, mut random) = (expected(), Random(21));
+    for name in ["v30", "arithmetic"] {
+        let bytes = file(name);
+        for length in (0..bytes.len() - END.len()).step_by(41) {
+            // Between containers a file may end; that is only warned of.
+            if let Ok(reads) = reads_of(&bytes[..length], genome()) {
+                assert!(reads.len() < expected.len(), "{name}: {length} bytes");
+            }
+        }
+        let mut found = 0;
+        for at in (6..bytes.len()).step_by(11) {
+            let mut bytes = bytes.clone();
+            bytes[at] ^= 1 << random.below(8);
+            match reads_of(&bytes, genome()) {
+                Ok(reads) => assert!(reads == expected, "{name}: byte {at}"),
+                Err(_) => found += 1,
+            }
+        }
+        assert!(found > 100);
+    }
+}
+
+/// Checksums find damage before anything is decoded, but not what is written
+/// wrong. That does not fail otherwise than with an error.
+#[test]
+fn corrupt_blocks_are_decoded_or_an_error() {
+    let mut random = Random(22);
+    let (mut fine, mut wrong) = (0, 0);
+    for name in FILES {
+        let bytes = file(name);
+        let mut containers = Containers::new(&bytes[..], genome()).unwrap();
+        let mut decoder = Decoder::default();
+        while let Some(mut container) = containers.next().unwrap() {
+            let whole = container.bytes.clone();
+            // Where the data of each block starts, and its checksum.
+            let (mut rest, mut blocks) = (Bytes(&whole), Vec::new());
+            while !rest.0.is_empty() {
+                let block = Block::read(&mut rest).unwrap();
+                let end = whole.len() - rest.0.len() - 4;
+                blocks.push((end - block.all.len(), end - block.data.len(), end));
+            }
+            for _ in 0..150 {
+                let (start, data, end) = blocks[random.below(blocks.len())];
+                if data == end {
+                    continue;
+                }
+                let at = data + random.below((end - data).min(60));
+                container.bytes[at] = random.next() as u8;
+                let sum = crc32fast::hash(&container.bytes[start..end]);
+                container.bytes[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+                match container.decode(&mut decoder, |_| Ok(())) {
+                    Ok(()) => fine += 1,
+                    Err(_) => wrong += 1,
+                }
+                container.bytes.copy_from_slice(&whole);
+            }
+        }
+    }
+    assert!(fine > 100 && wrong > 100, "{fine} {wrong}");
+}
+
+#[test]
+fn blocks_are_decompressed_whatever_was_done_to_them() {
+    let all = std::fs::read(path("codecs.bin")).unwrap();
+    let (mut all, mut random, mut blocks) = (Bytes(&all), Random(23), 0);
+    while !all.0.is_empty() {
+        let length = all.number().unwrap() as usize;
+        let expected = all.take(length).unwrap();
+        for _ in 0..all.byte().unwrap() {
+            let method = all.byte().unwrap();
+            let size = all.number().unwrap() as usize;
+            let data = all.take(size).unwrap();
+            let decode = |data: &[u8], length| {
+                let mut bytes = Bytes(data);
+                match method {
+                    4 => rans::decode_4x8(&mut bytes, length),
+                    5 => rans::decode_nx16(&mut bytes, length),
+                    _ => arithmetic::decode(&mut bytes, length),
+                }
+            };
+            let about = format!("method {method}, flags {}, {length} bytes", data[0]);
+            assert!(decode(data, length).unwrap() == expected, "{about}");
+            assert!(decode(data, length + 1).is_err(), "{about}");
+            for _ in 0..20 {
+                let mut data = data.to_vec();
+                let at = random.below(data.len().min(80));
+                data[at] = random.next() as u8;
+                data.truncate(random.below(4 * data.len()).max(1));
+                if let Ok(output) = decode(&data, length) {
+                    assert_eq!(output.len(), length);
+                }
+            }
+            blocks += 1;
+        }
+    }
+    assert!(blocks > 300, "{blocks}");
+}
+
+#[test]
+fn numbers_are_read_however_they_are_written() {
+    let int = |bytes: &[u8]| Bytes(bytes).int().unwrap();
+    assert_eq!([int(&[0x7f]), int(&[0x80, 0x80]), int(&[0xbf, 0xff])], [127, 128, 0x3fff]);
+    assert_eq!([int(&[0xc1, 2, 3]), int(&[0xe1, 2, 3, 4])], [0x01_0203, 0x0102_0304]);
+    assert_eq!([int(&[0xff, 0xff, 0xff, 0xff, 0x0f]), int(&[0xf0, 0, 0, 1, 2])], [-1, 18]);
+    assert!(Bytes(&[0xe1, 2, 3]).int().is_err());
+
+    let read = |encoding: &[u8], bits: &str, number: usize| {
+        let mut bytes = vec![0; bits.len().div_ceil(8)];
+        for (at, _) in bits.bytes().enumerate().filter(|(_, bit)| *bit == b'1') {
+            bytes[at / 8] |= 0x80 >> (at % 8);
+        }
+        let encoding = Encoding::read(&mut Bytes(encoding), &mut Vec::new()).unwrap();
+        let mut streams = Streams { external: Vec::new(), bits: &bytes, read: 0 };
+        let numbers = (0..number).map(|_| streams.int(&encoding).unwrap()).collect::<Vec<_>>();
+        assert_eq!(streams.read, bits.len());
+        numbers
+    };
+    // Codes 0, 10, 110 and 111 of the numbers 7, 5, 1 and 9.
+    let huffman = [3, 10, 4, 1, 5, 7, 9, 4, 3, 2, 1, 3];
+    assert_eq!(read(&huffman, "0101101110", 5), [7, 5, 1, 9, 7]);
+    // An offset of 1, and 3 bits.
+    assert_eq!(read(&[6, 2, 1, 3], "000111", 2), [-1, 6]);
+    assert_eq!(read(&[9, 1, 1], "1010011", 3), [0, 1, 2]);
+    // An offset of 0, and k = 2.
+    assert_eq!(read(&[7, 2, 0, 2], "0011000110111", 3), [1, 4, 15]);
+}
