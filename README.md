@@ -9,11 +9,12 @@ puts what does not fit in a temporary file.
 
 ## Benchmarks
 
-![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](docs/benchmarks.png)
+![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, there of a CRAM file too, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](docs/benchmarks.png)
 
 Within 4 GiB of memory on the EPYC, merkat counts the C. elegans reads in 4.5 s,
-MKC in 14.3 s and KMC in 25.1 s. [docs/benchmarks.md](docs/benchmarks.md) has all
-the numbers and how they were measured.
+MKC in 14.3 s and KMC in 25.1 s. Of the CRAM file, KMC's time includes 95 s of
+`samtools fasta`, since it does not read CRAM. [docs/benchmarks.md](docs/benchmarks.md)
+has all the numbers and how they were measured.
 
 ## Usage
 

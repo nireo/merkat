@@ -229,9 +229,11 @@ Breaking it again is fine: older versions are no longer read either.
   kind that samtools 1.25 writes but those below. Of both strands, stretches of
   reads that are as the reference are not taken from each read: the reference
   is counted once, by how many reads have each of its k-mers. On 20 Mbp of
-  NA12878 at 30x (612 million 31-mers, 2 threads of an Apple M5) that takes 0.97 s
+  NA12878 at 36x (612 million 31-mers, 2 threads of an Apple M5) that takes 0.97 s
   of CPU time, 2.1 s without it, and 5.7 s by way of `samtools fasta`. With
   `--only` and a panel of 3.4 million k-mers it takes 1.1 s, 2.8 s and 5.9 s.
+  Chromosomes 1 to 4 take 10.5 s on 8 threads, FastK 147 s, and samtools and KMC
+  241 s (docs/benchmarks.md).
 - **Left:** CRAM whose bases are compressed with bzip2 or lzma, which are errors
   (the `small` and `archive` profiles of samtools use bzip2); CRAM in `filter`
   and `profile`, and a reference in the bindings; counting by the reference

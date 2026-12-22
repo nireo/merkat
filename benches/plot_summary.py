@@ -29,6 +29,8 @@ COUNTING = [
      [("merkat", 7.1, 5.7), ("KMC 3", 33.6, 11.0), ("FastK", 44.1, 9.9)]),
     ("Human reads (28.8 Gbp) within 4 GiB on an Apple M5, 8 threads",
      [("merkat", 35.4, 3.3), ("KMC 3", 161.8, 3.8), ("FastK", 317.3, 5.9)]),
+    ("Human reads (33.6 Gbp) in a CRAM file, as above; for KMC 3, samtools first makes FASTA of it",
+     [("merkat", 10.5, 4.4), ("FastK", 147.3, 6.6), ("KMC 3", 241.4, 3.8)]),
 ]
 
 # Other tasks on the C. elegans databases on the Apple M5: (task, merkat, KMC).
@@ -62,7 +64,7 @@ def main():
     args = parser.parse_args()
 
     plt.rcParams.update({"font.size": 11})
-    fig = plt.figure(figsize=(10, 9))
+    fig = plt.figure(figsize=(10, 10.6))
     heights = [0.25] + [1.0] * len(COUNTING) + [1.15]
     top, *counting, other = fig.subfigures(len(heights), 1, height_ratios=heights)
     memory_max = max(gib for _, tools in COUNTING for _, _, gib in tools) * 1.2

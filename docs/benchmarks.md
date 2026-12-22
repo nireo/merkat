@@ -4,7 +4,7 @@ On an Apple M5 with 10 cores and 24 GB of memory, but for those [on x86
 servers](#on-x86-servers). Counting is of canonical 31-mers at 8 threads, the
 median of 3 runs.
 
-![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](benchmarks.png)
+![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, there of a CRAM file too, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](benchmarks.png)
 
 ## Human reads
 
@@ -145,6 +145,30 @@ database on 10 threads, median of 3 runs. The counts are the same.
 To a histogram, merkat takes 1.7 s, 1.8 s from the same reads as FASTQ compressed
 by `bgzip`, and 1.4 s from uncompressed FASTQ.
 
+## CRAM
+
+The reads of NA12878 on chromosomes 1 to 4 (33.6 Gbp, 1.95 billion distinct
+31-mers), 4.5 GB of the CRAM file of the 1000 Genomes high-coverage set, counted
+into the format of each tool, every one limited to 4 GiB. KMC does not read CRAM,
+so `samtools fasta`, on 8 threads too, writes FASTA for it first:
+
+| | Wall time | CPU time | Peak memory |
+|---|---:|---:|---:|
+| merkat | **10.5 s** | 65 s | 4.4 GiB |
+| FastK | 147.3 s | 867 s | 6.6 GiB |
+| samtools, then KMC | 241.4 s | 1094 s | **3.8 GiB** |
+| samtools, then merkat | 131.8 s | 287 s | 6.2 GiB |
+| `samtools fasta` alone | 95.4 s | 176 s | 0.6 GiB |
+
+merkat counts what reads share with the reference genome once for all of them, which
+FASTA no longer tells. Its three runs took 9.5, 10.5 and 14.7 s, all with 61 to 65 s
+of CPU time; those of the other tools differ by less than 5%. merkat and KMC find the
+same number of k-mers of every count below 10,000, the most that was compared. FastK
+counts secondary and supplementary alignments as reads too, so it does a little more.
+
+KMC reads BAM as well, and samtools takes 22 s to write that without qualities. But
+KMC hung on it, in four runs of four, and in five of eight on a small part of it.
+
 ## Looking k-mers up
 
 In a database of 263 million 31-mers (C. elegans), half of them present. KMC
@@ -276,6 +300,6 @@ reads, the 46.2M 63-mers of the panel take 7.4 s and 1.0 GiB, and its 45.1M
 
 The scripts are in `benches/`: `reads.py` for the read sets, `compare.py` for
 the small inputs, `lookups.py` for lookups, `setops.py` and `convert.py` for
-set operations and conversions against KMC's, `panel.sh` for a panel's k-mers
+set operations and conversions against KMC's, `cram.py` for CRAM, `panel.sh` for a panel's k-mers
 (with `make_panel.py` for the panel), and `ab.py` to compare two builds of
 merkat. `plot_summary.py` draws the figure above from the numbers here.
