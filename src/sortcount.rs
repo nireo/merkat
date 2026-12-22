@@ -48,6 +48,8 @@ const MAX_GROUPS: usize = if cfg!(all(target_arch = "aarch64", target_vendor = "
     128
 };
 const MIN_GROUPS: usize = 16;
+/// Updates that a group has no room for, before those of equal keys are summed.
+const LEAST_SUMMED: usize = if cfg!(test) { 32 } else { GROUP_UPDATES };
 /// Group sizes above this are pre-split into L1d-resident tiles before
 /// bucket-dividing and sorting (triggers on 32 KiB-L1d x86 targets and on
 /// unusually large groups on Apple Silicon).
@@ -189,6 +191,8 @@ impl Times for &[u8] {
 /// How the k-mers of records are made keys that updates are sorted by:
 /// [`Mixed`] for k <= 32, and [`Shape`] for longer k.
 pub(crate) trait Keys: Copy + Send + Sync {
+    /// Whether updates have a label where others have a weight.
+    const LABELLED: bool;
     type Update: Update;
     type Kmer: AsRef<[u64]>;
 
@@ -246,6 +250,8 @@ pub(crate) trait Update: Copy + Ord + Send {
     fn last(&self) -> u64;
     /// An update that differs in its first word.
     fn flipped(self) -> Self;
+    /// An update of the same key, of another weight.
+    fn weighing(self, weight: u64, weight_bits: u32) -> Self;
     fn same_key(&self, other: &Self, weight_bits: u32) -> bool;
     /// Bits of a key's value below those that choose its group.
     fn low_bits(group_bits: u32, weight_bits: u32) -> u32;
@@ -317,6 +323,10 @@ impl Update for u64 {
         !self
     }
 
+    fn weighing(self, weight: u64, weight_bits: u32) -> Self {
+        self >> weight_bits << weight_bits | weight
+    }
+
     #[inline(always)]
     fn same_key(&self, other: &Self, weight_bits: u32) -> bool {
         (self ^ other) >> weight_bits == 0
@@ -360,6 +370,7 @@ pub(crate) struct Mixed {
 }
 
 impl Keys for Mixed {
+    const LABELLED: bool = false;
     type Update = u64;
     type Kmer = [u64; 1];
 
@@ -478,8 +489,9 @@ pub(crate) struct Updates<K: Keys = Mixed, const R: usize = 3> {
     keys: K,
     canonical: bool,
     /// Updates by group. Group `g` starts at `g * room` and has room for that
-    /// many; any more go to `overflow[g]`. The arena is mapped, so its memory
-    /// returns to the OS as soon as it is dropped.
+    /// many; any more go to `overflow[g]`, where those of equal keys are summed
+    /// before it grows large. The arena is mapped, so its memory returns to the
+    /// OS as soon as it is dropped.
     arena: Buckets<K::Update>,
     room: usize,
     groups: Vec<Group>,
@@ -811,11 +823,40 @@ impl<K: Keys, const R: usize> Updates<K, R> {
     #[cold]
     #[inline(never)]
     fn overflow(&mut self, group: usize, update: K::Update) -> Result<(), Error> {
-        let overflow = &mut self.overflow[group];
-        overflow.try_reserve(1)?;
-        overflow.push(update);
+        let room = self.overflow[group].capacity();
+        if self.overflow[group].len() == room {
+            // A k-mer that occurs far more often than others fills its group.
+            if !K::LABELLED && room >= self.room.max(LEAST_SUMMED) {
+                self.sum_overflow(group);
+            }
+            let overflow = &mut self.overflow[group];
+            if overflow.len() >= room / 2 {
+                overflow.try_reserve(room.max(1))?;
+            }
+        }
+        self.overflow[group].push(update);
         self.overflowed = true;
         Ok(())
+    }
+
+    /// Make as few updates as can hold their weights of those of each key that
+    /// a group had no room for.
+    fn sum_overflow(&mut self, group: usize) {
+        let (overflow, weight_bits) = (&mut self.overflow[group], self.weight_bits);
+        let length = self.scratch.sort(overflow, &[]);
+        let heaviest = u64::MAX >> (64 - weight_bits);
+        overflow.clear();
+        for same in self.scratch.sorted[..length].chunk_by(|a, b| a.same_key(b, weight_bits)) {
+            let mut sum = 0;
+            for update in same {
+                sum += update.last() & heaviest;
+                if sum > heaviest {
+                    overflow.push(update.weighing(heaviest, weight_bits));
+                    sum -= heaviest;
+                }
+            }
+            overflow.push(same[0].weighing(sum, weight_bits));
+        }
     }
 
     /// Visit every distinct k-mer whose count matches `filter`, as arrays of
@@ -1894,6 +1935,40 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// All go to one group, which has no room for them.
+    #[test]
+    fn many_copies_of_a_kmer_take_little_memory() {
+        let mut state = 5;
+        let genome: Vec<u8> = (0..2000).map(|_| b"ACGT"[(random(&mut state) >> 20 & 3) as usize]).collect();
+        let mut reads = vec![genome];
+        for _ in 0..400 {
+            let mut read = vec![b'G'; 150];
+            read[random(&mut state) as usize % 150] = b'T';
+            reads.push(read);
+        }
+        for (k, canonical) in [(21, false), (31, true)] {
+            let mut expected = BTreeMap::new();
+            for read in &reads {
+                let add = |key| {
+                    *expected.entry(key).or_insert(0) += 1;
+                    Ok(())
+                };
+                crate::visit_packed(read, k, StrandMode::of(canonical), add).unwrap();
+            }
+            let (block, _, kmers) = block(&reads, k, canonical);
+            let mut updates = <Updates>::new(k, canonical);
+            updates.reserve(2000).unwrap();
+            updates.add_block(&block).unwrap();
+            assert_eq!(updates.added(), kmers);
+            let most = expected.values().max().unwrap();
+            let overflow: usize = updates.overflow.iter().map(Vec::capacity).sum();
+            assert!(updates.overflowed && 4 * overflow < *most as usize, "{overflow} for {most}");
+            let mut counts = BTreeMap::new();
+            drained(&mut updates, CountFilter::default(), &mut counts);
+            assert!(counts == expected);
+        }
     }
 
     #[test]

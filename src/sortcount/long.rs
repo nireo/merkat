@@ -57,8 +57,6 @@ impl<const N: usize, const W: usize> Shape<N, W> {
     /// Whether keys have the k-mer's high bits beside the value (k <= 128),
     /// rather than all of it.
     const WIDE: bool = N <= 4;
-    /// Whether there is a word for a label after the sort key.
-    const LABELLED: bool = W == if Self::WIDE { N + 1 } else { N + 2 };
 
     /// What the words of a k-mer above its lowest come to, as
     /// `crate::table_wide::HighKey::fold` has it.
@@ -138,6 +136,8 @@ impl<const N: usize, const W: usize> Shape<N, W> {
 }
 
 impl<const N: usize, const W: usize> Keys for Shape<N, W> {
+    /// Whether there is a word for a label after the sort key.
+    const LABELLED: bool = W == if Self::WIDE { N + 1 } else { N + 2 };
     type Update = [u64; W];
     type Kmer = [u64; N];
 
@@ -333,6 +333,11 @@ impl<const W: usize> Update for [u64; W] {
 
     fn flipped(mut self) -> Self {
         self[0] = !self[0];
+        self
+    }
+
+    fn weighing(mut self, weight: u64, weight_bits: u32) -> Self {
+        self[W - 1] = self[W - 1] >> weight_bits << weight_bits | weight;
         self
     }
 
