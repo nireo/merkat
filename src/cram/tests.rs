@@ -154,50 +154,96 @@ fn check_counts(k: usize, strand: StrandMode) {
     assert!(!found.is_empty() && found.iter().all(|(kmer, count)| six[kmer] == *count));
 }
 
-/// What else there is of reads is read where it is in the way, and all of it.
+/// What else there is of reads can be read too, each kind by itself or all of
+/// them, and nothing is left of the streams that it is in.
 #[test]
 fn everything_can_be_read_of_a_record() {
+    const OTHERS: usize = NUMBERS.len() - NEEDED_NUMBERS;
+    const TAGS: usize = OTHERS + TEXTS.len() - NEEDED_TEXTS;
     for name in ["v30", "by_name", "embedded"] {
         let bytes = file(name);
-        let mut containers = Containers::new(&bytes[..], genome()).unwrap();
-        let (mut decoder, mut reads) = (Decoder::default(), Vec::new());
-        while let Some(container) = containers.next().unwrap() {
-            let mut bytes = Bytes(&container.bytes);
-            let block = Block::of_kind(&mut bytes, COMPRESSION_HEADER).unwrap();
-            let mut scheme = Scheme::read(&block.contents(&mut Unzip::default()).unwrap()).unwrap();
-            assert!(!scheme.all && scheme.needed.contains(&false));
-            scheme.all = true;
-            scheme.needed.fill(true);
-            while !bytes.0.is_empty() {
-                decoder.slice(&mut bytes, &scheme, &container).unwrap();
-                reads.extend(decoder.reads().map(<[u8]>::to_vec));
-                assert_eq!(decoder.left, 0, "{name}");
+        for (what, all) in (0..=TAGS + 2).map(|what| (what, what == TAGS + 2)) {
+            let mut containers = Containers::new(&bytes[..], genome()).unwrap();
+            let (mut decoder, mut weighted) = (Decoder::default(), Decoder::new(Some(9)));
+            let mut reads = Vec::new();
+            while let Some(container) = containers.next().unwrap() {
+                let mut bytes = Bytes(&container.bytes);
+                let block = Block::of_kind(&mut bytes, COMPRESSION_HEADER).unwrap();
+                let mut scheme = Scheme::read(&block.contents(&mut Unzip::default()).unwrap()).unwrap();
+                assert!(!scheme.read.others && scheme.needed.contains(&false));
+                let needed = scheme.needed.clone();
+                let read = &mut scheme.read;
+                match what {
+                    _ if all => {
+                        read.numbers.fill(true);
+                        read.texts.fill(true);
+                        read.tags.fill(true);
+                    }
+                    ..OTHERS => read.numbers[NEEDED_NUMBERS + what] = true,
+                    OTHERS..TAGS => read.texts[NEEDED_TEXTS + what - OTHERS] = true,
+                    _ => read.tags.iter_mut().skip(what - TAGS).step_by(2).for_each(|tag| *tag = true),
+                }
+                scheme.choose();
+                // (Some containers have fewer than two tags.)
+                assert!(scheme.read.others || what > TAGS && scheme.read.tags.len() < 2, "{name}, {what}");
+                assert!(scheme.needed.iter().zip(&needed).all(|(now, before)| now >= before));
+                assert_eq!(all, !scheme.needed.contains(&false));
+                while !bytes.0.is_empty() {
+                    let mut again = Bytes(bytes.0);
+                    decoder.slice(&mut bytes, &scheme, &container).unwrap();
+                    reads.extend(decoder.reads().map(<[u8]>::to_vec));
+                    weighted.slice(&mut again, &scheme, &container).unwrap();
+                    assert_eq!((decoder.left, weighted.left), (0, 0), "{name}, {what}");
+                }
             }
+            assert!(ordered(reads) == expected(), "{name}, {what}");
         }
-        assert!(ordered(reads) == expected(), "{name}");
     }
 }
 
 #[test]
-fn streams_that_are_shared_with_what_is_needed_are_read_in_full() {
+fn only_streams_that_are_shared_with_what_is_needed_are_read() {
     let external = |id: u8| [1, 1, id].to_vec();
     // Of two numbers, so that it takes bits.
     let bits = [3, 6, 2, 1, 2, 2, 1, 1].to_vec();
-    let scheme = |series: &[(&[u8; 2], Vec<u8>)]| {
+    // The numbers and texts that are read of a header, but for those of bases,
+    // whether each tag is, and the streams needed.
+    let read = |series: &[(&[u8; 2], Vec<u8>)], tags: &[Vec<u8>]| {
         let mut map = vec![series.len() as u8];
         series.iter().for_each(|(name, encoding)| map.extend([&name[..], encoding].concat()));
-        let header = [&[1, 0, map.len() as u8][..], &map, &[1, 0]].concat();
-        Scheme::read(&header).unwrap()
+        let mut values = vec![tags.len() as u8];
+        tags.iter().enumerate().for_each(|(tag, encoding)| values.extend([&[tag as u8], &encoding[..]].concat()));
+        let header = [&[1, 0, map.len() as u8][..], &map, &[values.len() as u8], &values].concat();
+        let Scheme { read, needed, .. } = Scheme::read(&header).unwrap();
+        let numbers = NUMBERS.iter().zip(read.numbers).skip(NEEDED_NUMBERS);
+        let others = numbers.chain(TEXTS.iter().zip(read.texts).skip(NEEDED_TEXTS));
+        let others = others.filter(|(_, read)| *read).map(|(name, _)| str::from_utf8(*name).unwrap());
+        let others = others.collect::<Vec<_>>().join(" ");
+        assert_eq!((read.others, read.last), (!others.is_empty(), others.contains('Q')));
+        (others, read.tags, needed)
     };
-    let apart = scheme(&[(b"BF", external(1)), (b"QS", external(2)), (b"MQ", bits.clone())]);
-    assert!(!apart.all && apart.needed == [true, false]);
-    let shared = scheme(&[(b"BF", external(1)), (b"RL", external(2)), (b"MQ", external(2))]);
-    assert!(shared.all && shared.needed == [true, true]);
-    let shared = scheme(&[(b"BF", bits.clone()), (b"MQ", bits.clone()), (b"QS", external(2))]);
-    assert!(shared.all && shared.needed == [true]);
+    let of = |others: &str, tags: &[bool], needed: &[bool]| (others.to_owned(), tags.to_vec(), needed.to_vec());
+    let (one, two) = ((b"BF", external(1)), (b"QS", external(2)));
+    assert_eq!(read(&[one.clone(), two.clone(), (b"MQ", bits.clone())], &[]), of("", &[], &[true, false]));
+    let shared = read(&[one.clone(), (b"RL", external(2)), (b"MQ", external(2))], &[]);
+    assert_eq!(shared, of("MQ", &[], &[true, true]));
+    let shared = read(&[(b"BF", bits.clone()), (b"MF", bits.clone()), two.clone()], &[]);
+    assert_eq!(shared, of("MF", &[], &[false]));
     // One number is always the same, and takes none.
-    let apart = scheme(&[(b"BF", bits), (b"MQ", vec![3, 4, 1, 5, 1, 0])]);
-    assert!(!apart.all);
+    let same = vec![3, 4, 1, 5, 1, 0];
+    assert_eq!(read(&[(b"BF", bits.clone()), (b"MQ", same.clone())], &[]), of("", &[], &[]));
+    // Names have their lengths in bits, which makes their bytes needed, and
+    // what is among those.
+    let text = |length: &[u8], bytes: &[u8]| [&[4, (length.len() + bytes.len()) as u8], length, bytes].concat();
+    let names = (b"RN", text(&bits, &external(3)));
+    let shared = read(&[(b"BF", bits.clone()), (b"PD", external(3)), names, two.clone()], &[]);
+    assert_eq!(shared, of("PD RN", &[], &[true, false]));
+    // To find a tag takes knowing which there are.
+    let tags = [text(&same, &external(4)), text(&bits, &external(5)), text(&same, &external(5))];
+    let shared = read(&[(b"BF", bits), (b"TL", external(6)), (b"NF", external(6)), two], &tags);
+    assert_eq!(shared, of("NF TL", &[false, true, true], &[true, false, false, true]));
+    let apart = read(&[one, (b"TL", external(6))], &tags);
+    assert_eq!(apart, of("", &[false; 3], &[true, false, false, false]));
 }
 
 #[test]

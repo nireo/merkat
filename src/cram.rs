@@ -332,7 +332,7 @@ impl Encoding {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Stream {
     External(usize),
     Bits,
@@ -438,13 +438,24 @@ struct Scheme {
     numbers: [Option<Encoding>; NUMBERS.len()],
     texts: [Option<TextEncoding>; TEXTS.len()],
     tag_values: Vec<(i32, TextEncoding)>,
+    /// Which of them are read: what is needed, and what shares a stream with
+    /// something that is read.
+    read: Chosen,
     /// The ids of the streams, by their place.
     ids: Vec<i32>,
     /// Whether to decompress each of them.
     needed: Vec<bool>,
-    /// Whether everything has to be read, since what is needed shares a stream
-    /// with what is not.
-    all: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Chosen {
+    numbers: [bool; NUMBERS.len()],
+    texts: [bool; TEXTS.len()],
+    tags: Vec<bool>,
+    /// Whether anything is that is not needed, and of what comes after the
+    /// bases of a record.
+    others: bool,
+    last: bool,
 }
 
 impl Scheme {
@@ -459,9 +470,9 @@ impl Scheme {
             numbers: Default::default(),
             texts: Default::default(),
             tag_values: Vec::new(),
+            read: Chosen::default(),
             ids: Vec::new(),
             needed: Vec::new(),
-            all: false,
         };
         let size = bytes.size()?;
         let mut map = Bytes(bytes.take(size)?);
@@ -509,20 +520,71 @@ impl Scheme {
         Ok(scheme)
     }
 
-    /// Find out which streams are needed.
+    /// Find out what to read, and which streams that takes. What is chosen
+    /// already stays so.
     fn choose(&mut self) {
-        let numbers = |range: std::ops::Range<usize>| self.numbers[range].iter().flatten().filter_map(Encoding::stream);
-        let texts = |range: std::ops::Range<usize>| {
-            self.texts[range].iter().flatten().flat_map(TextEncoding::streams).flatten()
+        let read = &mut self.read;
+        read.numbers[..NEEDED_NUMBERS].fill(true);
+        read.texts[..NEEDED_TEXTS].fill(true);
+        read.tags.resize(self.tag_values.len(), false);
+        let mut needed = Vec::new();
+        let mut choose = |streams: [Option<Stream>; 2], read: &mut bool| {
+            let streams = streams.into_iter().flatten();
+            *read |= streams.clone().any(|stream| needed.contains(&stream));
+            if *read {
+                needed.extend(streams);
+            }
+            needed.sort_unstable();
+            needed.dedup();
+            needed.len()
         };
-        let needed: Vec<Stream> = numbers(0..NEEDED_NUMBERS).chain(texts(0..NEEDED_TEXTS)).collect();
-        let tags = self.tag_values.iter().flat_map(|(_, text)| text.streams()).flatten();
-        let mut others =
-            numbers(NEEDED_NUMBERS..NUMBERS.len()).chain(texts(NEEDED_TEXTS..TEXTS.len())).chain(tags);
-        let all = others.any(|stream| needed.contains(&stream));
-        let is_needed = |place| all || needed.contains(&Stream::External(place));
-        self.needed = (0..self.ids.len()).map(is_needed).collect();
-        self.all = all;
+        let mut before = usize::MAX;
+        loop {
+            let mut number = 0;
+            for (text, read) in self.texts.iter().zip(&mut read.texts) {
+                number = choose(text.as_ref().map_or([None; 2], TextEncoding::streams), read);
+            }
+            for ((_, text), read) in self.tag_values.iter().zip(&mut read.tags) {
+                number = choose(text.streams(), read);
+            }
+            // Which tags a record has is one of the numbers.
+            read.numbers[Of::Tags as usize] |= read.tags.contains(&true);
+            for (encoding, read) in self.numbers.iter().zip(&mut read.numbers) {
+                number = choose([encoding.as_ref().and_then(Encoding::stream), None], read);
+            }
+            if number == before {
+                break;
+            }
+            before = number;
+        }
+        self.needed = (0..self.ids.len()).map(|place| needed.contains(&Stream::External(place))).collect();
+        read.others = read.numbers[NEEDED_NUMBERS..].contains(&true) || read.texts[NEEDED_TEXTS..].contains(&true);
+        read.last = read.numbers[Of::MappingQuality as usize] || read.numbers[Of::Quality as usize];
+    }
+
+    /// Get past a number, if it is in the way.
+    #[inline(always)]
+    fn skip(&self, of: Of, streams: &mut Streams) -> io::Result<()> {
+        match &self.numbers[of as usize] {
+            Some(encoding) if self.read.numbers[of as usize] => streams.int(encoding).map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Get past a text, if it is in the way.
+    fn skip_text(&self, of: Text, streams: &mut Streams, skipped: &mut Vec<u8>) -> io::Result<()> {
+        match &self.texts[of as usize] {
+            Some(encoding) if self.read.texts[of as usize] => streams.text(encoding, skipped).map(drop),
+            _ => Ok(()),
+        }
+    }
+
+    /// Get past qualities, if they are in the way.
+    fn skip_qualities(&self, number: usize, streams: &mut Streams, skipped: &mut Vec<u8>) -> io::Result<()> {
+        match &self.numbers[Of::Quality as usize] {
+            Some(encoding) if self.read.numbers[Of::Quality as usize] => streams.bytes(encoding, number, skipped),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1090,28 +1152,32 @@ impl Decoder {
         let length = usize::try_from(streams.int(number(Of::Length)?)?).map_err(|_| invalid("negative length"))?;
         let at = i64::from(streams.int(number(Of::Position)?)?);
         *position = if scheme.relative { *position + at } else { at };
-        if scheme.all {
-            streams.int(number(Of::Group)?)?;
+        if scheme.read.others {
+            scheme.skip(Of::Group, streams)?;
             if scheme.names {
-                streams.text(text(Text::Name)?, skipped)?;
+                scheme.skip_text(Text::Name, streams, skipped)?;
             }
             if kind & DETACHED != 0 {
-                streams.int(number(Of::MateFlags)?)?;
+                scheme.skip(Of::MateFlags, streams)?;
                 if !scheme.names {
-                    streams.text(text(Text::Name)?, skipped)?;
+                    scheme.skip_text(Text::Name, streams, skipped)?;
                 }
-                streams.int(number(Of::MateSequence)?)?;
-                streams.int(number(Of::MatePosition)?)?;
-                streams.int(number(Of::TemplateLength)?)?;
+                scheme.skip(Of::MateSequence, streams)?;
+                scheme.skip(Of::MatePosition, streams)?;
+                scheme.skip(Of::TemplateLength, streams)?;
             } else if kind & MATE_FOLLOWS != 0 {
-                streams.int(number(Of::MateDistance)?)?;
+                scheme.skip(Of::MateDistance, streams)?;
             }
-            let tags = streams.int(number(Of::Tags)?)?;
-            let tags = usize::try_from(tags).ok().and_then(|tags| scheme.tags.get(tags));
-            for tag in tags.ok_or_else(|| invalid("unknown tags"))? {
-                let value = scheme.tag_values.iter().find(|(other, _)| other == tag);
-                let (_, value) = value.ok_or_else(|| invalid("there is no encoding of a tag"))?;
-                streams.text(value, skipped)?;
+            if scheme.read.numbers[Of::Tags as usize] {
+                let tags = streams.int(number(Of::Tags)?)?;
+                let tags = usize::try_from(tags).ok().and_then(|tags| scheme.tags.get(tags));
+                for tag in tags.ok_or_else(|| invalid("unknown tags"))? {
+                    let value = scheme.tag_values.iter().position(|(other, _)| other == tag);
+                    let value = value.ok_or_else(|| invalid("there is no encoding of a tag"))?;
+                    if scheme.read.tags[value] {
+                        streams.text(&scheme.tag_values[value].1, skipped)?;
+                    }
+                }
             }
         }
 
@@ -1165,7 +1231,7 @@ impl Decoder {
             let mut place = 0;
             let differences = streams.int(number(Of::Differences)?)?;
             if differences == 0
-                && !scheme.all
+                && !scheme.read.last
                 && let Some(depth) = &mut depth
                 && let Some((at, kmers)) = depth.kmers(window, from, length)
             {
@@ -1200,9 +1266,7 @@ impl Decoder {
                     }
                     b'B' => {
                         bases.push(streams.byte(number(Of::Base)?)?);
-                        if scheme.all {
-                            streams.byte(number(Of::Quality)?)?;
-                        }
+                        scheme.skip_qualities(1, streams, skipped)?;
                         (from, done) = (from + 1, done + 1);
                     }
                     b'I' => done += streams.text(text(Text::Inserted)?, bases)?,
@@ -1218,11 +1282,10 @@ impl Decoder {
                     b'D' => from += size(streams.int(number(Of::Deleted)?)?)?,
                     b'N' => from += size(streams.int(number(Of::Skipped)?)?)?,
                     // What is left says nothing of bases.
-                    b'P' | b'H' | b'Q' | b'q' if !scheme.all => {}
-                    b'P' => drop(streams.int(number(Of::Padding)?)?),
-                    b'H' => drop(streams.int(number(Of::Clipped)?)?),
-                    b'Q' => drop(streams.byte(number(Of::Quality)?)?),
-                    b'q' => drop(streams.text(text(Text::Qualities)?, skipped)?),
+                    b'P' => scheme.skip(Of::Padding, streams)?,
+                    b'H' => scheme.skip(Of::Clipped, streams)?,
+                    b'Q' => scheme.skip_qualities(1, streams, skipped)?,
+                    b'q' => scheme.skip_text(Text::Qualities, streams, skipped)?,
                     _ => return Err(invalid("unknown difference of a read")),
                 }
                 if is_other {
@@ -1234,12 +1297,10 @@ impl Decoder {
             if let Some(depth) = &mut depth {
                 depth.add_stretch(window, same, from - (done - same) as u64, length - same);
             }
-            if scheme.all {
-                streams.int(number(Of::MappingQuality)?)?;
-            }
+            scheme.skip(Of::MappingQuality, streams)?;
         }
-        if scheme.all && kind & HAS_QUALITIES != 0 {
-            streams.bytes(number(Of::Quality)?, length, skipped)?;
+        if kind & HAS_QUALITIES != 0 {
+            scheme.skip_qualities(length, streams, skipped)?;
         }
         if let Some(depth) = depth {
             depth.read = read;
