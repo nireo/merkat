@@ -12,8 +12,8 @@ most laptops have.
 Every tool counts canonical 31-mers, those seen once too, into its own format,
 on 8 threads and within 4 GiB of memory. merkat and FastK read CRAM themselves.
 KMC does not, so samtools writes FASTA for it first, on as many threads: that is
-timed too, by itself and as part of the whole. (KMC reads no pipes. Of BAM, which
-samtools writes faster, it hung in most runs.) merkat counts the same FASTA, for
+timed too, by itself and as part of the whole. (KMC reads no pipes, and hung on the
+BAM of these reads, which samtools writes faster.) merkat counts the same FASTA, for
 comparison, and has to find what KMC does. FastK counts secondary and
 supplementary alignments as reads as well, so it finds a few more k-mers.
 

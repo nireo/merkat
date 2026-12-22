@@ -167,7 +167,8 @@ same number of k-mers of every count below 10,000, the most that was compared. F
 counts secondary and supplementary alignments as reads too, so it does a little more.
 
 KMC reads BAM as well, and samtools takes 22 s to write that without qualities. But
-KMC hung on it, in four runs of four, and in five of eight on a small part of it.
+KMC hung on it, within 4 GiB and within 12. On a small part of it (5.7 million reads)
+it hung in four runs of four within 4 GiB, and in none of three within 12.
 
 ## Looking k-mers up
 
