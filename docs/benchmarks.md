@@ -154,10 +154,10 @@ so `samtools fasta`, on 8 threads too, writes FASTA for it first:
 
 | | Wall time | CPU time | Peak memory |
 |---|---:|---:|---:|
-| merkat | **10.5 s** | 65 s | 4.4 GiB |
+| merkat | **10.5 s** | 65 s | **2.4 GiB** |
 | FastK | 147.3 s | 867 s | 6.6 GiB |
-| samtools, then KMC | 241.4 s | 1094 s | **3.8 GiB** |
-| samtools, then merkat | 131.8 s | 287 s | 6.2 GiB |
+| samtools, then KMC | 241.4 s | 1094 s | 3.8 GiB |
+| samtools, then merkat | 131.8 s | 287 s | 2.0 GiB |
 | `samtools fasta` alone | 95.4 s | 176 s | 0.6 GiB |
 
 merkat counts what reads share with the reference genome once for all of them, which
@@ -165,6 +165,8 @@ FASTA no longer tells. Its three runs took 9.5, 10.5 and 14.7 s, all with 61 to 
 of CPU time; those of the other tools differ by less than 5%. merkat and KMC find the
 same number of k-mers of every count below 10,000, the most that was compared. FastK
 counts secondary and supplementary alignments as reads too, so it does a little more.
+merkat's peak memory is from later runs, three of CRAM and one of FASTA, since when it
+sums the copies of k-mers that occur millions of times early; it is no slower for that.
 
 KMC reads BAM as well, and samtools takes 22 s to write that without qualities. But
 KMC hung on it, within 4 GiB and within 12. On a small part of it (5.7 million reads)

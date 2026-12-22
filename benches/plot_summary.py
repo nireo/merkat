@@ -30,7 +30,7 @@ COUNTING = [
     ("Human reads (28.8 Gbp) within 4 GiB on an Apple M5, 8 threads",
      [("merkat", 35.4, 3.3), ("KMC 3", 161.8, 3.8), ("FastK", 317.3, 5.9)]),
     ("Human reads (33.6 Gbp) in a CRAM file, as above; for KMC 3, samtools first makes FASTA of it",
-     [("merkat", 10.5, 4.4), ("FastK", 147.3, 6.6), ("KMC 3", 241.4, 3.8)]),
+     [("merkat", 10.5, 2.4), ("FastK", 147.3, 6.6), ("KMC 3", 241.4, 3.8)]),
 ]
 
 # Other tasks on the C. elegans databases on the Apple M5: (task, merkat, KMC).
