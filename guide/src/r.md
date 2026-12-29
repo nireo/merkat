@@ -80,12 +80,27 @@ m <- merkat_matrix(c("a.merkat", "b.merkat"), min_samples = 2)
 merkat_convert("counts.merkat", "counts.kff")
 ```
 
-| Function | Guide |
-|---|---|
-| `merkat_filter`, `merkat_profile` | [Filter reads](filter.md) |
-| `merkat_ops` | [Combine databases](combine.md) |
-| `merkat_matrix` | [Compare samples](compare.md) |
-| `merkat_convert` | [Use files from other tools](other-tools.md) |
+The guides explain what each function does:
+
+<div class="cards">
+
+- [Filter reads](filter.md)
+
+  `merkat_filter` and `merkat_profile`
+
+- [Combine databases](combine.md)
+
+  `merkat_ops`
+
+- [Compare samples](compare.md)
+
+  `merkat_matrix`
+
+- [Use files from other tools](other-tools.md)
+
+  `merkat_convert`
+
+</div>
 
 ## What needs the command line
 

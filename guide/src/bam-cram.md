@@ -26,6 +26,19 @@ merkat count -k 31 --reference genome.fa aligned.cram -o counts.tsv
 `merkat count` and `merkat matrix -k` read CRAM files. `merkat filter` and
 `merkat profile` do not.
 
+When many reads match the same part of the genome, merkat counts that part once for all of
+them. This makes it fast on CRAM files with many reads.
+
+<table class="bars" style="--max: 241.4">
+<caption>Time to count the 31-mers of a human CRAM file, shorter is better</caption>
+<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 10.5"></span>10.5 s</td></tr>
+<tr><th scope="row">FastK</th><td><span style="--value: 147.3"></span>147.3 s</td></tr>
+<tr><th scope="row">KMC 3</th><td><span style="--value: 241.4"></span>241.4 s</td></tr>
+</table>
+
+The file has 33.6 billion bases. Each tool had a memory limit of 4 GiB on an Apple M5. KMC
+does not read CRAM files, so its time includes converting the file with `samtools`.
+
 ## Which reads merkat counts
 
 A BAM or CRAM file can list the same read more than once, for example if the read matches

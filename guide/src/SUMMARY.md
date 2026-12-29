@@ -29,3 +29,4 @@
 
 - [All commands](commands.md)
 - [Benchmarks](benchmarks.md)
+  - [All results](all-results.md)

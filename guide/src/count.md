@@ -85,13 +85,33 @@ k-mers, run:
 merkat count -k 31 reads.fastq.gz --histogram counts.hist
 ```
 
-Each line has a count, a tab and the number of different k-mers with that count.
-For the small file in [Count your first k-mers](first-count.md), it looks like this:
+Each line has a count, a tab and the number of different k-mers with that count. This is
+the result for the small file in [Count your first k-mers](first-count.md):
+
+<div class="columns">
+<div>
+
+The k-mers:
+
+```text
+AACGT	3
+CAACG	2
+GCAAC	2
+TGCAA	2
+```
+
+</div>
+<div>
+
+The histogram:
 
 ```text
 2	3
 3	1
 ```
+
+</div>
+</div>
 
 Three k-mers occur twice, and one k-mer occurs three times.
 

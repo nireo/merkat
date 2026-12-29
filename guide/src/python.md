@@ -91,12 +91,27 @@ kmers, table = merkat.matrix(["a.merkat", "b.merkat"], min_samples=2)
 merkat.convert("counts.merkat", "counts.kff")
 ```
 
-| Function | Guide |
-|---|---|
-| `filter_reads`, `profile` | [Filter reads](filter.md) |
-| `ops` | [Combine databases](combine.md) |
-| `matrix` | [Compare samples](compare.md) |
-| `convert` | [Use files from other tools](other-tools.md) |
+The guides explain what each function does:
+
+<div class="cards">
+
+- [Filter reads](filter.md)
+
+  `filter_reads` and `profile`
+
+- [Combine databases](combine.md)
+
+  `ops`
+
+- [Compare samples](compare.md)
+
+  `matrix`
+
+- [Use files from other tools](other-tools.md)
+
+  `convert`
+
+</div>
 
 ## What needs the command line
 

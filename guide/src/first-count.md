@@ -73,4 +73,18 @@ A count of 0 means that the k-mer is not in the database.
 
 ## Next step
 
-Read [Count k-mers](count.md) to use merkat on your own files.
+<div class="cards">
+
+- [Count k-mers](count.md)
+
+  Use merkat on your own files, and set the memory and the output.
+
+- [Read a database](databases.md)
+
+  Look up k-mers, make a histogram or write the counts as text.
+
+- [Use a library](index.md#use-merkat-in-your-code)
+
+  Count k-mers in Python, R, C, C++ or Rust.
+
+</div>

@@ -24,10 +24,25 @@ merkat --version
 
 Each library has its own page with install steps:
 
+<div class="cards">
+
 - [Python](python.md#install)
+
+  Python 3.11 or newer.
+
 - [R](r.md#install)
+
+  Needs Rust to build.
+
 - [C and C++](c.md#install)
+
+  Needs Rust and GNU make to build.
+
 - [Rust](rust.md#install)
+
+  Add it with `cargo add`.
+
+</div>
 
 ## Make merkat faster on your computer
 
@@ -41,3 +56,11 @@ RUSTFLAGS="-C target-cpu=native" cargo install merkat
 ```
 
 This program may not run on other computers.
+
+## Next step
+
+<div class="start">
+
+[Count your first k-mers](first-count.md)
+
+</div>

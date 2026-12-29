@@ -87,10 +87,11 @@ a temporary file on disk. This lets you count large files on an ordinary compute
 This chart shows the time to count the 31-mers of a human sample on an Apple M5. The sample
 has 28.8 billion bases. Each tool used 8 threads and had a memory limit of 4 GiB.
 
-<table class="bars">
-<tr class="ours"><th scope="row">merkat</th><td><span style="--share: 0.112"></span>35.4 s</td></tr>
-<tr><th scope="row">KMC 3</th><td><span style="--share: 0.510"></span>161.8 s</td></tr>
-<tr><th scope="row">FastK</th><td><span style="--share: 1"></span>317.3 s</td></tr>
+<table class="bars" style="--max: 317.3">
+<caption>Time to count, shorter is better</caption>
+<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 35.4"></span>35.4 s</td></tr>
+<tr><th scope="row">KMC 3</th><td><span style="--value: 161.8"></span>161.8 s</td></tr>
+<tr><th scope="row">FastK</th><td><span style="--value: 317.3"></span>317.3 s</td></tr>
 </table>
 
 [Benchmarks](benchmarks.md) has more results and explains how they were measured.

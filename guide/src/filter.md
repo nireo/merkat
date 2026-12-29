@@ -63,6 +63,52 @@ With `--min-count 3`, merkat ignores k-mers in the database that have a count be
   one. If the first k-mer of the read is missing, merkat removes the read.
 - `--mask` replaces every base of each missing k-mer with `N`. It keeps all reads.
 
+This example uses 5-mers. The database has all k-mers of `good`, the first two of `error`, and
+none of `other`:
+
+<div class="columns three">
+<div>
+
+The reads:
+
+```text
+>good
+ACGTTGCA
+>error
+ACGTTGGA
+>other
+CCCCCCCC
+```
+
+</div>
+<div>
+
+With `--trim`:
+
+```text
+>good
+ACGTTGCA
+>error
+ACGTTG
+```
+
+</div>
+<div>
+
+With `--mask`:
+
+```text
+>good
+ACGTTGCA
+>error
+ACNNNNNN
+>other
+NNNNNNNN
+```
+
+</div>
+</div>
+
 ## Get the counts of each read
 
 `merkat profile` does not change the reads. It writes the count of every k-mer in every
@@ -83,3 +129,14 @@ read3	3	0	0	0
 ```
 
 K-mers that contain an `N` have a count of 0.
+
+## Speed
+
+<table class="bars" style="--max: 20.5">
+<caption>Time to filter 10 million reads, shorter is better</caption>
+<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 6.4"></span>6.4 s</td></tr>
+<tr><th scope="row">KMC 3</th><td><span style="--value: 20.5"></span>20.5 s</td></tr>
+</table>
+
+The reads are 100 bases long, and the database has 263 million k-mers. Both tools ran on all
+10 cores of an Apple M5.

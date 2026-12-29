@@ -62,13 +62,32 @@ fn main() -> std::io::Result<()> {
 
 ## Other types
 
-| Type | Use |
-|---|---|
-| `DiskCounter` | Count with a memory limit |
-| `PanelCounter` | [Count only the k-mers you need](panels.md) |
-| `SetOperation` | [Combine databases](combine.md) |
-| `Filter`, `Profile` | [Filter reads](filter.md) |
-| `Matrix`, `MatrixCounter` | [Compare samples](compare.md) |
-| `Convert` | [Use files from other tools](other-tools.md) |
+<div class="cards">
+
+- [Count within a memory limit](count.md#set-the-memory)
+
+  `DiskCounter`
+
+- [Count only the k-mers you need](panels.md)
+
+  `PanelCounter`
+
+- [Combine databases](combine.md)
+
+  `SetOperation`
+
+- [Filter reads](filter.md)
+
+  `Filter` and `Profile`
+
+- [Compare samples](compare.md)
+
+  `Matrix` and `MatrixCounter`
+
+- [Use files from other tools](other-tools.md)
+
+  `Convert`
+
+</div>
 
 The [API documentation](api/merkat/index.html) describes every type and function.

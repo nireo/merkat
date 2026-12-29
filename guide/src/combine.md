@@ -25,6 +25,16 @@ you cannot mix databases made with and without `--forward`.
 | `a - b` | Those in `a` but not in `b` | The count in `a` |
 | `a ~ b` | Those in `a` with a larger count than in `b` | The count in `a` minus the count in `b` |
 
+This example shows the result of each operation for a few k-mers. The columns `a` and `b` have the counts in
+the two databases, and a dash means that the k-mer is not there:
+
+| k-mer | `a` | `b` | `a + b` | `a * b` | `a - b` | `a ~ b` |
+|---|---:|---:|---:|---:|---:|---:|
+| `AACGT` | 3 | 1 | 4 | 1 | – | 2 |
+| `CAACG` | 2 | – | 2 | – | 2 | 2 |
+| `CGTTC` | – | 1 | 1 | – | – | – |
+| `TGCAA` | 2 | 1 | 3 | 1 | – | 1 |
+
 merkat does `*` first, then the others from left to right. Use parentheses to change the
 order.
 

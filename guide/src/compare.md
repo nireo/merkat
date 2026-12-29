@@ -15,14 +15,17 @@ The columns get their names from the files. To choose a name, write it before th
 merkat matrix liver=a.merkat heart=b.merkat -o matrix.tsv
 ```
 
-The output starts like this:
+The table looks like this:
 
-```text
-kmer	liver	heart
-```
+| kmer | liver | heart |
+|---|---:|---:|
+| CGTTC | 0 | 1 |
+| CAACG | 2 | 0 |
+| AACGT | 3 | 1 |
+| TGCAA | 2 | 1 |
 
-Each row after that has a k-mer and its count in each sample. The count is 0 if the sample
-does not have the k-mer. The rows are not in alphabetical order.
+Each row has a k-mer and its count in each sample. The count is 0 if the sample does not have
+the k-mer. The rows are not in alphabetical order. In the file, tabs separate the columns.
 
 ## From sequences
 

@@ -42,8 +42,13 @@ If a sequence has no unique k-mers, `unique_min`, `unique_median` and `unique_me
 
 ## Example
 
-This example uses `reads.fa` from [Count your first k-mers](first-count.md). Save this
-text as `genes.fa`:
+This example counts the k-mers of two short genes in the reads from
+[Count your first k-mers](first-count.md).
+
+<div class="columns">
+<div>
+
+The genes, `genes.fa`:
 
 ```text
 >geneA
@@ -52,7 +57,22 @@ ACGTTG
 GGGGGG
 ```
 
-Then run:
+</div>
+<div>
+
+The reads, `reads.fa`:
+
+```text
+>read1
+ACGTTGCA
+>read2
+ACGTTGCA
+>read3
+ACGTTNCA
+```
+
+</div>
+</div>
 
 ```sh
 merkat count -k 5 --only genes.fa --sorted reads.fa
@@ -66,3 +86,22 @@ CCCCC	0
 
 `geneB` has only one distinct k-mer, `GGGGG`. merkat writes its canonical form,
 `CCCCC`. It is not in the reads, so its count is 0.
+
+With `--per-sequence`, the first columns of the result are:
+
+| sequence | kmers | found | min | median | mean |
+|---|---:|---:|---:|---:|---:|
+| geneA | 2 | 2 | 2 | 2.5 | 2.50 |
+| geneB | 2 | 0 | 0 | 0 | 0.00 |
+
+## Speed
+
+<table class="bars" style="--max: 132.9">
+<caption>Time to count 45 million chosen k-mers, shorter is better</caption>
+<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 6.7"></span>6.7 s</td></tr>
+<tr><th scope="row">KMC 3</th><td><span style="--value: 103.7"></span>103.7 s</td></tr>
+<tr><th scope="row">Jellyfish</th><td><span style="--value: 132.9"></span>132.9 s</td></tr>
+</table>
+
+The reads are from a human sample and have 7.2 billion bases. Each tool used 10 threads on an
+Apple M5. KMC has no such option, so it counted all k-mers and then kept the chosen ones.

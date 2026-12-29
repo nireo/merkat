@@ -13,7 +13,7 @@ merkat count -k 31 --format binary reads.fastq.gz -o counts.merkat
 merkat query counts.merkat ACGTACGTACGTACGTACGTACGTACGTACG
 ```
 
-merkat prints the k-mer and its count. The count is 0 if the k-mer is not in the
+merkat prints the k-mer, a tab and its count. The count is 0 if the k-mer is not in the
 database. The k-mer must have the same length as the k-mers in the database.
 
 To look up many k-mers, put them in a file, one per line:
@@ -21,6 +21,31 @@ To look up many k-mers, put them in a file, one per line:
 ```sh
 merkat query counts.merkat -f kmers.txt -o found.tsv
 ```
+
+<div class="columns">
+<div>
+
+For example, if `kmers.txt` has:
+
+```text
+ACGTT
+TGCAA
+GGGGG
+```
+
+</div>
+<div>
+
+then `found.tsv` has:
+
+```text
+ACGTT	3
+TGCAA	2
+GGGGG	0
+```
+
+</div>
+</div>
 
 merkat does not load the whole database, so the database can be larger than your
 memory.
