@@ -17,5 +17,9 @@ site-url = "/merkat/"
 git-repository-url = "https://github.com/nireo/merkat"
 edit-url-template = "https://github.com/nireo/merkat/edit/master/guide/{path}"
 
+# The playground that runs Rust examples does not have merkat.
+[output.html.playground]
+runnable = false
+
 [output.html.fold]
 enable = false
