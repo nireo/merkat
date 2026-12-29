@@ -308,16 +308,12 @@ jobs:
       - name: Smoke-test Linux wheel on glibc 2.17 (manylinux2014)
         if: matrix.zig
         run: |
-          docker run --rm -v "$RUNNER_TEMP/wheels:/wheels:ro" "${{ matrix.manylinux_image }}" bash -euo pipefail -c '
-            /opt/python/cp311-cp311/bin/python -m venv /tmp/venv
-            /tmp/venv/bin/pip install --quiet --no-deps /wheels/merkat-*.whl
-            /tmp/venv/bin/python -c "
-import merkat
-assert merkat.__version__ == \"${{ needs.check.outputs.version }}\"
-c = merkat.count_records([\"ACGTACGT\"], k=5)
-assert c[\"ACGTA\"] == 2
-"
-          '
+          docker run --rm -e EXPECTED_VERSION="${{ needs.check.outputs.version }}" \
+            -v "$RUNNER_TEMP/wheels:/wheels:ro" "${{ matrix.manylinux_image }}" bash -euo pipefail -c '
+              /opt/python/cp311-cp311/bin/python -m venv /tmp/venv
+              /tmp/venv/bin/pip install --quiet --no-deps /wheels/merkat-*.whl
+              /tmp/venv/bin/python -c "import os, merkat; assert merkat.__version__ == os.environ[\"EXPECTED_VERSION\"]; c = merkat.count_records([\"ACGTACGT\"], k=5); assert c[\"ACGTA\"] == 2"
+            '
       - name: Verify macOS x86_64 wheel architecture
         if: matrix.name == 'macos-x86_64'
         run: |
