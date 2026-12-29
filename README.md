@@ -91,7 +91,7 @@ merkat hetmers counts.ktab -L 12 -o counts.smu
 ## Python, R, C and C++
 
 ```sh
-pip install merkat
+cd bindings/python && maturin develop --release
 R CMD INSTALL bindings/r
 make -C bindings/c install
 ```

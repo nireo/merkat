@@ -3,12 +3,6 @@
 Python bindings for [merkat](https://github.com/nireo/merkat), a fast exact DNA
 k-mer counter written in Rust.
 
-## Installation
-
-```sh
-pip install merkat
-```
-
 ## Usage
 
 ```python
