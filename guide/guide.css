@@ -60,3 +60,11 @@ html {
 .chapter li.header-item a.current-header {
     color: var(--sidebar-fg);
 }
+
+/* A line under the name of each group of pages in the sidebar. */
+.chapter li.part-title {
+    margin-block: 1.4em 0.6em;
+    border-block-end: 1px solid color-mix(in srgb, var(--sidebar-fg) 20%, var(--sidebar-bg));
+    padding-block-end: 0.3em;
+    line-height: 1.5;
+}
