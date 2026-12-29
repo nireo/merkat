@@ -1,0 +1,39 @@
+/* The colors and fonts of nireo.github.io. */
+:root {
+    --mono-font: Menlo, ui-monospace, monospace;
+    --code-font-size: 0.875em;
+    --content-max-width: 720px;
+}
+
+html {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+.light {
+    --bg: #ffffff;
+    --fg: #000000;
+    --links: #1d4fc4;
+    --sidebar-bg: #f7f7f7;
+    --sidebar-fg: #000000;
+    --sidebar-active: #1d4fc4;
+    --inline-code-color: #000000;
+}
+
+.coal {
+    --bg: #151515;
+    --fg: #d6d6d6;
+    --links: #9dbdf7;
+    --sidebar-bg: #1c1c1c;
+    --sidebar-fg: #d6d6d6;
+    --sidebar-active: #9dbdf7;
+    --inline-code-color: #d6d6d6;
+}
+
+/* Wide tables scroll by themselves, not with the page. */
+.table-wrapper {
+    overflow-x: auto;
+}
+
+.content th:not([style]) {
+    text-align: left;
+}

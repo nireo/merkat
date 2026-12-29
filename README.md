@@ -7,6 +7,8 @@ CRAM, and works from the command line, Rust, Python, R, C and C++.
 It is made for ordinary machines. It stays within the memory you give it, and
 puts what does not fit in a temporary file.
 
+The [guide](https://nireo.github.io/merkat/) explains how to install merkat and use it.
+
 ## Benchmarks
 
 ![Wall time and peak memory of merkat, MKC, KMC 3 and FastK counting 31-mers on an AMD EPYC, an Intel Xeon and an Apple M5, there of a CRAM file too, and how many times faster merkat is than KMC 3 at lookups, filtering, unions and conversions](docs/benchmarks.png)

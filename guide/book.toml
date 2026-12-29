@@ -1,0 +1,21 @@
+[book]
+title = "merkat guide"
+description = "How to count k-mers in DNA with merkat"
+language = "en"
+
+[build]
+build-dir = "../target/guide"
+# commands.md is made by commands.sh, so a missing page is a mistake.
+create-missing = false
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+no-section-label = true
+additional-css = ["guide.css"]
+site-url = "/merkat/"
+git-repository-url = "https://github.com/nireo/merkat"
+edit-url-template = "https://github.com/nireo/merkat/edit/master/guide/{path}"
+
+[output.html.fold]
+enable = false
