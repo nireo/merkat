@@ -41,7 +41,7 @@ You can choose what to write:
 | `--sorted` | Write k-mers in alphabetical order. |
 
 `--prefix` compares the k-mers as the database stores them. By default, that is the
-[canonical](first-count.md#3-understand-the-result) form.
+[canonical](first-count.md#understand-the-result) form.
 
 ## Make a histogram
 

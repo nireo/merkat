@@ -2,7 +2,7 @@
 
 This page uses a very small file, so you can check the results yourself.
 
-## 1. Make a file
+## Make a file
 
 Save this text as `reads.fa`:
 
@@ -17,7 +17,7 @@ ACGTTNCA
 
 This is a FASTA file with three reads.
 
-## 2. Count
+## Count the k-mers
 
 Count all k-mers that are 5 bases long:
 
@@ -37,7 +37,7 @@ TGCAA	2
 `--sorted` puts the k-mers in alphabetical order. Without it, merkat is faster
 but the order is not alphabetical.
 
-## 3. Understand the result
+## Understand the result
 
 `read1` starts with `ACGTT`, but the result has `AACGT`. This is because DNA has
 two strands. `AACGT` is the reverse complement of `ACGTT`: it is the same piece
@@ -50,7 +50,7 @@ writes the form that comes first in the alphabet. This form is called the
 `read3` contains an `N`, which means that the base is unknown. merkat skips every
 k-mer that contains an `N`, so it counts only `ACGTT` from this read.
 
-## 4. Save the counts
+## Save the counts
 
 Save the counts in a database, which is a file that merkat can search:
 

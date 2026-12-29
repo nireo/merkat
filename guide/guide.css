@@ -37,3 +37,26 @@ html {
 .content th:not([style]) {
     text-align: left;
 }
+
+/* The sections of the open page, below its name in the sidebar: small and gray,
+   but for the one that is being read. */
+.on-this-page {
+    margin: 0.3em 0 0.8em;
+    border: 0;
+    padding-left: 14px;
+    font-size: 0.9em;
+}
+
+.chapter li.header-item {
+    margin-block: 0.25em;
+    line-height: 1.4;
+}
+
+.chapter li.header-item a {
+    color: color-mix(in srgb, var(--sidebar-fg) 60%, var(--sidebar-bg));
+}
+
+.chapter li.header-item a:hover,
+.chapter li.header-item a.current-header {
+    color: var(--sidebar-fg);
+}
