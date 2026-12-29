@@ -58,7 +58,8 @@ pub fn gzip_level(path: &Path) -> Option<u32> {
 }
 
 /// What an output is written as.
-#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 pub enum OutputFormat {
     Tsv,
     Binary,
@@ -83,9 +84,14 @@ impl From<Format> for OutputFormat {
 
 impl OutputFormat {
     pub fn parse(name: &str) -> io::Result<Self> {
-        let name = if name == "merkat" { "binary" } else { name };
-        clap::ValueEnum::from_str(name, false)
-            .map_err(|_| refused("format must be 'binary', 'tsv', 'kmc', 'kff' or 'fastk'"))
+        match name {
+            "tsv" => Ok(Self::Tsv),
+            "binary" | "merkat" => Ok(Self::Binary),
+            "kmc" => Ok(Self::Kmc),
+            "kff" => Ok(Self::Kff),
+            "fastk" => Ok(Self::Fastk),
+            _ => Err(refused("format must be 'binary', 'tsv', 'kmc', 'kff' or 'fastk'")),
+        }
     }
 
     /// The files that an output at `path` is: two for a KMC database, named

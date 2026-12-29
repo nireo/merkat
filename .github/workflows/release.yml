@@ -1,0 +1,424 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to check in dry-run (defaults to Cargo.toml version)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Kept in sync with .github/workflows/ci.yml.
+  RUST_VERSION: 1.95.0
+
+jobs:
+  check:
+    name: Check versions and crate package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Check versions across manifests and lockfiles
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys, tomllib
+
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/v"):
+              expected = ref.removeprefix("refs/tags/v")
+          elif os.environ.get("INPUT_VERSION"):
+              expected = os.environ["INPUT_VERSION"].lstrip("v")
+          else:
+              expected = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
+
+          checks = []
+
+          def check_toml(path, keys):
+              data = tomllib.loads(pathlib.Path(path).read_text())
+              cur = data
+              for key in keys:
+                  cur = cur[key]
+              checks.append((f"{path}:{'.'.join(keys)}", cur))
+
+          def check_lock(path, names):
+              data = tomllib.loads(pathlib.Path(path).read_text())
+              by_name = {pkg["name"]: pkg["version"] for pkg in data.get("package", [])}
+              for name in names:
+                  checks.append((f"{path}:{name}", by_name.get(name)))
+
+          check_toml("Cargo.toml", ["package", "version"])
+          check_lock("Cargo.lock", ["merkat"])
+          check_toml("bindings/python/pyproject.toml", ["project", "version"])
+          check_toml("bindings/python/Cargo.toml", ["package", "version"])
+          check_lock("bindings/python/Cargo.lock", ["merkat", "merkat-python"])
+          check_toml("bindings/c/Cargo.toml", ["package", "version"])
+          check_lock("bindings/c/Cargo.lock", ["merkat", "merkat-c"])
+          check_toml("bindings/r/src/rust/Cargo.toml", ["package", "version"])
+          check_lock("bindings/r/src/rust/Cargo.lock", ["merkat", "merkat-r"])
+
+          desc = pathlib.Path("bindings/r/DESCRIPTION").read_text()
+          match = re.search(r"^Version:\s*(\S+)\s*$", desc, re.MULTILINE)
+          checks.append(("bindings/r/DESCRIPTION:Version", match.group(1) if match else None))
+
+          mismatches = [(label, got) for label, got in checks if got != expected]
+          for label, got in checks:
+              print(f"{label} = {got}")
+          if mismatches:
+              print(f"\nExpected version {expected}, but found mismatches:", file=sys.stderr)
+              for label, got in mismatches:
+                  print(f"  - {label}: {got!r}", file=sys.stderr)
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={expected}\n")
+          PY
+      - name: Verify crates.io package builds cleanly
+        run: cargo package --locked
+      - name: Generate third-party dependency licenses
+        run: |
+          cargo install --locked cargo-bundle-licenses
+          cargo bundle-licenses --format yaml --output THIRDPARTY.yml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: thirdparty-licenses
+          path: THIRDPARTY.yml
+
+  cli:
+    name: CLI (${{ matrix.target }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            zig: true
+            glibc: "2.17"
+            manylinux_image: quay.io/pypa/manylinux2014_x86_64
+            expect_v2: true
+            strip: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            zig: true
+            glibc: "2.17"
+            manylinux_image: quay.io/pypa/manylinux2014_aarch64
+            expect_v2: false
+            strip: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            zig: false
+            expect_v2: false
+            strip: false
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            zig: false
+            expect_v2: true
+            strip: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: thirdparty-licenses
+      - name: Install zig and cargo-zigbuild
+        if: matrix.zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig-venv"
+          "$RUNNER_TEMP/zig-venv/bin/pip" install --quiet cargo-zigbuild ziglang
+          echo "$RUNNER_TEMP/zig-venv/bin" >> "$GITHUB_PATH"
+      - name: Build CLI binary
+        run: |
+          # RUSTFLAGS would silently replace .cargo/config.toml's x86-64-v2 setting.
+          if [ -n "${RUSTFLAGS:-}" ]; then
+            echo "RUSTFLAGS is unexpectedly set: $RUSTFLAGS" >&2
+            exit 1
+          fi
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --release --locked --bin merkat \
+              --target "${{ matrix.target }}.${{ matrix.glibc }}" -v 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            cargo build --release --locked --bin merkat \
+              --target "${{ matrix.target }}" -v 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
+          if [ "${{ matrix.expect_v2 }}" = "true" ]; then
+            grep -q -- "target-cpu=x86-64-v2" "$RUNNER_TEMP/build.log"
+          fi
+          if [ "${{ matrix.strip }}" = "true" ]; then
+            strip "target/${{ matrix.target }}/release/merkat"
+          fi
+      - name: Verify glibc symbol ceiling (<= 2.17)
+        if: matrix.zig
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+
+          out = subprocess.check_output(
+              ["readelf", "--version-info", "target/${{ matrix.target }}/release/merkat"],
+              text=True,
+          )
+          versions = sorted(set(re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)))
+          print("GLIBC versions referenced:", versions)
+          too_new = [
+              v for v in versions
+              if tuple(int(x) for x in v.split(".")) > (2, 17)
+          ]
+          if too_new:
+              print("ERROR: binary requires GLIBC newer than 2.17:", too_new, file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Smoke-test Linux binary on glibc 2.17 (manylinux2014)
+        if: matrix.zig
+        run: |
+          bin_dir="$PWD/target/${{ matrix.target }}/release"
+          docker run --rm -v "$bin_dir:/work:ro" "${{ matrix.manylinux_image }}" bash -euo pipefail -c '
+            ver=$(/work/merkat --version)
+            echo "$ver"
+            test "$ver" = "merkat ${{ needs.check.outputs.version }}"
+            printf ">r1\nACGTACGT\n" | /work/merkat count -k 5 - | grep -q "^ACGTA"
+            printf ">r1\nACGTACGT\n" | gzip | /work/merkat count -k 5 - | grep -q "^ACGTA"
+          '
+      - name: Smoke-test macOS binary
+        if: runner.os == 'macOS'
+        run: |
+          bin="target/${{ matrix.target }}/release/merkat"
+          file "$bin"
+          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
+            file "$bin" | grep -q "x86_64"
+            if arch -x86_64 "$bin" --version >/dev/null 2>&1; then
+              ver=$(arch -x86_64 "$bin" --version)
+              test "$ver" = "merkat ${{ needs.check.outputs.version }}"
+              printf ">r1\nACGTACGT\n" | arch -x86_64 "$bin" count -k 5 - | grep -q "^ACGTA"
+            else
+              echo "Rosetta unavailable; verified Mach-O x86_64 binary via file(1)"
+            fi
+          else
+            file "$bin" | grep -q "arm64"
+            ver=$("$bin" --version)
+            test "$ver" = "merkat ${{ needs.check.outputs.version }}"
+            printf ">r1\nACGTACGT\n" | "$bin" count -k 5 - | grep -q "^ACGTA"
+          fi
+      - name: Package archive
+        run: |
+          name="merkat-v${{ needs.check.outputs.version }}-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/$name"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/merkat" "$stage/"
+          cp README.md LICENSE THIRDPARTY.yml "$stage/"
+          tar -C "$RUNNER_TEMP" -czf "$RUNNER_TEMP/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/merkat-v${{ needs.check.outputs.version }}-${{ matrix.target }}.tar.gz
+
+  wheels:
+    name: Python wheel (${{ matrix.name }})
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            zig: true
+            strip: true
+            manylinux_image: quay.io/pypa/manylinux2014_x86_64
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            zig: true
+            strip: true
+            manylinux_image: quay.io/pypa/manylinux2014_aarch64
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            zig: false
+            strip: false
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            zig: false
+            strip: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/python -> target
+          key: wheel-${{ matrix.target }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build wheel
+        working-directory: bindings/python
+        run: |
+          if [ -n "${RUSTFLAGS:-}" ]; then
+            echo "RUSTFLAGS is unexpectedly set: $RUSTFLAGS" >&2
+            exit 1
+          fi
+          python -m venv "$RUNNER_TEMP/build-venv"
+          source "$RUNNER_TEMP/build-venv/bin/activate"
+          pip install --quiet "maturin>=1.9.3,<2.0"
+          args=(build --release --locked --target "${{ matrix.target }}" --out "$RUNNER_TEMP/wheels")
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            pip install --quiet cargo-zigbuild ziglang
+            args+=(--zig --compatibility manylinux2014)
+          fi
+          if [ "${{ matrix.strip }}" = "true" ]; then
+            args+=(--strip)
+          fi
+          maturin "${args[@]}"
+          ls -lh "$RUNNER_TEMP/wheels"
+      - name: Test wheel on host
+        if: matrix.name != 'macos-x86_64'
+        run: |
+          python -m venv "$RUNNER_TEMP/test-venv"
+          source "$RUNNER_TEMP/test-venv/bin/activate"
+          pip install --quiet pytest numpy
+          pip install --quiet --no-deps "$RUNNER_TEMP"/wheels/merkat-*.whl
+          python -c 'import merkat; assert merkat.__version__ == "${{ needs.check.outputs.version }}"'
+          pytest -q bindings/python/tests
+      - name: Smoke-test Linux wheel on glibc 2.17 (manylinux2014)
+        if: matrix.zig
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/wheels:/wheels:ro" "${{ matrix.manylinux_image }}" bash -euo pipefail -c '
+            /opt/python/cp311-cp311/bin/python -m venv /tmp/venv
+            /tmp/venv/bin/pip install --quiet --no-deps /wheels/merkat-*.whl
+            /tmp/venv/bin/python -c "
+import merkat
+assert merkat.__version__ == \"${{ needs.check.outputs.version }}\"
+c = merkat.count_records([\"ACGTACGT\"], k=5)
+assert c[\"ACGTA\"] == 2
+"
+          '
+      - name: Verify macOS x86_64 wheel architecture
+        if: matrix.name == 'macos-x86_64'
+        run: |
+          python3 - <<'PY'
+          import glob, subprocess, tempfile, zipfile
+
+          wheels = glob.glob("${{ runner.temp }}/wheels/merkat-*.whl")
+          assert len(wheels) == 1, wheels
+          with tempfile.TemporaryDirectory() as tmp:
+              with zipfile.ZipFile(wheels[0]) as zf:
+                  zf.extractall(tmp)
+              so = glob.glob(f"{tmp}/merkat/_merkat*.so")
+              assert len(so) == 1, so
+              info = subprocess.check_output(["file", so[0]], text=True)
+              print(info.strip())
+              assert "x86_64" in info, info
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.name }}
+          path: ${{ runner.temp }}/wheels/*.whl
+
+  sdist:
+    name: Python sdist
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/python -> target
+          key: sdist
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build and test source distribution outside repo
+        run: |
+          python -m venv "$RUNNER_TEMP/sdist-venv"
+          source "$RUNNER_TEMP/sdist-venv/bin/activate"
+          pip install --quiet "maturin>=1.9.3,<2.0" pytest numpy
+          (cd bindings/python && maturin sdist --out "$RUNNER_TEMP/sdist")
+          ls -lh "$RUNNER_TEMP/sdist"
+          pip install --no-build-isolation "$RUNNER_TEMP"/sdist/merkat-*.tar.gz
+          python -c 'import merkat; assert merkat.__version__ == "${{ needs.check.outputs.version }}"'
+          pytest -q bindings/python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: ${{ runner.temp }}/sdist/*.tar.gz
+
+  draft-release:
+    name: Create draft GitHub release
+    needs: [check, cli, wheels, sdist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cli-*
+          path: release-assets
+          merge-multiple: true
+      - name: Compute checksums
+        working-directory: release-assets
+        run: |
+          sha256sum merkat-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --draft \
+            --title "merkat ${{ github.ref_name }}" \
+            --generate-notes \
+            release-assets/merkat-*.tar.gz \
+            release-assets/SHA256SUMS.txt
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [draft-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/merkat
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@v1.14.3

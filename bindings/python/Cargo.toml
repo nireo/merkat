@@ -9,7 +9,7 @@ name = "_merkat"
 crate-type = ["cdylib"]
 
 [dependencies]
-merkat = { path = "../.." }
+merkat = { path = "../..", default-features = false }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 # Work around rust-lang/rust#157750 on macOS 27+ where stripping release cdylibs

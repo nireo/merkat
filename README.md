@@ -19,7 +19,7 @@ has all the numbers and how they were measured.
 ## Usage
 
 ```sh
-cargo install --path .
+cargo install merkat
 
 # Count, as KMER<TAB>COUNT
 merkat count -k 31 sample_R1.fastq.gz sample_R2.fastq.gz -o counts.tsv
@@ -89,7 +89,7 @@ merkat hetmers counts.ktab -L 12 -o counts.smu
 ## Python, R, C and C++
 
 ```sh
-cd bindings/python && maturin develop --release
+pip install merkat
 R CMD INSTALL bindings/r
 make -C bindings/c install
 ```

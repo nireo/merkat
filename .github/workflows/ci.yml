@@ -37,7 +37,9 @@ jobs:
             bindings/python -> target
             bindings/c -> target
       - name: Clippy
-        run: cargo clippy --locked --release --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --release --all-targets -- -D warnings
+          cargo clippy --locked --release --no-default-features --lib -- -D warnings
       # Code for AVX2 is in every x86-64 build and chosen when it runs, but
       # what a build counts on changes what is compiled: x86-64-v2 by default
       # (.cargo/config.toml), and these in RUSTFLAGS. --target keeps the flags
@@ -141,9 +143,17 @@ jobs:
         run: |
           python -m venv .venv
           source .venv/bin/activate
-          pip install maturin pytest numpy
+          pip install "maturin>=1.9.3,<2.0" pytest numpy
           maturin develop --release
           pytest -q tests
+          maturin sdist --out "$RUNNER_TEMP/sdist"
+      - name: Install and test source distribution outside repo
+        run: |
+          python -m venv "$RUNNER_TEMP/sdist-venv"
+          source "$RUNNER_TEMP/sdist-venv/bin/activate"
+          pip install "maturin>=1.9.3,<2.0" pytest numpy
+          pip install --no-build-isolation "$RUNNER_TEMP"/sdist/merkat-*.tar.gz
+          pytest -q bindings/python/tests
 
   c:
     name: C and C++ bindings (${{ matrix.os }})
@@ -194,3 +204,16 @@ jobs:
         run: |
           R CMD INSTALL bindings/r
           Rscript bindings/r/tests/test_merkat.R
+      - name: Build and test self-contained R source tarball
+        run: |
+          stage="$RUNNER_TEMP/r-tarball"
+          mkdir -p "$stage"
+          cp -R Cargo.toml LICENSE README.md src "$stage/"
+          mkdir -p "$stage/bindings"
+          cp -R bindings/r "$stage/bindings/r"
+          rm -rf "$stage/bindings/r/src/rust/target" "$stage/bindings/r/src/rust/merkat"
+          (cd "$stage/bindings/r" && Rscript bootstrap.R)
+          mkdir -p "$RUNNER_TEMP/r-out" "$RUNNER_TEMP/r-lib"
+          (cd "$RUNNER_TEMP/r-out" && R CMD build "$stage/bindings/r")
+          R CMD INSTALL -l "$RUNNER_TEMP/r-lib" "$RUNNER_TEMP"/r-out/merkat_*.tar.gz
+          R_LIBS="$RUNNER_TEMP/r-lib" Rscript bindings/r/tests/test_merkat.R

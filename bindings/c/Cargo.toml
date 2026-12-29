@@ -11,7 +11,7 @@ crate-type = ["cdylib", "staticlib"]
 doc = false
 
 [dependencies]
-counting = { package = "merkat", path = "../.." }
+counting = { package = "merkat", path = "../..", default-features = false }
 
 # Stripping breaks libraries on macOS 27+ (rust-lang/rust#157750).
 [profile.release]

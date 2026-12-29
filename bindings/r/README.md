@@ -5,7 +5,7 @@ counter written in Rust, built with [extendr](https://extendr.github.io).
 
 ## Installation
 
-Requires Rust (`rustc` >= 1.88 and `cargo`):
+Requires Rust (`rustc` >= 1.95 and `cargo`):
 
 ```sh
 R CMD INSTALL bindings/r
@@ -60,7 +60,7 @@ merkat_filter("target.merkat", c("r1.fq.gz", "r2.fq.gz"), "out1.fq.gz",
               paired_output = "out2.fq.gz", min_share = 0.5)  # pairs, kept together
 merkat_filter("counts.merkat", "reads.fq", "trimmed.fq", min_count = 3, trim = TRUE)
 
-# Union, intersection and differences of databases (see ?merkat_ops), by name;
+# Union, intersection and differences of databases (see `merkat ops --help`), by name;
 # returns the spectrum of the result
 spectrum <- merkat_ops("(a + b) - c", c(a = "x.merkat", b = "y.merkat", c = "z.merkat"),
                        output = "out.merkat")

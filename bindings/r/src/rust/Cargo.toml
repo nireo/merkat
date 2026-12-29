@@ -10,4 +10,4 @@ crate-type = ["staticlib"]
 
 [dependencies]
 extendr-api = { version = "0.9", features = ["result_list"] }
-merkat = { path = "../../../.." }
+merkat = { path = "../../../..", default-features = false }
