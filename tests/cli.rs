@@ -959,7 +959,8 @@ fn cram_files_are_read_with_their_reference() {
     assert_eq!(table(&ok(&[&with[..], &[&cram]].concat(), b"")), expected);
     assert_eq!(table(&ok(&with, &bytes)), expected);
     let error = fails(&[&count[..], &[&cram]].concat(), b"");
-    assert!(error.contains("v30.cram: CRAM container 1: ") && error.contains("(--reference)"), "{error}");
+    // (Threads read containers at the same time, and any may be the first to fail.)
+    assert!(error.contains("v30.cram: CRAM container ") && error.contains("(--reference)"), "{error}");
     // The reference is an input too, which is not written to.
     let temp = TempDir::new();
     let genome = std::fs::read(&reference).unwrap();
