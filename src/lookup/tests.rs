@@ -238,10 +238,10 @@ fn kmers_are_looked_up_a_bin_at_a_time() {
     let genome = random_sequence(40_000, 3);
     // Most of the database and little of it, from either strand, and others.
     let mut reads = vec![genome[5_000..35_000].to_vec(), reverse_complement(&genome[100..900])];
-    reads.push([&genome[7..400], b"NN", &genome[390..500], b"n", &vec![b'a'; 200]].concat());
+    reads.push([&genome[7..400], b"NN", &genome[390..500], b"n", &[b'a'; 200]].concat());
     reads.push(random_sequence(2_000, 9));
-    let few = vec![genome[..350].to_vec(), Vec::new(), random_sequence(300, 10)];
-    for k in [1, 2, 11, 16, 21, 31, 32] {
+    let few = vec![genome[..450].to_vec(), Vec::new(), random_sequence(300, 10)];
+    for k in [1, 2, 4, 5, 6, 7, 8, 9, 11, 16, 21, 31, 32, 33, 40, 41, 63, 64, 65, 96, 97, 128] {
         for strand in [StrandMode::Canonical, StrandMode::Forward] {
             let records = [&genome[..], &genome[2_000..6_000], &[b'A'; 90], &[b'T'; 40]];
             let counter = counted(records, k, strand);
@@ -379,9 +379,7 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
             };
         }
         for round in 0..200 {
-            if k > 32 {
-                break;
-            }
+            let k = [k.min(64), 31][round % 2];
             // Looked up a bin at a time, much of it and little.
             let mut damaged = database_of(sequences(), k, StrandMode::Canonical, Some(1 << 30));
             for _ in 0..1 + round % 3 {
@@ -392,7 +390,7 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
             let Ok(mut database) = opened(&damaged) else {
                 continue;
             };
-            database.is_small = round % 2 == 0;
+            database.is_small = round % 4 < 2;
             let sequences = sequences();
             let _ = database.counts_along_many(sequences.iter().map(Vec::as_slice));
             let _ = database.counts_along(&sequences[0][..400]);

@@ -507,7 +507,7 @@ impl Database {
                 let mut scratch = Scratch::new();
                 let cutter = Cutter::new(k, false);
                 let mut at = 0;
-                for bases in segments(sequences, ends, k, index * each, keys.len()) {
+                for Segment { bases, .. } in segments(sequences, ends, k, index * each, keys.len()) {
                     let end = at + bases.len() + 1 - k;
                     let (keys, bins) = (&mut keys[at..end], &mut bins[at..end]);
                     self.fill_packed(bases, keys, bins, &cutter, &mut scratch);
@@ -561,7 +561,7 @@ impl Database {
             let cutter = minimizer.then(|| Cutter::new(k, false));
             let mut long = LongScratch::default();
             let mut at = 0;
-            for bases in segments(sequences, ends, k, index * each, sought.len()) {
+            for Segment { bases, .. } in segments(sequences, ends, k, index * each, sought.len()) {
                 let end = at + bases.len() + 1 - k;
                 let extra = &mut extra[at * self.extra..end * self.extra];
                 let sought = &mut sought[at..end];
@@ -1246,6 +1246,14 @@ struct LongScratch {
     extra: Vec<u8>,
 }
 
+/// Part of a sequence: the bases of some of its k-mers.
+struct Segment<'s> {
+    /// Which sequence it is of, and which base of it is the first.
+    sequence: usize,
+    from: usize,
+    bases: &'s [u8],
+}
+
 /// The bases of the `kmers` k-mers from the `first` on, of those of all
 /// `sequences` one after the other, whose k-mers end at `ends`: of every
 /// sequence that has some of them, the part with those.
@@ -1255,19 +1263,23 @@ fn segments<'a, 's: 'a>(
     k: usize,
     first: usize,
     kmers: usize,
-) -> impl Iterator<Item = &'s [u8]> + 'a {
+) -> impl Iterator<Item = Segment<'s>> + 'a {
     let last = first + kmers;
-    let from = ends.partition_point(|&end| end <= first);
-    let sequences = sequences[from..].iter().zip(&ends[from..]);
+    let skipped = ends.partition_point(|&end| end <= first);
+    let sequences = sequences[skipped..].iter().zip(&ends[skipped..]).enumerate();
     sequences
-        .map_while(move |(&sequence, &end)| {
+        .map_while(move |(index, (&sequence, &end))| {
             let start = end - (sequence.len() + 1).saturating_sub(k);
-            (start < last).then_some((sequence, start, end))
+            (start < last).then_some((skipped + index, sequence, start, end))
         })
-        .filter(|&(_, start, end)| start < end)
-        .map(move |(sequence, start, end)| {
+        .filter(|&(_, _, start, end)| start < end)
+        .map(move |(index, sequence, start, end)| {
             let (from, to) = (first.max(start) - start, last.min(end) - start);
-            &sequence[from..to + k - 1]
+            Segment {
+                sequence: index,
+                from,
+                bases: &sequence[from..to + k - 1],
+            }
         })
 }
 

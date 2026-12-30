@@ -18,16 +18,21 @@
 //! What is not in memory is read a part at a time, so a database is read from
 //! its start to its end, whatever is looked up in it and in whatever order.
 
+use std::convert::Infallible;
 use std::io;
 use std::mem::MaybeUninit;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Batch, Database, Entry, Group, PackedKeys, Sought, Wanted, cold, damaged, segments};
+use super::{
+    Batch, Database, Entry, Group, PackedKeys, Segment, Sought, Wanted, cold, damaged, segments,
+};
 use crate::block::{Block, LOOKUP_SLACK};
 use crate::database::{Binning, Keys};
+use crate::query::revcomp64;
 use crate::routes::on_workers;
 use crate::simd::vectorized;
+use crate::sortcount::{Keys as _, Shape};
 use crate::superkmer::{BINS, Cutter, Scratch};
 use crate::{StrandMode, invalid};
 
@@ -49,11 +54,15 @@ const TAIL: usize = 1024;
 /// million is as far as a fourth of that, in a table that is half full.
 const FAR: usize = 128;
 const _: () = assert!(FAR.is_power_of_two() && FAR < TAIL);
+/// The slots of a table, at least, as a power of two.
+const LEAST_SLOTS: u32 = 10;
+const _: () = assert!(1 << LEAST_SLOTS > FAR);
 
 /// Consecutive k-mers of a sequence with the same bin.
 #[derive(Clone, Copy)]
 struct Run {
-    /// Their bases, the first in the top bits.
+    /// Their bases, the first in the top bits, or of k > 32, which sequence they
+    /// are of, and at which base of it the first one starts.
     bases: [u64; 2],
     /// The first one's place among all k-mers of the batch.
     at: u32,
@@ -189,31 +198,36 @@ unsafe impl Sync for Target {}
 /// them its count, or if it is no less, the most there is room for. Values
 /// with the same low bits have first choices at least [`FAR`] slots apart, and
 /// none is as far from its own, so that is enough to tell them apart. A slot
-/// without a value is zero, as counts are not.
-#[derive(Default)]
-struct Table {
+/// without a value is zero, as counts are not. Keys that have more to them, in
+/// `B` bytes, may have the same value.
+struct Table<const B: usize> {
     slots: Vec<u64>,
     /// The counts that slots have no room for.
     large: Vec<u64>,
+    /// What keys have beside the values in slots.
+    beside: Vec<[u8; B]>,
     /// How far to shift a value for its first choice.
     shift: u32,
     /// The bits of a count in a slot.
     free: u32,
 }
 
-/// What a thread needs to see to a bin.
-#[derive(Default)]
-struct Seeing {
+/// What a thread needs to see to a bin of a database whose keys have up to `B`
+/// bytes beside their values.
+struct Seeing<const B: usize> {
     /// The values of the k-mers that are looked up, those of a part one after
     /// the other, and the place of each among those of the bin.
     values: Vec<u64>,
     places: Vec<u32>,
     parted: Vec<u64>,
+    /// What the k-mers have beside those values, in the same order.
+    beside: Vec<[u8; B]>,
+    parted_beside: Vec<[u8; B]>,
     ends: Vec<usize>,
     /// What was found, in the order of the parts and of the runs.
     found: Vec<u64>,
     counts: Vec<u64>,
-    table: Table,
+    table: Table<B>,
     read: Read,
     large: Vec<(u32, u64)>,
 }
@@ -241,13 +255,20 @@ impl Read {
     }
 }
 
-/// Values of one bin.
-struct InBin<'a> {
+/// Values of one bin, and what is beside them: `extra` bytes.
+struct InBin<'a, const B: usize> {
     values: &'a [u64],
+    beside: &'a [[u8; B]],
+    extra: usize,
     bin: u32,
 }
 
-impl Wanted for InBin<'_> {
+impl<const B: usize> Wanted for InBin<'_, B> {
+    #[inline(always)]
+    fn extra(&self, index: usize) -> &[u8] {
+        &self.beside[index][..self.extra]
+    }
+
     #[inline(always)]
     fn sought(&self, index: usize) -> Option<Sought> {
         let value = self.values[index];
@@ -255,10 +276,101 @@ impl Wanted for InBin<'_> {
     }
 }
 
+/// How the k-mers of runs are made the values of their keys, and what those
+/// have beside them, `B` bytes and zeros.
+trait Expand<const B: usize>: Sync {
+    fn expand(&self, run: &Run, values: &mut [u64], beside: &mut [[u8; B]]);
+}
+
+/// Keys of k <= 32: nothing is beside their values.
+struct Short<'a>(&'a Database);
+
+impl Expand<0> for Short<'_> {
+    #[inline(always)]
+    fn expand(&self, run: &Run, values: &mut [u64], _: &mut [[u8; 0]]) {
+        let Self(database) = self;
+        let k = database.header.k;
+        let canonical = database.header.strand == StrandMode::Canonical;
+        let (mask, high) = (u64::MAX >> (64 - 2 * k), 2 * (k - 1));
+        let bases = u128::from(run.bases[0]) << 64 | u128::from(run.bases[1]);
+        let mut forward = run.bases[0] >> (64 - 2 * k);
+        let mut reverse = revcomp64(forward, k);
+        // The bases after the first k-mer, of which there are at most 63.
+        let mut rest = bases << (2 * k - 1) << 1;
+        for value in values {
+            let key = if canonical { forward.min(reverse) } else { forward };
+            *value = database.mixer.mix(key);
+            let base = (rest >> 126) as u64;
+            rest <<= 2;
+            forward = ((forward << 2) | base) & mask;
+            reverse = (reverse >> 2) | ((base ^ 3) << high);
+        }
+    }
+}
+
+/// Keys of k from 33 to 128, of `N` words, of which all but the lowest are
+/// beside their values. `R` words hold the bases of any run.
+struct Long<'a, const N: usize, const R: usize> {
+    shape: Shape<N, N>,
+    canonical: bool,
+    sequences: &'a [&'a [u8]],
+}
+
+impl<const N: usize, const R: usize, const B: usize> Expand<B> for Long<'_, N, R> {
+    #[inline(always)]
+    fn expand(&self, run: &Run, values: &mut [u64], beside: &mut [[u8; B]]) {
+        const { assert!(B == 8 * (N - 1)) };
+        let [sequence, start] = run.bases.map(|at| at as usize);
+        let bases = &self.sequences[sequence][start..][..run.kmers as usize + self.shape.k() - 1];
+        let words = pack_valid::<R>(bases);
+        let mut visit = |place: usize, kmer: &[u64; N]| {
+            values[place] = self.shape.sort_key(kmer)[0];
+            // The words above the lowest, as a little-endian number.
+            for (bytes, word) in beside[place].as_chunks_mut::<8>().0.iter_mut().zip(kmer.iter().rev().skip(1)) {
+                *bytes = word.to_le_bytes();
+            }
+            Ok::<_, Infallible>(())
+        };
+        let kmers = run.kmers as usize;
+        let _ = match self.canonical {
+            true => self.shape.each_kmer::<R, true, _>(&words, kmers, &mut visit),
+            false => self.shape.each_kmer::<R, false, _>(&words, kmers, &mut visit),
+        };
+    }
+}
+
+/// Pack bases that are all A, C, G or T, in either case, the first in the top
+/// bits of the first word, followed by zeros.
+#[inline(always)]
+fn pack_valid<const R: usize>(bases: &[u8]) -> [u64; R] {
+    /// Eight of them, the first in the top bits of the result's low 16.
+    #[inline(always)]
+    fn eight(bases: [u8; 8]) -> u64 {
+        // Bits 1 and 2 of the letters are 0, 1, 3 and 2.
+        let mut x = u64::from_be_bytes(bases) >> 1 & 0x0303_0303_0303_0303;
+        x ^= x >> 1 & 0x0101_0101_0101_0101;
+        x = (x | x >> 6) & 0x000f_000f_000f_000f;
+        x = (x | x >> 12) & 0x0000_00ff_0000_00ff;
+        (x | x >> 24) & 0xffff
+    }
+    let mut words = [0; R];
+    let (chunks, rest) = bases.as_chunks::<8>();
+    for (index, &chunk) in chunks.iter().enumerate() {
+        words[index / 4] |= eight(chunk) << (48 - 16 * (index % 4));
+    }
+    if !rest.is_empty() {
+        let mut chunk = [b'A'; 8];
+        chunk[..rest.len()].copy_from_slice(rest);
+        let index = chunks.len();
+        words[index / 4] |= eight(chunk) << (48 - 16 * (index % 4));
+    }
+    words
+}
+
 /// Make `values` at least `length` long, whatever is in them.
-fn sized<T: Copy + Default>(values: &mut Vec<T>, length: usize) -> &mut [T] {
+fn sized<T: Copy>(values: &mut Vec<T>, length: usize, any: T) -> &mut [T] {
     if values.len() < length {
-        values.resize(length, T::default());
+        values.resize(length, any);
     }
     &mut values[..length]
 }
@@ -298,7 +410,7 @@ impl Database {
         let header = &self.header;
         header.binning == Binning::Minimizer
             && header.bins as usize == BINS
-            && header.keys() == Keys::Packed
+            && matches!(header.keys(), Keys::Packed | Keys::Wide)
     }
 
     /// Whether the k-mers along `sequences`, of which there are `kmers`, are
@@ -314,14 +426,16 @@ impl Database {
         let mut batch = Batch::new(self);
         for sample in 0..cold::SAMPLES {
             let index = sample * (kmers / cold::SAMPLES);
-            let bases = segments(sequences, ends, self.k(), index, 1).next();
-            bases.into_iter().for_each(|bases| batch.push(bases));
+            let segment = segments(sequences, ends, self.k(), index, 1).next();
+            segment.into_iter().for_each(|segment| batch.push(segment.bases));
         }
-        let keys = PackedKeys {
-            database: self,
-            keys: &batch.keys,
-        };
-        !self.is_cold_at(&keys, batch.keys.len(), 1)
+        !match self.header.keys() {
+            Keys::Packed => {
+                let keys = PackedKeys { database: self, keys: &batch.keys };
+                self.is_cold_at(&keys, batch.keys.len(), 1)
+            }
+            _ => self.is_cold_at(&batch.long, batch.long.sought.len(), 1),
+        }
     }
 
     /// Look up every k-mer along `sequences`, whose ends `along` has.
@@ -359,30 +473,60 @@ impl Database {
         unsafe { along.small.counts.set_len(kmers) };
         let target = Target(along.small.counts.as_mut_ptr(), kmers);
         let runs = &along.runs;
+        let canonical = self.header.strand.is_canonical();
+        /// The keys of k-mers of so many words, in runs of up to as many.
+        macro_rules! long {
+            ($n:literal, $r:literal) => {
+                self.see_to_all::<{ 8 * ($n - 1) }>(
+                    threads,
+                    runs,
+                    &target,
+                    &Long::<$n, $r> { shape: Shape::new(self.k()), canonical, sequences },
+                )
+            };
+        }
+        let mut large = match self.k() {
+            ..=32 => self.see_to_all(threads, runs, &target, &Short(self)),
+            33..=64 => long!(2, 4),
+            65..=96 => long!(3, 5),
+            _ => long!(4, 6),
+        }?;
+        large.sort_unstable();
+        along.small.large = large;
+        along.runs.iter_mut().for_each(Runs::clear);
+        Ok(())
+    }
+
+    /// Look up the k-mers of the runs of every bin, and return the counts that
+    /// have no room in `target`.
+    fn see_to_all<const B: usize>(
+        &self,
+        threads: usize,
+        runs: &[Runs],
+        target: &Target,
+        keys: &impl Expand<B>,
+    ) -> io::Result<Vec<(u32, u64)>> {
         let next = AtomicUsize::new(0);
         let large = on_workers(threads, || {
-            let mut seeing = Seeing::default();
+            let mut seeing = Seeing::new();
             loop {
                 let bin = next.fetch_add(1, Ordering::Relaxed);
                 if bin >= BINS {
                     return Ok(seeing.large);
                 }
-                self.see_to(bin, runs, &target, &mut seeing)?;
+                self.see_to(bin, runs, target, keys, &mut seeing)?;
             }
         })?;
-        along.runs.iter_mut().for_each(Runs::clear);
-        along.small.large = large.concat();
-        along.small.large.sort_unstable();
-        Ok(())
+        Ok(large.concat())
     }
 
     /// Add the runs of some sequences, whose first k-mer has the place `at`.
-    fn cut_piece<'s>(&self, sequences: impl Iterator<Item = &'s [u8]>, mut at: usize, runs: &mut Runs) {
+    fn cut_piece<'s>(&self, sequences: impl Iterator<Item = Segment<'s>>, mut at: usize, runs: &mut Runs) {
         let k = self.k();
         let cutter = Cutter::new(k, false);
         // As many as there is room for the bases of.
-        let most = 65 - k;
-        for bases in sequences {
+        let most = 65_usize.saturating_sub(k);
+        for Segment { sequence, from: first, bases } in sequences {
             let Runs { chunks, bins, scratch } = runs;
             let _ = cutter.cut_placed(bases, scratch, |start, run| {
                 let mut add = |bases, from: usize, kmers: usize| {
@@ -393,7 +537,9 @@ impl Database {
                     };
                     Runs::push(chunks, &mut bins[run.bin], run_of);
                 };
-                if run.kmers <= most {
+                if k > 32 {
+                    add([sequence as u64, (first + start) as u64], 0, run.kmers);
+                } else if run.kmers <= most {
                     add(run.words(), 0, run.kmers);
                 } else {
                     for from in (0..run.kmers).step_by(most) {
@@ -401,14 +547,21 @@ impl Database {
                         add(part.words(), from, (run.kmers - from).min(most));
                     }
                 }
-                Ok::<_, std::convert::Infallible>(())
+                Ok::<_, Infallible>(())
             });
             at += bases.len() + 1 - k;
         }
     }
 
     /// Look up the k-mers of the runs of a bin.
-    fn see_to(&self, bin: usize, runs: &[Runs], target: &Target, seeing: &mut Seeing) -> io::Result<()> {
+    fn see_to<const B: usize>(
+        &self,
+        bin: usize,
+        runs: &[Runs],
+        target: &Target,
+        keys: &impl Expand<B>,
+        seeing: &mut Seeing<B>,
+    ) -> io::Result<()> {
         let of_bin = || runs.iter().flat_map(|runs| runs.of(bin));
         let kmers: usize = runs.iter().map(|runs| runs.bins[bin].2).sum();
         let passes = self.passes(bin as u32);
@@ -421,18 +574,20 @@ impl Database {
         let least = groups().map(|group| group.shift).max().unwrap_or(bits);
         let blocks: u64 = groups().map(|group| 1 << (bits - group.shift)).sum();
         let records = blocks * crate::block::TARGET_RECORDS * 3 / 4;
-        let part_bits = records.div_ceil(PART).next_power_of_two().trailing_zeros();
+        let part_bits = records.div_ceil(PART * 8 / (8 + B as u64)).next_power_of_two().trailing_zeros();
         let part_bits = part_bits.min(bits - least);
         let shift = bits - part_bits;
 
         // The values, in the order of the runs.
-        let values = sized(&mut seeing.values, kmers);
+        let values = sized(&mut seeing.values, kmers, 0);
+        let beside = sized(&mut seeing.beside, kmers, [0; B]);
         vectorized!(_simd => {
-            let mut rest = &mut values[..];
+            let mut rest = (&mut values[..], &mut beside[..]);
             for run in of_bin() {
-                let (own, others) = rest.split_at_mut(run.kmers as usize);
-                self.expand(run, own);
-                rest = others;
+                let (values, other_values) = rest.0.split_at_mut(run.kmers as usize);
+                let (beside, others_beside) = rest.1.split_at_mut(run.kmers as usize);
+                keys.expand(run, values, beside);
+                rest = (other_values, others_beside);
             }
         });
         // Then in that of their parts.
@@ -440,11 +595,12 @@ impl Database {
         let part_of = |value: u64| (value >> (shift / 2) >> (shift - shift / 2)) as usize;
         seeing.ends.clear();
         seeing.ends.resize(parts, 0);
-        let found = sized(&mut seeing.found, kmers);
-        let mut sought = &values[..];
+        let found = sized(&mut seeing.found, kmers, 0);
+        let mut sought = (&values[..], &beside[..]);
         if parts > 1 {
-            let places = sized(&mut seeing.places, kmers);
-            let parted = sized(&mut seeing.parted, kmers);
+            let places = sized(&mut seeing.places, kmers, 0);
+            let parted = sized(&mut seeing.parted, kmers, 0);
+            let parted_beside = sized(&mut seeing.parted_beside, kmers, [0; B]);
             values.iter().for_each(|&value| seeing.ends[part_of(value)] += 1);
             let mut start = 0;
             for end in &mut seeing.ends {
@@ -453,10 +609,11 @@ impl Database {
             for (place, &value) in values.iter().enumerate() {
                 let at = &mut seeing.ends[part_of(value)];
                 parted[*at] = value;
+                parted_beside[*at] = beside[place];
                 places[*at] = place as u32;
                 *at += 1;
             }
-            sought = parted;
+            sought = (parted, parted_beside);
         } else {
             seeing.ends[0] = kmers;
         }
@@ -469,15 +626,20 @@ impl Database {
                 least: (part as u64) << (shift / 2) << (shift - shift / 2),
                 bits: shift,
             };
-            let (values, found) = (&sought[start..end], &mut found[start..end]);
-            if !values.is_empty() {
-                part.look_up(values, found, &mut seeing.table, &mut seeing.read)?;
+            if start < end {
+                let keys = InBin {
+                    values: &sought.0[start..end],
+                    beside: &sought.1[start..end],
+                    extra: self.extra,
+                    bin: bin as u32,
+                };
+                part.look_up(&keys, &mut found[start..end], &mut seeing.table, &mut seeing.read)?;
             }
             start = end;
         }
         let mut counts = &found[..];
         if parts > 1 {
-            let ordered = sized(&mut seeing.counts, kmers);
+            let ordered = sized(&mut seeing.counts, kmers, 0);
             for (&place, &count) in seeing.places.iter().zip(counts) {
                 ordered[place as usize] = count;
             }
@@ -496,27 +658,6 @@ impl Database {
         }
         Ok(())
     }
-
-    /// The values of the k-mers of a run.
-    #[inline(always)]
-    fn expand(&self, run: &Run, values: &mut [u64]) {
-        let k = self.header.k;
-        let canonical = self.header.strand == StrandMode::Canonical;
-        let (mask, high) = (u64::MAX >> (64 - 2 * k), 2 * (k - 1));
-        let bases = u128::from(run.bases[0]) << 64 | u128::from(run.bases[1]);
-        let mut forward = run.bases[0] >> (64 - 2 * k);
-        let mut reverse = crate::query::revcomp64(forward, k);
-        // The bases after the first k-mer, of which there are at most 63.
-        let mut rest = bases << (2 * k - 1) << 1;
-        for value in values {
-            let key = if canonical { forward.min(reverse) } else { forward };
-            *value = self.mixer.mix(key);
-            let base = (rest >> 126) as u64;
-            rest <<= 2;
-            forward = ((forward << 2) | base) & mask;
-            reverse = (reverse >> 2) | ((base ^ 3) << high);
-        }
-    }
 }
 
 /// The records of a bin whose values are the `2^bits` from `least` on.
@@ -529,39 +670,38 @@ struct Part<'a> {
 }
 
 impl Part<'_> {
-    /// Look up `values`, all of the part.
-    fn look_up(
+    /// Look up `keys`, all of the part.
+    fn look_up<const B: usize>(
         &self,
-        values: &[u64],
+        keys: &InBin<'_, B>,
         found: &mut [u64],
-        table: &mut Table,
+        table: &mut Table<B>,
         read: &mut Read,
     ) -> io::Result<()> {
         let records = self.read(read)?;
-        if records <= DECODED * values.len() {
+        if records <= DECODED * keys.values.len() {
             self.fill(read, records, table)?;
-            vectorized!(_simd => table.look_up(values.iter().map(|value| value - self.least), found));
+            vectorized!(_simd => table.look_up(keys, self.least, found));
             return Ok(());
         }
-        let bin = self.bin;
-        if let [file] = read.groups[..] {
-            let keys = InBin { values, bin };
+        let look_up = |file, keys: &InBin<'_, B>, found: &mut [u64]| {
             // SAFETY: the blocks of the part have been read.
-            return vectorized!(_simd => unsafe {
-                self.database.look_up_in::<true>(read.file(self.database, file), 0, &keys, found)
-            });
+            vectorized!(_simd => unsafe {
+                self.database.look_up_in::<true>(read.file(self.database, file), 0, keys, found)
+            })
+        };
+        if let [file] = read.groups[..] {
+            return look_up(file, keys, found);
         }
         // Those of each pass are in a group of their own.
         for (pass, &file) in read.groups.iter().enumerate() {
-            let of_pass = |&(_, value): &(usize, &u64)| *value % u64::from(self.passes) == pass as u64;
-            let (places, values): (Vec<usize>, Vec<u64>) =
-                values.iter().enumerate().filter(of_pass).map(|(place, &value)| (place, value)).unzip();
-            let mut counts = vec![0; values.len()];
-            let keys = InBin { values: &values, bin };
-            // SAFETY: as above.
-            vectorized!(_simd => unsafe {
-                self.database.look_up_in::<true>(read.file(self.database, file), 0, &keys, &mut counts)
-            })?;
+            let of_pass = |&place: &usize| keys.values[place] % u64::from(self.passes) == pass as u64;
+            let places: Vec<usize> = (0..found.len()).filter(of_pass).collect();
+            let values: Vec<u64> = places.iter().map(|&place| keys.values[place]).collect();
+            let beside: Vec<[u8; B]> = places.iter().map(|&place| keys.beside[place]).collect();
+            let mut counts = vec![0; places.len()];
+            let own = InBin { values: &values, beside: &beside, ..*keys };
+            look_up(file, &own, &mut counts)?;
             places.iter().zip(counts).for_each(|(&place, count)| found[place] = count);
         }
         Ok(())
@@ -602,7 +742,7 @@ impl Part<'_> {
             }
             let wanted = (end - start) as usize + LOOKUP_SLACK;
             read.groups.push((length, start));
-            let target = sized(&mut read.bytes, length + wanted);
+            let target = sized(&mut read.bytes, length + wanted, 0);
             self.database.source.read(&mut target[length..], start)?;
             length += wanted;
         }
@@ -610,16 +750,9 @@ impl Part<'_> {
     }
 
     /// Put the records of the part, of which there are `records`, in a table.
-    fn fill(&self, read: &Read, records: usize, table: &mut Table) -> io::Result<()> {
+    fn fill<const B: usize>(&self, read: &Read, records: usize, table: &mut Table<B>) -> io::Result<()> {
         table.clear(records, self.bits);
-        let filling = Filling {
-            slots: &mut table.slots,
-            large: &mut table.large,
-            shift: table.shift,
-            free: table.free,
-            next: 0,
-            fits: true,
-        };
+        let filling = table.filling();
         if !vectorized!(_simd => self.fill_with(read, filling))?.fits {
             return Err(invalid("values of database are not spread evenly"));
         }
@@ -627,7 +760,12 @@ impl Part<'_> {
     }
 
     #[inline(always)]
-    fn fill_with<'t>(&self, read: &Read, mut filling: Filling<'t>) -> io::Result<Filling<'t>> {
+    fn fill_with<'t, const B: usize>(
+        &self,
+        read: &Read,
+        mut filling: Filling<'t, B>,
+    ) -> io::Result<Filling<'t, B>> {
+        let extra = self.database.extra;
         for pass in 0..self.passes {
             let Some(group) = self.database.group(self.bin, pass) else { continue };
             let file = read.file(self.database, read.groups[pass as usize]);
@@ -641,13 +779,25 @@ impl Part<'_> {
                     let start = file.wrapping_add(at.at as usize);
                     std::slice::from_raw_parts(start, at.bytes as usize + LOOKUP_SLACK)
                 };
-                let block = Block::new(bytes, at.shift, 0).ok_or_else(damaged)?;
+                let block = Block::new(bytes, at.shift, extra).ok_or_else(damaged)?;
                 let least = (number << (at.shift / 2) << (at.shift - at.shift / 2)) - self.least;
-                filling = match self.passes {
-                    1 => block.visit(filling, |to, value, count| to.insert::<true>(least.wrapping_add(value), count)),
-                    _ => block.visit(filling, |to, value, count| to.insert::<false>(least.wrapping_add(value), count)),
-                }
-                .ok_or_else(damaged)?;
+                let beside = |rank: usize| {
+                    let mut bytes = [0; B];
+                    if B > 0 {
+                        bytes[..extra].copy_from_slice(&block.extra()[rank * extra..][..extra]);
+                    }
+                    bytes
+                };
+                let only = self.passes == 1;
+                let visited = block.visit((filling, 0), |(to, rank), value, count| {
+                    let (value, beside) = (least.wrapping_add(value), beside(rank));
+                    let to = match only {
+                        true => to.insert::<true>(value, beside, count),
+                        false => to.insert::<false>(value, beside, count),
+                    };
+                    (to, rank + 1)
+                });
+                (filling, _) = visited.ok_or_else(damaged)?;
             }
         }
         Ok(filling)
@@ -674,9 +824,10 @@ impl Part<'_> {
 }
 
 /// A [`Table`] that values are put in.
-struct Filling<'a> {
+struct Filling<'a, const B: usize> {
     slots: &'a mut [u64],
     large: &'a mut [u64],
+    beside: &'a mut [[u8; B]],
     shift: u32,
     free: u32,
     /// Slots before it are taken.
@@ -685,12 +836,13 @@ struct Filling<'a> {
     fits: bool,
 }
 
-impl Filling<'_> {
-    /// Add a value, less the least there may be, and its count, after those of
+impl<const B: usize> Filling<'_, B> {
+    /// Add a value, less the least there may be, what its key has beside it and
+    /// its count, after those of
     /// the pass that are less. After `next` slots may be taken too, unless it
     /// is the `ONLY` pass.
     #[inline(always)]
-    fn insert<const ONLY: bool>(mut self, value: u64, count: u64) -> Self {
+    fn insert<const ONLY: bool>(mut self, value: u64, beside: [u8; B], count: u64) -> Self {
         let most = (1 << self.free) - 1;
         let first = (value >> self.shift) as usize;
         let mut at = first.max(self.next);
@@ -702,6 +854,9 @@ impl Filling<'_> {
             Some(slot) if at - first < FAR => *slot = value << self.free | count.min(most),
             _ => self.fits = false,
         }
+        if B > 0 && self.fits {
+            self.beside[at] = beside;
+        }
         if count >= most && self.fits {
             self.large[at] = count;
         }
@@ -709,10 +864,54 @@ impl Filling<'_> {
     }
 }
 
-impl Table {
+impl<const B: usize> Seeing<B> {
+    fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            places: Vec::new(),
+            parted: Vec::new(),
+            beside: Vec::new(),
+            parted_beside: Vec::new(),
+            ends: Vec::new(),
+            found: Vec::new(),
+            counts: Vec::new(),
+            table: Table::new(),
+            read: Read::default(),
+            large: Vec::new(),
+        }
+    }
+}
+
+impl<const B: usize> Table<B> {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            large: Vec::new(),
+            beside: Vec::new(),
+            shift: 0,
+            free: 0,
+        }
+    }
+
+    fn filling(&mut self) -> Filling<'_, B> {
+        Filling {
+            slots: &mut self.slots,
+            large: &mut self.large,
+            beside: &mut self.beside,
+            shift: self.shift,
+            free: self.free,
+            next: 0,
+            fits: true,
+        }
+    }
+
     /// Have none, and room for `records` values of `bits` bits.
     fn clear(&mut self, records: usize, bits: u32) {
+        // (No more than there are values, of which each has its own then, and
+        // else enough for a slot to have some bits of a count, and not to be
+        // zero for that.)
         let log = (2 * records).next_power_of_two().trailing_zeros();
+        let log = log.max(LEAST_SLOTS).min(bits);
         let slots = (1 << log) + TAIL;
         self.shift = bits.saturating_sub(log);
         self.free = (64 - bits + log.saturating_sub(FAR.trailing_zeros())).min(32);
@@ -720,15 +919,17 @@ impl Table {
         self.slots.resize(slots, 0);
         if self.large.len() < slots {
             self.large.resize(slots, 0);
+            self.beside.resize(slots, [0; B]);
         }
     }
 
-    /// The counts of values, less the least there may be.
+    /// The counts of keys, whose values are the `least` there may be or more.
     #[inline(always)]
-    fn look_up(&self, values: impl Iterator<Item = u64>, found: &mut [u64]) {
+    fn look_up(&self, keys: &InBin<'_, B>, least: u64, found: &mut [u64]) {
         let (shift, free) = (self.shift, self.free);
         let most = (1_u64 << free) - 1;
-        for (value, found) in values.zip(found) {
+        for ((value, beside), found) in keys.values.iter().zip(keys.beside).zip(found) {
+            let value = value - least;
             let first = (value >> shift) as usize;
             let wanted = value << free;
             // What differs from a slot with the value is its count, and from
@@ -737,7 +938,8 @@ impl Table {
             *found = loop {
                 let Some(&slot) = self.slots.get(at) else { break 0 };
                 let differs = slot ^ wanted;
-                if differs <= most {
+                let same = B == 0 || slot == 0 || self.beside.get(at) == Some(beside);
+                if differs <= most && same {
                     break if differs == most { self.large[at] } else { differs };
                 }
                 if slot == 0 || at - first >= FAR {
@@ -780,7 +982,7 @@ mod tests {
 
     #[test]
     fn tables_tell_values_apart_and_have_any_count() {
-        let mut table = Table::default();
+        let mut table = Table::<0>::new();
         for bits in [9, 20, 45, 62, 64] {
             // In a few passes, each ascending.
             let mut state = 5;
@@ -790,23 +992,21 @@ mod tests {
             values.dedup();
             let count = |index: usize| [1, 2, 63, 1 << 12, u32::MAX.into(), u64::MAX][index % 6];
             table.clear(values.len(), bits);
-            let mut filling = Filling {
-                slots: &mut table.slots,
-                large: &mut table.large,
-                shift: table.shift,
-                free: table.free,
-                next: 0,
-                fits: true,
-            };
+            let mut filling = table.filling();
             for pass in 0..3 {
                 filling.next = 0;
                 for (index, &value) in values.iter().enumerate().skip(pass).step_by(3) {
-                    filling = filling.insert::<false>(value, count(index));
+                    filling = filling.insert::<false>(value, [], count(index));
                 }
             }
             assert!(filling.fits);
-            let mut found = vec![7; values.len()];
-            table.look_up(values.iter().copied(), &mut found);
+            let look_up = |values: &[u64]| {
+                let beside = &vec![[]; values.len()];
+                let mut found = vec![7; values.len()];
+                table.look_up(&InBin { values, beside, extra: 0, bin: 0 }, 0, &mut found);
+                found
+            };
+            let found = look_up(&values);
             assert!(found.iter().enumerate().all(|(index, &found)| found == count(index)));
             // Those next to them, and those with the same low bits.
             let others: Vec<u64> = values
@@ -814,9 +1014,39 @@ mod tests {
                 .flat_map(|&value| [value ^ 1, value ^ 1 << (bits - 1), value ^ 1 << (bits - 3)])
                 .filter(|other| values.binary_search(other).is_err())
                 .collect();
-            let mut found = vec![7; others.len()];
-            table.look_up(others.iter().copied(), &mut found);
-            assert!(found.iter().all(|&count| count == 0), "{bits}");
+            assert!(look_up(&others).iter().all(|&count| count == 0), "{bits}");
+        }
+    }
+
+    #[test]
+    fn keys_of_one_value_are_told_apart() {
+        let mut table = Table::<8>::new();
+        table.clear(6, 64);
+        let key = |byte| [byte, 0, 0, 0, 0, 0, 0, 1];
+        let mut filling = table.filling();
+        for (value, byte) in [(0, 3), (0, 4), (9 << 50, 1), (9 << 50, 2), (9 << 50, 3), (u64::MAX, 1)] {
+            filling = filling.insert::<true>(value, key(byte), byte.into());
+        }
+        assert!(filling.fits);
+        let sought = [(9 << 50, 2), (9 << 50, 3), (9 << 50, 7), (0, 4), (0, 0), (u64::MAX, 1), (5, 1)];
+        let (values, beside): (Vec<u64>, Vec<_>) =
+            sought.iter().map(|&(value, byte)| (value, key(byte))).unzip();
+        let keys = InBin { values: &values, beside: &beside, extra: 8, bin: 0 };
+        let mut found = vec![7; values.len()];
+        table.look_up(&keys, 0, &mut found);
+        assert_eq!(found, [2, 3, 0, 4, 0, 1, 0]);
+    }
+
+    #[test]
+    fn valid_bases_are_packed() {
+        let bases = b"ACGTTGCAacgttgcaGATTACAgattacaCCCCGGGGTTTTAAAAC";
+        for length in 0..=bases.len() {
+            let words = pack_valid::<3>(&bases[..length]);
+            for (at, base) in bases.iter().enumerate() {
+                let packed = words[at / 32] >> (62 - 2 * (at % 32)) & 3;
+                let expected = if at < length { crate::DNA_BASES[usize::from(*base)] } else { 0 };
+                assert_eq!(packed, expected.into());
+            }
         }
     }
 }

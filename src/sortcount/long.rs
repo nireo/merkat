@@ -133,6 +133,88 @@ impl<const N: usize, const W: usize> Shape<N, W> {
         }
         kmer
     }
+
+    /// Visit each of the `kmers` k-mers of a record whose bases are `words`,
+    /// or if `CANONICAL`, the lesser of it and its reverse complement, with
+    /// its place in the record.
+    #[inline(always)]
+    pub(crate) fn each_kmer<const R: usize, const CANONICAL: bool, E>(
+        &self,
+        words: &[u64; R],
+        kmers: usize,
+        mut visit: impl FnMut(usize, &[u64; N]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        const { assert!(R >= (MAX_RUN + 32 * N - 1).div_ceil(32)) };
+        let (k, top) = (self.k, self.top);
+        let mask = u64::MAX >> (64 - top);
+        // The first k-mer: the first 2k bits. Shifts by 64 are done in two
+        // steps, for when there is none to do.
+        let mut forward = [0; N];
+        forward[0] = words[0] >> (64 - top);
+        for index in 1..N {
+            forward[index] = ((words[index - 1] << (top - 1)) << 1) | (words[index] >> (64 - top));
+        }
+        // Its reverse complement: that of all bits of its words, less the
+        // bases beyond k, which come last.
+        let mut reverse = [0; N];
+        if CANONICAL {
+            let flipped: [u64; N] =
+                std::array::from_fn(|index| reverse_bases(forward[N - 1 - index]));
+            let shift = 64 - top;
+            for index in 0..N {
+                let before = if index > 0 { flipped[index - 1] } else { 0 };
+                reverse[index] = (flipped[index] >> shift) | ((before << 1) << (63 - shift));
+            }
+        }
+        // The bases after the first k-mer, 32 at a time.
+        let after = |chunk: usize| {
+            let bit = 2 * k + 64 * chunk;
+            let (index, shift) = (bit / 64, (bit % 64) as u32);
+            let low = if index + 1 < R { words[index + 1] } else { 0 };
+            (words[index] << shift) | ((low >> 1) >> (63 - shift))
+        };
+        let high = top - 2;
+        let mut left = kmers;
+        let mut chunk = 0;
+        loop {
+            let mut bases = after(chunk);
+            for place in 0..left.min(32) {
+                let kmer = if CANONICAL { least(&forward, &reverse) } else { forward };
+                visit(32 * chunk + place, &kmer)?;
+                let base = bases >> 62;
+                bases <<= 2;
+                for index in 0..N - 1 {
+                    forward[index] = (forward[index] << 2) | (forward[index + 1] >> 62);
+                }
+                forward[N - 1] = (forward[N - 1] << 2) | base;
+                forward[0] &= mask;
+                if CANONICAL {
+                    for index in (1..N).rev() {
+                        reverse[index] = (reverse[index] >> 2) | (reverse[index - 1] << 62);
+                    }
+                    reverse[0] = (reverse[0] >> 2) | ((base ^ 3) << high);
+                }
+            }
+            if left <= 32 {
+                return Ok(());
+            }
+            left -= 32;
+            chunk += 1;
+        }
+    }
+}
+
+/// The lesser of a k-mer and its reverse complement.
+#[inline(always)]
+fn least<const N: usize>(forward: &[u64; N], reverse: &[u64; N]) -> [u64; N] {
+    // Whether the reverse complement is less, without branches: from the
+    // lowest word up, less in this one, or the same and less below.
+    let mut less = false;
+    for index in (0..N).rev() {
+        less = (reverse[index] < forward[index]) | ((reverse[index] == forward[index]) & less);
+    }
+    let chosen = u64::from(less).wrapping_neg();
+    std::array::from_fn(|index| (reverse[index] & chosen) | (forward[index] & !chosen))
 }
 
 impl<const N: usize, const W: usize> Keys for Shape<N, W> {
@@ -211,89 +293,18 @@ impl<const N: usize, const W: usize> Keys for Shape<N, W> {
         kmers: usize,
         times: impl Times,
     ) -> Result<(), Error> {
-        const { assert!(R >= (MAX_RUN + 32 * N - 1).div_ceil(32)) };
-        let (k, top) = (updates.keys.k, updates.keys.top);
-        let mask = u64::MAX >> (64 - top);
-        // The first k-mer: the first 2k bits. Shifts by 64 are done in two
-        // steps, for when there is none to do.
-        let mut forward = [0; N];
-        forward[0] = words[0] >> (64 - top);
-        for index in 1..N {
-            forward[index] = ((words[index - 1] << (top - 1)) << 1) | (words[index] >> (64 - top));
-        }
-        // Its reverse complement: that of all bits of its words, less the
-        // bases beyond k, which come last.
-        let mut reverse = [0; N];
-        if CANONICAL {
-            let flipped: [u64; N] =
-                std::array::from_fn(|index| reverse_bases(forward[N - 1 - index]));
-            let shift = 64 - top;
-            for index in 0..N {
-                let before = if index > 0 { flipped[index - 1] } else { 0 };
-                reverse[index] = (flipped[index] >> shift) | ((before << 1) << (63 - shift));
-            }
-        }
-        // The bases after the first k-mer, 32 at a time.
-        let after = |chunk: usize| {
-            let bit = 2 * k + 64 * chunk;
-            let (index, shift) = (bit / 64, (bit % 64) as u32);
-            let low = if index + 1 < R { words[index + 1] } else { 0 };
-            (words[index] << shift) | ((low >> 1) >> (63 - shift))
-        };
-        let high = top - 2;
-        let mut left = kmers;
-        let mut chunk = 0;
-        loop {
-            let mut bases = after(chunk);
-            for place in 0..left.min(32) {
-                updates.emit::<CANONICAL, RARE>(&forward, &reverse, times.of(32 * chunk + place))?;
-                let base = bases >> 62;
-                bases <<= 2;
-                for index in 0..N - 1 {
-                    forward[index] = (forward[index] << 2) | (forward[index + 1] >> 62);
-                }
-                forward[N - 1] = (forward[N - 1] << 2) | base;
-                forward[0] &= mask;
-                if CANONICAL {
-                    for index in (1..N).rev() {
-                        reverse[index] = (reverse[index] >> 2) | (reverse[index - 1] << 62);
-                    }
-                    reverse[0] = (reverse[0] >> 2) | ((base ^ 3) << high);
-                }
-            }
-            if left <= 32 {
-                return Ok(());
-            }
-            left -= 32;
-            chunk += 1;
-        }
+        let keys = updates.keys;
+        keys.each_kmer::<R, CANONICAL, _>(words, kmers, |place, kmer| {
+            updates.emit::<RARE>(kmer, times.of(place))
+        })
     }
 }
 
 impl<const N: usize, const W: usize, const R: usize> Updates<Shape<N, W>, R> {
-    /// Add the update of the canonical one of a k-mer and its reverse
-    /// complement, or of the k-mer, with `copies` occurrences.
+    /// Add the update of a k-mer, as it is counted, with `copies` occurrences.
     #[inline(always)]
-    fn emit<const CANONICAL: bool, const RARE: bool>(
-        &mut self,
-        forward: &[u64; N],
-        reverse: &[u64; N],
-        copies: u64,
-    ) -> Result<(), Error> {
-        let kmer = if CANONICAL {
-            // Whether the reverse complement is less, without branches: from
-            // the lowest word up, less in this one, or the same and less below.
-            let mut less = false;
-            for index in (0..N).rev() {
-                less =
-                    (reverse[index] < forward[index]) | ((reverse[index] == forward[index]) & less);
-            }
-            let chosen = u64::from(less).wrapping_neg();
-            std::array::from_fn(|index| (reverse[index] & chosen) | (forward[index] & !chosen))
-        } else {
-            *forward
-        };
-        let key = self.keys.sort_key(&kmer);
+    fn emit<const RARE: bool>(&mut self, kmer: &[u64; N], copies: u64) -> Result<(), Error> {
+        let key = self.keys.sort_key(kmer);
         let (group_bits, weight_bits) = (self.group_bits, self.weight_bits);
         let heaviest = u64::MAX >> (64 - weight_bits);
         if RARE {
