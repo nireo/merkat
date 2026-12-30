@@ -36,7 +36,7 @@ COUNTING = [
 # Other tasks on the C. elegans databases on the Apple M5: (task, merkat, KMC).
 TASKS = [
     ("Lookup", 108e-9, 247e-9),
-    ("Filter reads", 6.4, 20.5),
+    ("Filter reads", 3.0, 20.5),
     ("Union", 1.53, 6.47),
     ("KMC to KFF", 0.70, 2.03),
 ]

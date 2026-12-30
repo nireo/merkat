@@ -186,7 +186,7 @@ impl Options {
     }
 
     fn memory(&self, database: &Database) -> u64 {
-        let default = || (database.bytes() / 2).min(total_memory() / 4).max(1 << 30);
+        let default = || (2 * database.bytes()).min(total_memory() / 4).max(1 << 30);
         self.memory.unwrap_or_else(default)
     }
 
@@ -207,7 +207,7 @@ macro_rules! options {
         }
 
         /// Look up as many k-mers at a time as about this many bytes of memory
-        /// are enough for [default: 1 GiB, or half as much as the database
+        /// are enough for [default: 1 GiB, or twice as much as the database
         /// takes, but no more than a quarter of the machine's memory, for `None` too]. All of
         /// a large database is read each time, so more is faster.
         pub fn memory(mut self, memory: impl Into<Option<u64>>) -> Self {

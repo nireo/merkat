@@ -90,7 +90,8 @@ merkat.convert("counts.kff", "counts.merkat")
   k-mers up in one call: that is much faster, above all when the database does
   not fit in memory. `counts_along_many` of 100,000 reads of 100 bases takes
   0.11 s, against 4.2 s for `counts_along` of each (0.07 s as buffers).
-- `profile` and `filter_reads` look k-mers up with `memory=` 1 GiB unless set.
+- `profile` and `filter_reads` look k-mers up with `memory=` 1 GiB unless set, or
+  twice the size of the database, but no more than a quarter of the machine's.
 - Wheels target Python's `abi3` (3.11+) limited API (standard GIL builds).
 
 ## Development

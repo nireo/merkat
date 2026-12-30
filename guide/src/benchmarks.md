@@ -126,6 +126,6 @@ These are the times of merkat and KMC 3 on an Apple M5:
 | Task | merkat | KMC 3 |
 |---|---:|---:|
 | [Look up](databases.md) one k-mer | 108 ns | 247 ns |
-| [Filter](filter.md) 10 million reads | 6.4 s | 20.5 s |
+| [Filter](filter.md) 10 million reads | 3.0 s | 20.5 s |
 | [Combine](combine.md) two databases with `a + b` | 1.53 s | 6.47 s |
 | [Convert](other-tools.md) a KMC database to KFF | 0.70 s | 2.03 s |

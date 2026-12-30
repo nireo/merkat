@@ -1569,9 +1569,9 @@ impl PyReadsSummary {
     }
 }
 
-/// The memory to look up k-mers in, or 1 GiB.
-fn lookup_memory(memory: Option<&Bound<'_, PyAny>>) -> PyResult<u64> {
-    memory.map_or(Ok(1 << 30), parse_memory_size)
+/// The memory to look up k-mers in, if it is given.
+fn lookup_memory(memory: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u64>> {
+    memory.map(parse_memory_size).transpose()
 }
 
 /// A number of k-mers, if an int, or a share of them, if a float.

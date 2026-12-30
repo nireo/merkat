@@ -134,7 +134,7 @@ K-mers that contain an `N` have a count of 0.
 
 <table class="bars" style="--max: 20.5">
 <caption>Time to filter 10 million reads, shorter is better</caption>
-<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 6.4"></span>6.4 s</td></tr>
+<tr class="ours"><th scope="row">merkat</th><td><span style="--value: 3.0"></span>3.0 s</td></tr>
 <tr><th scope="row">KMC 3</th><td><span style="--value: 20.5"></span>20.5 s</td></tr>
 </table>
 

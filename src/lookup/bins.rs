@@ -44,7 +44,7 @@ const PIECE: usize = if cfg!(test) { 512 } else { 256 << 10 };
 const PART: u64 = if cfg!(test) { 64 } else { 128 << 10 };
 /// The records of a part are decoded if there are no more of them than this
 /// for every k-mer that is looked up in it.
-const DECODED: usize = 12;
+const DECODED: usize = 6;
 /// Bytes of a database that is not in memory for every k-mer, at most: with
 /// fewer k-mers than that, most of what would be read is not needed.
 const READ: u64 = 32 << 10;

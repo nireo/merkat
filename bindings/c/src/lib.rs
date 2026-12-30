@@ -26,8 +26,6 @@ use counting::{
 const READ_BUFFER: usize = 64 * 1024;
 /// K-mers looked up in a counter at a time.
 const QUERIES: usize = 4096;
-/// The memory to look the k-mers of reads up in.
-const LOOKUP_MEMORY: u64 = 1 << 30;
 
 // ---- Errors ---------------------------------------------------------------
 
@@ -325,10 +323,6 @@ impl Work {
 
     fn memory(&self) -> u64 {
         self.memory.unwrap_or_else(files::default_memory)
-    }
-
-    fn lookup_memory(&self) -> u64 {
-        self.memory.unwrap_or(LOOKUP_MEMORY)
     }
 
     /// Do `count` with the callback, if there is one, which may stop it.
@@ -1313,7 +1307,7 @@ extern "C" fn merkat_profile(
         files::check_output(&[&files[..], std::slice::from_ref(input)].concat(), &path)?;
         let profile = Profile::new(database)
             .threads(work.threads)
-            .memory(work.lookup_memory())
+            .memory(work.memory)
             .gzip(files::gzip_level(&path));
         let read = files::write_file(&path, |writer| profile.write_tsv(&files, writer))?;
         put(summary, read.into());
@@ -1393,7 +1387,7 @@ extern "C" fn merkat_filter_reads(
         let most = wanted.max_kmers.limit("max_kmers")?;
         let filter = Filter::new(database)
             .threads(work.threads)
-            .memory(work.lookup_memory())
+            .memory(work.memory)
             .found(counts(wanted.min_count, wanted.max_count)?)
             .action(Action::of(trim, mask, least, most)?);
         let first = path(first, "first")?;

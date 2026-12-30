@@ -194,17 +194,42 @@ memory.
 
 The first 10 million C. elegans R2 reads (100 bases each), against the
 database of the R1 reads (263 million 31-mers, 1.7 GB,
-already in memory), on all 10 cores. merkat writes the same reads as KMC; its
-peak memory includes the 1.7 GB of the database, which it maps.
+already in memory), on all 10 cores, median of 3 runs. merkat writes the same
+reads as KMC; its peak memory includes the 1.7 GB of the database, which it maps.
 
 | | merkat | KMC |
 |---|---:|---:|
-| Reads with a k-mer in the database (`filter`) | **6.4 s**, 2.3 GB | 20.5 s, 4.7 GB |
-| Cut short at the first k-mer of count < 2 (`--trim`) | **6.4 s**, 2.3 GB | 23.8 s, 4.8 GB |
-| Masked (`--mask`) | **6.4 s**, 2.3 GB | 23.7 s, 4.8 GB |
-| Counts of every k-mer of every read (`profile`) | 6.4 s, 2.1 GB | |
+| Reads with a k-mer in the database (`filter`) | **3.0 s**, 4.1 GB | 20.5 s, 4.7 GB |
+| Cut short at the first k-mer of count < 2 (`--trim`) | **2.9 s**, 4.0 GB | 23.8 s, 4.8 GB |
+| Masked (`--mask`) | **2.9 s**, 4.1 GB | 23.7 s, 4.8 GB |
+| Counts of every k-mer of every read (`profile`) | 3.0 s, 4.1 GB | |
 
-From gzip, `filter` takes 7.4 s, and 9.2 s writing gzip too.
+From gzip, `filter` takes 3.4 s, and 5.8 s writing gzip too. Within 1 GiB beside
+the database (`-m 1G`) it takes about 4 s, and 2.6 GB in all.
+
+Reads are cut into super-k-mers, and what is looked up in a bin of the database is
+looked up at once. So a database need not stay in memory: that of CHM13 (2.4 billion
+31-mers, 14.5 GB, on this machine of 24 GB) is read in order for each batch of
+reads. Leaving out the reads that have any of its k-mers, one run each, to `/dev/null`:
+
+| | One k-mer after the other | A bin at a time |
+|---|---:|---:|
+| 5 million C. elegans reads (0.5 Gbp) | 76 s | **5.7 s** |
+| 50,000 simulated HiFi reads (0.75 Gbp) | 96 s | **6.7 s** |
+
+FastK makes profiles as it counts (`-p`). Counting and then `profile`, on 4 threads
+each, as it did not finish on 10 here, medians of 2 runs. merkat writes text, and FastK
+its own compressed format:
+
+| | k | merkat | FastK |
+|---|---:|---:|---:|
+| 5 million C. elegans reads | 31 | **2.6 s** | 8.2 s |
+|  | 40 | **4.7 s** | 7.7 s |
+| 50,000 simulated HiFi reads | 31 | **3.2 s** | 7.9 s |
+|  | 40 | **5.8 s** | 8.1 s |
+
+Databases that were converted from another format, and k-mers of more than 128 bases,
+are still looked up one after the other, as before.
 
 ## Set operations
 

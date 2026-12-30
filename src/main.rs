@@ -492,7 +492,7 @@ struct LookupArgs {
     threads: usize,
     /// Look up as many k-mers at a time as about this much memory is enough
     /// for. More is faster for a large database, all of which is read each time
-    /// [default: 1G, or half as much as the database takes, but no more than a
+    /// [default: 1G, or twice as much as the database takes, but no more than a
     /// quarter of the machine's memory]
     #[arg(short = 'm', long, value_name = "SIZE", value_parser = parse_size)]
     memory: Option<u64>,

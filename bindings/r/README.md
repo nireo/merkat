@@ -88,7 +88,8 @@ merkat_convert("counts.kff", "counts.merkat")
 
 - Every function works on all cores unless `threads` says otherwise, and
   `memory` is three quarters of the machine's unless set (1 GiB to look k-mers
-  up in for `merkat_profile` and `merkat_filter`).
+  up in for `merkat_profile` and `merkat_filter`, or twice the size of the
+  database, but no more than a quarter of the machine's).
 - All k-mer counts and totals are returned as R `numeric` (`double`), which
   represents integers exactly up to $2^{53}$ without overflowing R's 32-bit
   `integer` type.

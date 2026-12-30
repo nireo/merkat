@@ -599,11 +599,11 @@ fn reads_summary(summary: ReadsSummary) -> List {
     )
 }
 
-/// The memory to look up k-mers in, or 1 GiB if it is `NULL`.
-fn parse_lookup_memory(memory: Robj) -> Result<u64> {
+/// The memory to look up k-mers in, unless it is `NULL`.
+fn parse_lookup_memory(memory: Robj) -> Result<Option<u64>> {
     match memory.is_null() {
-        true => Ok(1 << 30),
-        false => parse_memory_size(memory),
+        true => Ok(None),
+        false => parse_memory_size(memory).map(Some),
     }
 }
 
