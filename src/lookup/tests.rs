@@ -196,9 +196,8 @@ fn counts_along_many_sequences_are_those_along_each() {
                 // As if the database were not in memory.
                 let mut along = Along::default();
                 let sequences: Vec<&[u8]> = sequences.iter().map(Vec::as_slice).collect();
-                database
-                    .look_up_along(&sequences, threads, &mut along)
-                    .unwrap();
+                along.ends = many.ends().to_vec();
+                database.look_up_each(&sequences, threads, &mut along).unwrap();
                 let mut counts = vec![0; along.counts.len()];
                 match (database.header.keys(), database.header.binning) {
                     (Keys::Packed, Binning::Minimizer) => {
@@ -229,6 +228,44 @@ fn counts_along_many_sequences_are_those_along_each() {
                     }
                 }
                 assert!(counts == along.counts && counts == many.counts(), "k={k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn kmers_are_looked_up_a_bin_at_a_time() {
+    let genome = random_sequence(40_000, 3);
+    // Most of the database and little of it, from either strand, and others.
+    let mut reads = vec![genome[5_000..35_000].to_vec(), reverse_complement(&genome[100..900])];
+    reads.push([&genome[7..400], b"NN", &genome[390..500], b"n", &vec![b'a'; 200]].concat());
+    reads.push(random_sequence(2_000, 9));
+    let few = vec![genome[..350].to_vec(), Vec::new(), random_sequence(300, 10)];
+    for k in [1, 2, 11, 16, 21, 31, 32] {
+        for strand in [StrandMode::Canonical, StrandMode::Forward] {
+            let records = [&genome[..], &genome[2_000..6_000], &[b'A'; 90], &[b'T'; 40]];
+            let counter = counted(records, k, strand);
+            // Counted at once, and in several passes.
+            for memory in [1 << 30, 4096] {
+                let database = opened(&database_of(records, k, strand, Some(memory))).unwrap();
+                for small in [true, false] {
+                    let mut database = opened(&database_of(records, k, strand, Some(memory))).unwrap();
+                    database.is_small = small;
+                    for (reads, threads) in [(&reads, 3), (&few, 1)] {
+                        let sequences: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+                        let mut along = Along::default();
+                        // What there was before is not there any more.
+                        for sequences in [&sequences[..1], &sequences] {
+                            database.look_up_along(sequences, threads, &mut along).unwrap();
+                        }
+                        assert!(along.small.len() > 0 && along.counts.is_empty());
+                        let expected = reads.iter().flat_map(|read| read.windows(k));
+                        let expected = expected.map(|kmer| counter.get(kmer));
+                        let counts = along.into_counts(threads).unwrap();
+                        assert!(expected.eq(counts), "k={k}, {strand:?}, {memory}, {small}");
+                    }
+                }
+                assert!(database.has_bins());
             }
         }
     }
@@ -340,6 +377,25 @@ fn damage_is_an_error_or_a_wrong_count_and_found_by_verifying() {
                 }
                 _ => database.look_up_cold(&batch.long, &mut counts),
             };
+        }
+        for round in 0..200 {
+            if k > 32 {
+                break;
+            }
+            // Looked up a bin at a time, much of it and little.
+            let mut damaged = database_of(sequences(), k, StrandMode::Canonical, Some(1 << 30));
+            for _ in 0..1 + round % 3 {
+                let at = next() % damaged.len();
+                let at = if next() % 2 == 0 { at } else { damaged.len() - 1 - at / 16 };
+                damaged[at] = next() as u8;
+            }
+            let Ok(mut database) = opened(&damaged) else {
+                continue;
+            };
+            database.is_small = round % 2 == 0;
+            let sequences = sequences();
+            let _ = database.counts_along_many(sequences.iter().map(Vec::as_slice));
+            let _ = database.counts_along(&sequences[0][..400]);
         }
         for end in (0..bytes.len()).step_by(97) {
             assert!(opened(&bytes[..end]).is_err());

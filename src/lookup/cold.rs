@@ -21,7 +21,7 @@ pub(super) const LEAST: usize = 256;
 /// Of which one of so many is looked at, up to [`SAMPLES`], to find whether
 /// what they need is in memory.
 const SAMPLED: usize = 256;
-const SAMPLES: usize = 64;
+pub(super) const SAMPLES: usize = 64;
 /// Lookups that are sorted at a time: sixteen bytes each.
 const BATCH: usize = 1 << 24;
 /// Reads under way at the same time.
@@ -73,14 +73,14 @@ impl Source {
     }
 
     /// Read at `offset`, up to the end of the file.
-    fn read(&self, target: &mut [u8], offset: u64) -> io::Result<()> {
+    pub(super) fn read(&self, target: &mut [u8], offset: u64) -> io::Result<()> {
         crate::pargz::read_full_at(&self.file, target, offset).map(drop)
     }
 }
 
 /// Whether the page that `address` is in, of a mapping, is in memory. Where
 /// that cannot be told it is taken to be.
-fn is_resident(address: *const u8) -> bool {
+pub(super) fn is_resident(address: *const u8) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: sysconf has no preconditions.
@@ -122,8 +122,14 @@ impl Database {
     /// Whether the blocks of a batch of lookups are mostly not in memory.
     pub(super) fn is_cold(&self, keys: &impl Wanted, lookups: usize) -> bool {
         let samples = (lookups / SAMPLED).clamp(1, SAMPLES);
+        self.is_cold_at(keys, samples, lookups / samples)
+    }
+
+    /// The same, looking at `samples` of the lookups, each so many after the
+    /// one before.
+    pub(super) fn is_cold_at(&self, keys: &impl Wanted, samples: usize, step: usize) -> bool {
         let missing = (0..samples).filter(|sample| {
-            let entry = self.entry(keys.sought(sample * (lookups / samples)));
+            let entry = self.entry(keys.sought(sample * step));
             // The directory would be read for it.
             !is_resident(entry.at)
                 || matches!(self.block(&entry), (Some(block), _)

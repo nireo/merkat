@@ -7,36 +7,46 @@
 //! [`Database::counts_along_many`] does, so that a database that is not in
 //! memory is read in order rather than a page at a time. What is made of them
 //! is written in pieces, on as many threads, and compressed there if it is to
-//! be; another thread writes the pieces in order.
+//! be; another thread writes the pieces in order, and few may wait for it.
 
 pub(crate) mod parse;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::io::{self, Write};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex};
 
 use crossbeam_channel::{Receiver as Pool, Sender as Spare};
 
 use crate::lookup::Along;
-use crate::routes::on_each;
+use crate::memory::total_memory;
+use crate::routes::on_workers;
 use crate::sink::{MAX_CELL, push_cell};
-use crate::{CountFilter, Database, invalid, refused};
+use crate::{CountFilter, Database, invalid, lock, refused, wait};
 use parse::{Block, Reader, Record};
 
-/// Bytes of memory for every byte of input in a block: the block, what is
-/// looked up of it, and what is written of it, of which there may be three at
-/// a time.
+/// Bytes of memory for every byte of input in a block: two blocks, of which one
+/// is read while the other is looked up, and what is looked up of it, at once
+/// or a bin at a time.
 const MEMORY_PER_BYTE: u64 = 32;
+const MEMORY_PER_BYTE_IN_BINS: u64 = 12;
+/// The part of the memory that what waits to be written may take, and about
+/// how many bytes a piece of it has.
+const WAITING: u64 = 8;
+const PIECE_BYTES: u64 = 1 << 20;
+/// What part of the size of the database the first block has, at least.
+const FIRST: u64 = 16;
 /// The first block, and the largest.
 const LEAST_BLOCK: usize = if cfg!(test) { 4 << 10 } else { 1 << 20 };
 const MOST_BLOCK: usize = 1 << 30;
-/// K-mers, and else reads, that a thread is worth starting for, to write what
-/// is made of them.
-const PIECE_KMERS: usize = 64 << 10;
-const PIECE_READS: usize = 8 << 10;
+/// K-mers, and else reads, that what is made of them is a piece of.
+const PIECE_KMERS: usize = if cfg!(test) { 1 << 10 } else { 256 << 10 };
+const PIECE_READS: usize = if cfg!(test) { 32 } else { 8 << 10 };
 /// Counts written at a time.
 const CELLS: usize = 256;
 
@@ -144,7 +154,8 @@ impl std::ops::AddAssign for ReadsSummary {
 #[derive(Clone, Copy)]
 struct Options {
     threads: usize,
-    memory: u64,
+    /// If it was said how much.
+    memory: Option<u64>,
     gzip: Option<u32>,
 }
 
@@ -152,14 +163,36 @@ impl Options {
     fn new() -> Self {
         Self {
             threads: std::thread::available_parallelism().map_or(1, usize::from),
-            memory: 1 << 30,
+            memory: None,
             gzip: None,
         }
     }
 
-    /// Bytes of input that a block holds, at most.
-    fn block(&self) -> usize {
-        (self.memory / MEMORY_PER_BYTE).clamp(LEAST_BLOCK as u64, MOST_BLOCK as u64) as usize
+    /// Bytes of input that a block holds, at most, for lookups in `database`.
+    fn block(&self, database: &Database) -> usize {
+        let each = match database.has_bins() {
+            true => MEMORY_PER_BYTE_IN_BINS,
+            false => MEMORY_PER_BYTE,
+        };
+        (self.memory(database) / each).clamp(LEAST_BLOCK as u64, MOST_BLOCK as u64) as usize
+    }
+
+    /// Bytes of input that the first block holds, of `most` later. They start
+    /// small, so that something is written soon, unless most of the time would
+    /// go to reading all of the database for them.
+    fn first_block(&self, database: &Database, most: usize) -> usize {
+        let least = (database.bytes() / FIRST).min(most as u64) as usize;
+        least.max(LEAST_BLOCK.min(most))
+    }
+
+    fn memory(&self, database: &Database) -> u64 {
+        let default = || (database.bytes() / 2).min(total_memory() / 4).max(1 << 30);
+        self.memory.unwrap_or_else(default)
+    }
+
+    /// How many pieces may wait to be written.
+    fn waiting(&self, database: &Database) -> usize {
+        ((self.memory(database) / WAITING / PIECE_BYTES) as usize).max(2 * self.threads)
     }
 }
 
@@ -174,10 +207,11 @@ macro_rules! options {
         }
 
         /// Look up as many k-mers at a time as about this many bytes of memory
-        /// are enough for [default: 1 GiB]. More is faster if the database does
-        /// not fit in memory.
-        pub fn memory(mut self, memory: u64) -> Self {
-            self.options.memory = memory;
+        /// are enough for [default: 1 GiB, or half as much as the database
+        /// takes, but no more than a quarter of the machine's memory, for `None` too]. All of
+        /// a large database is read each time, so more is faster.
+        pub fn memory(mut self, memory: impl Into<Option<u64>>) -> Self {
+            self.options.memory = memory.into();
             self
         }
 
@@ -338,22 +372,23 @@ struct Batch {
 /// reads, and then those of the second.
 struct Looked<'a> {
     batch: &'a Batch,
-    counts: &'a [u64],
-    ends: &'a [usize],
+    along: &'a Along,
 }
 
 impl Looked<'_> {
     /// The counts of the k-mers of the read with that index in the first
-    /// block, or if it is `second`, in the second.
-    fn counts(&self, index: usize, second: bool) -> &[u64] {
+    /// block, or if it is `second`, in the second, perhaps put in `counts`.
+    #[inline]
+    fn counts<'b>(&'b self, index: usize, second: bool, counts: &'b mut Vec<u64>) -> &'b [u64] {
         let index = index
             + if second {
                 self.batch.first.records.len()
             } else {
                 0
             };
-        let start = index.checked_sub(1).map_or(0, |before| self.ends[before]);
-        &self.counts[start..self.ends[index]]
+        let ends = &self.along.ends;
+        let start = index.checked_sub(1).map_or(0, |before| ends[before]);
+        self.along.counts(start..ends[index], counts)
     }
 }
 
@@ -378,8 +413,9 @@ impl Job for ProfileJob {
     fn write(&self, looked: &Looked<'_>, range: Range<usize>, piece: &mut Piece) {
         let block = &looked.batch.first;
         let output = &mut piece.outputs[0];
+        let mut own = Vec::new();
         for (index, record) in block.records[range.clone()].iter().enumerate() {
-            let counts = looked.counts(range.start + index, false);
+            let counts = looked.counts(range.start + index, false, &mut own);
             output.extend_from_slice(block.name(record));
             push_counts(counts, output);
             output.push(b'\n');
@@ -446,12 +482,13 @@ impl Job for FilterJob {
         let (first, second) = (&looked.batch.first, &looked.batch.second);
         let paired = !second.records.is_empty();
         let mut masked = Vec::new();
+        let (mut own, mut mates) = (Vec::new(), Vec::new());
         for index in range {
-            let read = (first, &first.records[index], looked.counts(index, false));
+            let read = (first, &first.records[index], looked.counts(index, false, &mut own));
             let reads = match paired {
                 true => [
                     read,
-                    (second, &second.records[index], looked.counts(index, true)),
+                    (second, &second.records[index], looked.counts(index, true, &mut mates)),
                 ],
                 false => [read; 2],
             };
@@ -581,57 +618,127 @@ fn run(
     let (used, recycled) = sync_channel(2);
     // Reading may wait for a pipe: it is not waited for if something fails.
     let decoders = options.threads.div_ceil(if paired { 4 } else { 2 });
-    let most = options.block();
+    let most = options.block(database);
+    let first = options.first_block(database, most);
     let reader = std::thread::Builder::new()
         .name("reads".into())
-        .spawn(move || read(&inputs, decoders, most, &full, &recycled))?;
+        .spawn(move || read(&inputs, decoders, first..=most, &full, &recycled))?;
     let (spare, pool) = crossbeam_channel::unbounded();
-    let mut summary = ReadsSummary::default();
+    let order = &Order::new(options.waiting(database));
     let result = std::thread::scope(|scope| {
-        let (written, pieces) = sync_channel::<Vec<Piece>>(2);
+        let (made, pieces) = crossbeam_channel::unbounded();
         let writer = {
             let spare = spare.clone();
             std::thread::Builder::new()
                 .name("writer".into())
-                .spawn_scoped(scope, move || write(outputs, &pieces, &spare, options.gzip))?
+                .spawn_scoped(scope, move || {
+                    let _stop = Stop(order);
+                    write(outputs, &pieces, &spare, order, options.gzip)
+                })?
         };
         let mut along = Along::default();
+        let mut summary = ReadsSummary::default();
+        let mut first = 0;
         let looked = (|| {
             for batch in batches {
-                let buffers = (&spare, &pool);
-                let pieces = look_up(database, options, &batch, job, &mut along, buffers)?;
-                pieces.iter().for_each(|piece| summary += piece.summary);
-                if written.send(pieces).is_err() {
+                let making = Making {
+                    options,
+                    order,
+                    made: &made,
+                    spare: &spare,
+                    pool: &pool,
+                };
+                let Some(found) = look_up(database, &batch, job, &mut along, &making, &mut first)?
+                else {
                     break;
-                }
+                };
+                summary += found;
                 // (It is not needed if reading has ended.)
                 let _ = used.send(batch);
             }
             Ok(())
         })();
-        drop(written);
+        drop(made);
         let wrote = writer
             .join()
             .map_err(|_| io::Error::other(crate::Error::WorkerFailed))?;
-        looked.and(wrote)
+        looked.and(wrote).map(|()| summary)
     });
-    result?;
+    let summary = result?;
     reader
         .join()
         .map_err(|_| io::Error::other(crate::Error::WorkerFailed))??;
     Ok(summary)
 }
 
-/// Look up the k-mers of every read of a batch, and make the pieces of what
-/// is written of them.
+/// Which pieces may be made: as many as may wait after the last that was
+/// written.
+struct Order {
+    /// How many have been written, and whether no more will be.
+    written: Mutex<(usize, bool)>,
+    moved: Condvar,
+    waiting: usize,
+}
+
+impl Order {
+    fn new(waiting: usize) -> Self {
+        Self {
+            written: Mutex::default(),
+            moved: Condvar::new(),
+            waiting,
+        }
+    }
+
+    /// Wait until the piece with that number may be made. Returns false if it
+    /// is not needed.
+    fn wait_for(&self, piece: usize) -> bool {
+        let mut written = lock(&self.written);
+        while piece >= written.0 + self.waiting && !written.1 {
+            written = wait(&self.moved, written);
+        }
+        !written.1
+    }
+
+    /// One more has been written.
+    fn advance(&self) {
+        lock(&self.written).0 += 1;
+        self.moved.notify_all();
+    }
+}
+
+/// Stops an [`Order`] when it is dropped, so that no thread waits for a piece
+/// that another failed to make or to write.
+struct Stop<'a>(&'a Order);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.written).1 = true;
+        self.0.moved.notify_all();
+    }
+}
+
+/// What making pieces takes: where they go, and memory that was used for some
+/// before.
+struct Making<'a> {
+    options: Options,
+    order: &'a Order,
+    made: &'a Spare<(usize, Piece)>,
+    spare: &'a Spare<Vec<u8>>,
+    pool: &'a Pool<Vec<u8>>,
+}
+
+/// Look up the k-mers of every read of a batch, and make the pieces of what is
+/// written of them, of which the first has the number `first`, which is moved
+/// past them. Returns `None` if they are not needed any more.
 fn look_up(
     database: &Database,
-    options: Options,
     batch: &Batch,
     job: &impl Job,
     along: &mut Along,
-    (spare, pool): (&Spare<Vec<u8>>, &Pool<Vec<u8>>),
-) -> io::Result<Vec<Piece>> {
+    making: &Making<'_>,
+    first_piece: &mut usize,
+) -> io::Result<Option<ReadsSummary>> {
+    let options = making.options;
     let (first, second) = (&batch.first, &batch.second);
     let sequences = first.records.iter().map(|record| first.sequence(record));
     let sequences = sequences.chain(second.records.iter().map(|record| second.sequence(record)));
@@ -639,31 +746,60 @@ fn look_up(
     database.look_up_along(&sequences, options.threads, along)?;
     drop(sequences);
     let reads = first.records.len();
-    let looked = Looked {
-        batch,
-        counts: &along.counts,
-        ends: &along.ends,
-    };
-    let kmers = along.ends[..reads].last().copied().unwrap_or(0);
-    let pieces = (kmers / PIECE_KMERS).max(reads / PIECE_READS);
-    let ranges = split(&along.ends[..reads], pieces.clamp(1, options.threads));
-    let pieces = on_each(ranges, |range| {
-        let mut piece = Piece::default();
-        for output in &mut piece.outputs {
-            *output = pool.try_recv().unwrap_or_default();
-        }
-        job.write(&looked, range, &mut piece);
-        if let Some(level) = options.gzip {
-            for output in piece.outputs.iter_mut().filter(|output| !output.is_empty()) {
-                let compressed = gzip(output, level, pool.try_recv().unwrap_or_default())?;
-                let mut raw = std::mem::replace(output, compressed);
-                raw.clear();
-                let _ = spare.send(raw);
+    let ends = &along.ends[..reads];
+    let kmers = ends.last().copied().unwrap_or(0);
+    let pieces = kmers.div_ceil(PIECE_KMERS).max(reads.div_ceil(PIECE_READS));
+    let ranges = split(ends, pieces.max(1));
+    let looked = Looked { batch, along };
+    let next = AtomicUsize::new(0);
+    let summaries = on_workers(options.threads.min(ranges.len()), || {
+        let mut summary = ReadsSummary::default();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(range) = ranges.get(index) else {
+                return Ok(Some(summary));
+            };
+            let number = *first_piece + index;
+            if !making.order.wait_for(number) {
+                return Ok(None);
+            }
+            let stop = Stop(making.order);
+            let piece = make(&looked, range.clone(), job, making)?;
+            std::mem::forget(stop);
+            summary += piece.summary;
+            if making.made.send((number, piece)).is_err() {
+                return Ok(None);
             }
         }
-        Ok(piece)
     })?;
-    pieces.into_iter().collect()
+    *first_piece += ranges.len();
+    Ok(summaries.into_iter().try_fold(ReadsSummary::default(), |mut all, summary| {
+        all += summary?;
+        Some(all)
+    }))
+}
+
+/// The piece of the reads of `range`.
+fn make(
+    looked: &Looked<'_>,
+    range: Range<usize>,
+    job: &impl Job,
+    making: &Making<'_>,
+) -> io::Result<Piece> {
+    let mut piece = Piece::default();
+    for output in &mut piece.outputs {
+        *output = making.pool.try_recv().unwrap_or_default();
+    }
+    job.write(looked, range, &mut piece);
+    if let Some(level) = making.options.gzip {
+        for output in piece.outputs.iter_mut().filter(|output| !output.is_empty()) {
+            let compressed = gzip(output, level, making.pool.try_recv().unwrap_or_default())?;
+            let mut raw = std::mem::replace(output, compressed);
+            raw.clear();
+            let _ = making.spare.send(raw);
+        }
+    }
+    Ok(piece)
 }
 
 /// `bytes` as a gzip member, at that level, in `target`.
@@ -695,16 +831,16 @@ fn split(ends: &[usize], pieces: usize) -> Vec<Range<usize>> {
 }
 
 /// Read the files of `inputs`, or the pairs of them, into batches, the first
-/// of `LEAST_BLOCK` bytes and then twice the size of the one before, up to
-/// `most`.
+/// of as many bytes as `sizes` start with, and then twice the size of the one
+/// before, up to where they end.
 fn read(
     inputs: &[(PathBuf, Option<PathBuf>)],
     decoders: usize,
-    most: usize,
+    sizes: RangeInclusive<usize>,
     full: &SyncSender<Batch>,
     recycled: &Receiver<Batch>,
 ) -> io::Result<()> {
-    let mut size = LEAST_BLOCK.min(most);
+    let (mut size, most) = sizes.into_inner();
     for (first, second) in inputs {
         let mut reader = Reader::open(first, decoders)?;
         let mut mates = match second {
@@ -744,24 +880,31 @@ fn read(
     Ok(())
 }
 
-/// Write the pieces in order, the first output of each to the first of
-/// `outputs` and the second to the second, and give back their memory. If they
-/// are compressed, an output of nothing is so too: an empty file is not gzip.
+/// Write the pieces in the order of their numbers, the first output of each to
+/// the first of `outputs` and the second to the second, and give back their
+/// memory. If they are compressed, an output of nothing is so too: an empty
+/// file is not gzip.
 fn write(
     outputs: &mut [Box<dyn Write + Send + '_>],
-    pieces: &Receiver<Vec<Piece>>,
+    pieces: &Pool<(usize, Piece)>,
     spare: &Spare<Vec<u8>>,
+    order: &Order,
     compressed: Option<u32>,
 ) -> io::Result<()> {
     let mut empty = [true; 2];
-    for pieces in pieces {
-        for piece in pieces {
+    let mut waiting = HashMap::new();
+    let mut next = 0;
+    for (number, piece) in pieces {
+        waiting.insert(number, piece);
+        while let Some(piece) = waiting.remove(&next) {
             for ((output, mut bytes), empty) in outputs.iter_mut().zip(piece.outputs).zip(&mut empty) {
                 *empty &= bytes.is_empty();
                 output.write_all(&bytes)?;
                 bytes.clear();
                 let _ = spare.send(bytes);
             }
+            next += 1;
+            order.advance();
         }
     }
     for (output, empty) in outputs.iter_mut().zip(empty) {

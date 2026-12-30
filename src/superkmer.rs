@@ -387,6 +387,32 @@ pub(crate) struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// Its k-mers from the one with that index on, as it is stored.
+    pub(crate) fn from(&self, kmer: usize) -> Self {
+        Self {
+            kmers: self.kmers - kmer,
+            at: self.at + kmer,
+            ..*self
+        }
+    }
+
+    /// Its bases, of at most 64, the first in the top bits of the first word.
+    /// The bits past them are arbitrary.
+    #[inline(always)]
+    pub(crate) fn words(&self) -> [u64; 2] {
+        debug_assert!(self.at / 4 + 17 <= PACKED);
+        // SAFETY: the run lies in the block, so its first base is in the
+        // first `LONG_BLOCK / 4` bytes of `packed`, with `SLACK` more after
+        // them.
+        let bases = unsafe {
+            let source = self.packed.as_ptr().add(self.at / 4);
+            let shift = 2 * (self.at % 4) as u32;
+            let packed = u128::from_be(source.cast::<u128>().read_unaligned());
+            (packed << shift) | u128::from(*source.add(16)) >> (8 - shift)
+        };
+        [(bases >> 64) as u64, bases as u64]
+    }
+
     /// Store the record, given room for [`RECORD_ROOM`] bytes.
     ///
     /// # Safety
@@ -628,30 +654,43 @@ impl Cutter {
         scratch: &mut Scratch,
         mut visit: impl FnMut(Run<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.blocks(sequence, scratch, |length, last, scratch| {
+        self.cut_placed(sequence, scratch, |_, run| visit(run))
+    }
+
+    /// The same, and `visit` is also given which base of `sequence` a run
+    /// starts at, as it is stored on the strand of the sequence.
+    #[inline(always)]
+    pub(crate) fn cut_placed<E>(
+        &self,
+        sequence: &[u8],
+        scratch: &mut Scratch,
+        mut visit: impl FnMut(usize, Run<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.blocks(sequence, scratch, |from, length, last, scratch| {
             // The super-k-mer left open starts the next block.
-            self.cut_block(length, last, scratch, &mut visit)
+            self.cut_block(length, last, scratch, &mut |start, run| visit(from + start, run))
         })
     }
 
     /// Pack every valid stretch of `sequence` a block at a time, and call
-    /// `step` with the length of each and whether it is the `last` of its
-    /// stretch. `step` returns the first base of the next block, which those
+    /// `step` with where each starts, its length and whether it is the `last`
+    /// of its stretch. `step` returns the first base of the next block, which those
     /// before it are done with.
     #[inline(always)]
     fn blocks<S: Packed, E>(
         &self,
         sequence: &[u8],
         scratch: &mut S,
-        mut step: impl FnMut(usize, bool, &mut S) -> Result<usize, E>,
+        mut step: impl FnMut(usize, usize, bool, &mut S) -> Result<usize, E>,
     ) -> Result<(), E> {
         let mut rest = sequence;
         while rest.len() >= self.k {
+            let from = sequence.len() - rest.len();
             let length = rest.len().min(self.block);
             let block = &rest[..length];
             if self.pack(block, scratch.scratch()) {
                 let last = length == rest.len();
-                let next = step(length, last, scratch)?;
+                let next = step(from, length, last, scratch)?;
                 if last {
                     break;
                 }
@@ -664,7 +703,7 @@ impl Cutter {
                     .unwrap_or(length);
                 if valid >= self.k {
                     self.pack(&block[..valid], scratch.scratch());
-                    step(valid, true, scratch)?;
+                    step(from, valid, true, scratch)?;
                 }
                 rest = &rest[valid + 1..];
             }
@@ -682,7 +721,7 @@ impl Cutter {
         length: usize,
         last: bool,
         scratch: &mut Scratch,
-        visit: &mut impl FnMut(Run<'_>) -> Result<(), E>,
+        visit: &mut impl FnMut(usize, Run<'_>) -> Result<(), E>,
     ) -> Result<usize, E> {
         let ends = self.find(length, scratch);
         let Scratch {
@@ -722,7 +761,7 @@ impl Cutter {
                         at: start,
                     }
                 };
-                visit(run)?;
+                visit(start, run)?;
                 start += kmers;
             }
         }
@@ -799,7 +838,7 @@ impl LookupCutter {
         mut visit: impl FnMut(Lookups<'_>, Option<Lookups<'_>>),
     ) {
         let cutter = &self.0;
-        let done = cutter.blocks(sequence, scratches, |length, _, scratches| {
+        let done = cutter.blocks(sequence, scratches, |_, length, _, scratches| {
             let runs = cutter.find(length, scratches.scratch());
             let kmers = length - cutter.k + 1;
             let this = Lookups {

@@ -661,6 +661,65 @@ impl<'a> Block<'a> {
         (!descends && last <= mask(self.bits) && values[0] >= base).then_some(n)
     }
 
+    /// Visit the value and the count of every record in order, with what the
+    /// visit before returned, `state` at first: faster than decoding both, but
+    /// they are not checked to be in range. Returns what the last visit did, or
+    /// `None` if the block is damaged in a way that shows.
+    #[inline(always)]
+    pub(crate) fn visit<T>(&self, mut state: T, visit: impl Fn(T, u64, u64) -> T) -> Option<T> {
+        let (n, low) = (self.records, self.low);
+        let width = u32::from(self.bytes[3]);
+        let (exceptions, size) = (usize::from(self.bytes[4]), usize::from(self.bytes[5]));
+        let others: usize = self.marks().map(|bits| bits.count_ones() as usize).sum();
+        let larger = self.counted + n.div_ceil(8);
+        let listed = larger + (others * stride(width)).div_ceil(8);
+        let counted = usize::from(u16::from_le_bytes([self.bytes[6], self.bytes[7]]));
+        if listed + exceptions * (2 + size) != self.counted + counted {
+            return None;
+        }
+        let (places, values) = self.bytes[listed..self.counted + counted].split_at(2 * exceptions);
+        let places = places.as_chunks::<2>().0.iter();
+        let mut excepted = places.zip(values.chunks_exact(size.max(1))).peekable();
+        let most = if exceptions > 0 { mask(width) } else { u64::MAX };
+        let (mut index, mut other) = (0, 0);
+        // SAFETY: `new` found the unary part, the marks and the low bits within
+        // the block, the fields are as was just checked, and eight bytes after
+        // the block are readable.
+        unsafe {
+            let start = self.bytes.as_ptr();
+            let (unary, marks) = (start.add(HEADER), start.add(self.counted));
+            let (lows, fields) = (start.add(self.lows), start.add(larger));
+            for word in 0..self.words {
+                let mut bits = u64::from_le(unary.add(8 * word).cast::<u64>().read_unaligned());
+                if index + bits.count_ones() as usize > n {
+                    return None;
+                }
+                while bits != 0 {
+                    let steps = 64 * word + bits.trailing_zeros() as usize - index;
+                    // (There are none if the low bits are all of them.)
+                    let value = (steps as u64) << (low % 64) | field(lows, index, low);
+                    let one = *marks.add(index / 8) >> (index % 8) & 1 != 0;
+                    // (Of a record that has one, that is of the next that has not.)
+                    let less = field(fields, other, width);
+                    let mut count = select_unpredictable(one, 1, less.wrapping_add(2));
+                    if less == most && !one {
+                        let place = (index as u16).to_le_bytes();
+                        if let Some((_, value)) = excepted.next_if(|(own, _)| **own == place) {
+                            let mut word = [0; 8];
+                            word[..size].copy_from_slice(value);
+                            count = u64::from_le_bytes(word).checked_add(2)?;
+                        }
+                    }
+                    state = visit(state, value, count);
+                    other += usize::from(!one);
+                    index += 1;
+                    bits &= bits - 1;
+                }
+            }
+        }
+        (index == n).then_some(state)
+    }
+
     /// Whether every count is one.
     #[inline(always)]
     pub(crate) fn only_ones(&self) -> bool {
@@ -1258,6 +1317,11 @@ mod tests {
         assert_eq!(block.counts(decoded_counts), Some(n));
         assert_eq!(&decoded[..n], values);
         assert_eq!(&decoded_counts[..n], counts);
+        let visited = block.visit(0, |index, value, count| {
+            assert_eq!((value.wrapping_add(base), count), (values[index], counts[index]));
+            index + 1
+        });
+        assert_eq!(visited, Some(n));
         assert_eq!(block.only_ones(), counts.iter().all(|&count| count == 1));
         let mut expected = counts.to_vec();
         expected.sort_unstable();

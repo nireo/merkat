@@ -9,6 +9,7 @@
 //!
 //! What is not in memory is read in a way of its own; see [`cold`].
 
+mod bins;
 mod cold;
 #[cfg(test)]
 mod tests;
@@ -17,6 +18,7 @@ mod text;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -26,6 +28,7 @@ use crate::database::{
     Binning, DatabaseHeader, DatabaseReader, Keys, LENGTH_BITS, LONG, PART_HEADER, PartHeader,
     Positioned, Summary, Tail, damaged, hash_whole, pack_bases,
 };
+use crate::memory::total_memory;
 use crate::query::{normalize_bytes, pack_words, revcomp64};
 use crate::routes::{joined, on_each};
 use crate::simd::vectorized;
@@ -36,6 +39,8 @@ use crate::{DNA_BASES, StrandMode};
 
 /// Lookups of a batch that are under way at the same time.
 const AHEAD: usize = 32;
+/// What part of the memory a small database takes, at most.
+const SMALL: u64 = 8;
 /// Bytes read at a time where everything is.
 const READ_BUFFER: usize = 1 << 20;
 /// Lookups that a thread is worth starting for. Tests have fewer, here and
@@ -73,6 +78,10 @@ pub struct Database {
     section_bits: u32,
     threads: usize,
     source: cold::Source,
+    /// Whether it is so small that what is in memory of it will stay there.
+    /// Mapping the pages of a file that has to make room for itself takes
+    /// longer than reading it.
+    is_small: bool,
 }
 
 /// Where the records of a group are.
@@ -273,6 +282,7 @@ impl Database {
             extra: header.extra(),
             section_bits,
             threads: 1,
+            is_small: end as u64 <= total_memory() / SMALL,
             source: cold::Source::new(file),
         })
     }
@@ -290,6 +300,11 @@ impl Database {
     /// How many k-mers there are, with which counts.
     pub fn summary(&self) -> &Summary {
         &self.summary
+    }
+
+    /// The bytes of the file.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.map.len() as u64
     }
 
     /// The k-mer length.
@@ -417,7 +432,7 @@ impl Database {
     pub fn counts_along(&self, sequence: &[u8]) -> io::Result<Vec<u64>> {
         let mut along = Along::default();
         self.look_up_along(&[sequence], self.threads, &mut along)?;
-        Ok(along.counts)
+        along.into_counts(self.threads)
     }
 
     /// The counts of the k-mers of many sequences, as [`Self::counts_along`]
@@ -430,15 +445,16 @@ impl Database {
         let sequences: Vec<&[u8]> = sequences.into_iter().collect();
         let mut along = Along::default();
         self.look_up_along(&sequences, self.threads, &mut along)?;
+        let ends = std::mem::take(&mut along.ends);
         Ok(CountsAlong {
-            counts: along.counts,
-            ends: along.ends,
+            counts: along.into_counts(self.threads)?,
+            ends,
         })
     }
 
     /// Look up every k-mer along `sequences` on up to `threads` threads: the
-    /// counts of those of sequence `i` are `along.counts[along.ends[i - 1]..
-    /// along.ends[i]]`, from its first k-mer on.
+    /// counts of those of sequence `i` are those that `along` has of
+    /// `along.ends[i - 1]..along.ends[i]`, from its first k-mer on.
     pub(crate) fn look_up_along(
         &self,
         sequences: &[&[u8]],
@@ -453,9 +469,26 @@ impl Database {
             kmers
         }));
         along.counts.clear();
+        along.small.clear();
         if kmers == 0 {
             return Ok(());
         }
+        if self.joins(sequences, &along.ends, kmers) {
+            return self.join(sequences, threads, along);
+        }
+        self.look_up_each(sequences, threads, along)
+    }
+
+    /// Look up every k-mer along `sequences`, whose ends `along` has, wherever
+    /// each is in the database.
+    fn look_up_each(
+        &self,
+        sequences: &[&[u8]],
+        threads: usize,
+        along: &mut Along,
+    ) -> io::Result<()> {
+        let k = self.header.k;
+        let kmers = along.ends.last().copied().unwrap_or(0);
         let pieces = kmers.div_ceil(THREAD_KMERS).clamp(1, threads.max(1));
         let each = kmers.div_ceil(pieces);
         let ends = &along.ends;
@@ -778,15 +811,27 @@ impl Database {
     /// records, and whether it is damaged.
     #[inline(always)]
     fn place(&self, entry: &Entry) -> (Option<Place>, bool) {
+        // SAFETY: the whole file is there.
+        unsafe { self.place_in(self.map.as_ptr(), entry) }
+    }
+
+    /// The same, of the file or a part of it that has been read: where it
+    /// starts, or would if all of it had been, is `file`.
+    ///
+    /// # Safety
+    /// The block, and [`LOOKUP_SLACK`] bytes after it, must be readable there.
+    #[inline(always)]
+    unsafe fn place_in(&self, file: *const u8, entry: &Entry) -> (Option<Place>, bool) {
         let (block, damaged) = self.block(entry);
         let Some(block) = block else {
             return (None, damaged);
         };
         // SAFETY: the section is in the file, as was found when it was opened,
-        // with more than the slack after it, and the block is in the section.
+        // with more than the slack after it, and the block is in the section;
+        // the caller says that it is there.
         let place = unsafe {
             Place::new(
-                self.map.as_ptr().add(block.at as usize),
+                file.wrapping_add(block.at as usize),
                 block.bytes as usize,
                 block.records as usize,
                 block.shift,
@@ -854,12 +899,22 @@ impl Database {
         keys: &impl Wanted,
         counts: &mut [u64],
     ) -> io::Result<()> {
-        vectorized!(_simd => self.look_up_with::<GUESS>(first, keys, counts))
+        // SAFETY: the whole file is there.
+        vectorized!(_simd => unsafe {
+            self.look_up_in::<GUESS>(self.map.as_ptr(), first, keys, counts)
+        })
     }
 
+    /// The same, of the file or a part of it that has been read, as
+    /// [`Self::place_in`] has it.
+    ///
+    /// # Safety
+    /// The blocks that the keys may be in, and [`LOOKUP_SLACK`] bytes after
+    /// each, must be readable there.
     #[inline(always)]
-    fn look_up_with<const GUESS: bool>(
+    unsafe fn look_up_in<const GUESS: bool>(
         &self,
+        file: *const u8,
         first: usize,
         keys: &impl Wanted,
         counts: &mut [u64],
@@ -876,7 +931,8 @@ impl Database {
             let entries = unsafe { entries[..counts.len()].assume_init_ref() };
             let mut any_damaged = false;
             for (place, entry) in places.iter_mut().zip(entries) {
-                let (found, damaged) = self.place(entry);
+                // SAFETY: guaranteed by the caller.
+                let (found, damaged) = unsafe { self.place_in(file, entry) };
                 any_damaged |= damaged;
                 if let Some(place) = found {
                     place
@@ -1141,10 +1197,46 @@ pub(crate) struct Along {
     /// Of k > 32.
     sought: Vec<Option<Sought>>,
     extra: Vec<u8>,
-    /// The counts of the k-mers of all sequences, one after the other.
-    pub(crate) counts: Vec<u64>,
+    /// Where they are looked up a bin at a time.
+    runs: Vec<bins::Runs>,
+    /// The counts of the k-mers of all sequences, one after the other, or if
+    /// they were looked up a bin at a time, none, and `small` has them.
+    counts: Vec<u64>,
+    small: bins::SmallCounts,
     /// Where the k-mers of each sequence end among them.
     pub(crate) ends: Vec<usize>,
+}
+
+impl Along {
+    /// The counts of a range of the k-mers of all sequences, perhaps put in
+    /// `counts`.
+    #[inline]
+    pub(crate) fn counts<'a>(&'a self, kmers: Range<usize>, counts: &'a mut Vec<u64>) -> &'a [u64] {
+        if self.small.len() == 0 {
+            return &self.counts[kmers];
+        }
+        if counts.len() < kmers.len() {
+            counts.resize(kmers.len(), 0);
+        }
+        let counts = &mut counts[..kmers.len()];
+        self.small.copy(kmers, counts);
+        counts
+    }
+
+    /// The counts of all k-mers.
+    fn into_counts(self, threads: usize) -> io::Result<Vec<u64>> {
+        let kmers = self.small.len();
+        if kmers == 0 {
+            return Ok(self.counts);
+        }
+        let mut counts = vec![0; kmers];
+        let each = kmers.div_ceil(threads);
+        on_each(counts.chunks_mut(each).enumerate(), |(index, counts)| {
+            let first = index * each;
+            self.small.copy(first..first + counts.len(), counts);
+        })?;
+        Ok(counts)
+    }
 }
 
 /// What finding what is sought of k-mers of k > 32 takes.
